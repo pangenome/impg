@@ -279,3 +279,155 @@ fn test_reciprocal_records_do_not_duplicate_rows() {
         );
     }
 }
+
+fn rows_of(text: &str) -> Vec<Vec<String>> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| l.split('\t').map(|f| f.to_string()).collect())
+        .collect()
+}
+
+fn ok_stdout(output: Output, what: &str) -> String {
+    assert!(
+        output.status.success(),
+        "{what} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `-b` with `-O`: every BED row lands in the one output file, not only the
+/// last one.
+#[test]
+fn test_bed_rows_share_one_output_file() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path();
+    let binary = get_impg_binary();
+    write_fixture(work_dir);
+    write_index(&binary, work_dir);
+    std::fs::write(work_dir.join("r.bed"), "t2\t0\t100\tr1\nt2\t500\t600\tr2\n").unwrap();
+
+    for (format, extension) in [("bed", "bed"), ("bedpe", "bedpe"), ("paf", "paf")] {
+        ok_stdout(
+            run(
+                &binary,
+                work_dir,
+                &[
+                    "query", "-a", "a.paf", "-i", "a.impg", "-b", "r.bed", "-d", "0", "-o", format,
+                    "-O", "out",
+                ],
+            ),
+            &format!("query -b -o {format}"),
+        );
+        let text = std::fs::read_to_string(work_dir.join(format!("out.{extension}"))).unwrap();
+        for name in ["r1", "r2"] {
+            assert!(
+                text.lines().any(|l| l.split('\t').any(|f| f == name || f == format!("an:Z:{name}"))),
+                "-o {format}: region {name} missing from out.{extension}:\n{text}"
+            );
+        }
+    }
+}
+
+/// `-l` longer than the queried range must not drop the input range in place
+/// of a homolog: A:390-410 (20 bp) projects to B:390-420 (30 bp, the 10 bp
+/// the target has more), so with `-l 25` the B row stays.
+#[test]
+fn test_min_output_length_keeps_the_homolog() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path();
+    let binary = get_impg_binary();
+    write_fixture(work_dir);
+    write_index(&binary, work_dir);
+
+    for format in ["paf", "bedpe"] {
+        for (length, expected) in [("25", 1usize), ("1000", 0)] {
+            let text = ok_stdout(
+                run(
+                    &binary,
+                    work_dir,
+                    &[
+                        "query", "-a", "a.paf", "-i", "a.impg", "-r", "A:390-410", "-d", "0", "-l",
+                        length, "-o", format,
+                    ],
+                ),
+                &format!("query -l {length} -o {format}"),
+            );
+            let rows = rows_of(&text);
+            assert_eq!(rows.len(), expected, "-l {length} -o {format}: {rows:?}");
+            if expected == 1 {
+                assert!(rows[0][..6].contains(&"B".to_string()), "-o {format}: {rows:?}");
+            }
+        }
+    }
+}
+
+/// `-o fasta+paf` writes the same PAF as `-o paf`, CIGARs included.
+#[test]
+fn test_fasta_plus_paf_matches_paf() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path();
+    let binary = get_impg_binary();
+    write_fixture(work_dir);
+    write_index(&binary, work_dir);
+    let mut fasta = File::create(work_dir.join("s.fa")).unwrap();
+    for (name, length) in [("A", 980usize), ("B", 990), ("q2", 1000), ("t2", 1000), ("top", 3000), ("bot", 1000)] {
+        let sequence: String = (0..length).map(|i| ['A', 'C', 'G', 'T'][(i * 7 + i / 3) % 4]).collect();
+        writeln!(fasta, ">{name}\n{sequence}").unwrap();
+    }
+    drop(fasta);
+
+    let paf = ok_stdout(
+        run(
+            &binary,
+            work_dir,
+            &["query", "-a", "a.paf", "-i", "a.impg", "-r", "B:0-500", "-d", "0", "-o", "paf"],
+        ),
+        "query -o paf",
+    );
+    ok_stdout(
+        run(
+            &binary,
+            work_dir,
+            &[
+                "query", "-a", "a.paf", "-i", "a.impg", "-r", "B:0-500", "-d", "0", "-o",
+                "fasta+paf", "--sequence-files", "s.fa", "-O", "both",
+            ],
+        ),
+        "query -o fasta+paf",
+    );
+    let both = std::fs::read_to_string(work_dir.join("both.paf")).unwrap();
+    assert_eq!(rows_of(&both), rows_of(&paf));
+    assert!(both.contains("cg:Z:490=") || both.contains("cg:Z:400="), "{both}");
+}
+
+/// Two collinear reverse-strand fragments 20 bp apart on the query and 10 bp
+/// apart on the target merge into one PAF row under `-d 50`, as their forward
+/// mirror does.
+#[test]
+fn test_reverse_fragments_merge_across_a_gap() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path();
+    let binary = get_impg_binary();
+    let mut file = File::create(work_dir.join("g.paf")).unwrap();
+    for strand in ["+", "-"] {
+        let (q, t) = if strand == "+" { ("Qf", "Tf") } else { ("Qr", "Tr") };
+        let (t1, t2) = if strand == "+" { ((390, 490), (500, 600)) } else { ((500, 600), (390, 490)) };
+        writeln!(file, "{q}\t1000\t0\t100\t{strand}\t{t}\t1000\t{}\t{}\t100\t100\t60\tcg:Z:100=", t1.0, t1.1).unwrap();
+        writeln!(file, "{q}\t1000\t120\t220\t{strand}\t{t}\t1000\t{}\t{}\t100\t100\t60\tcg:Z:100=", t2.0, t2.1).unwrap();
+    }
+    drop(file);
+    ok_stdout(run(&binary, work_dir, &["index", "-a", "g.paf", "-i", "g.impg"]), "index");
+    for target in ["Tf:380-610", "Tr:380-610"] {
+        let rows = rows_of(&ok_stdout(
+            run(
+                &binary,
+                work_dir,
+                &["query", "-a", "g.paf", "-i", "g.impg", "-r", target, "-d", "50", "-o", "paf"],
+            ),
+            &format!("query {target}"),
+        ));
+        assert_eq!(rows.len(), 1, "{target}: {rows:?}");
+        assert_eq!((rows[0][2].as_str(), rows[0][3].as_str()), ("0", "220"), "{target}: {rows:?}");
+    }
+}

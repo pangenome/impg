@@ -6891,6 +6891,7 @@ fn run() -> io::Result<()> {
                 // internally (anchor emission + chain projection);
                 // an outer par_iter over tiles oversubscribes and
                 // actually slowed things down in measurement.
+                let mut streams: FxHashMap<&'static str, Box<dyn Write>> = FxHashMap::default();
                 for (target_name, (range_start, range_end), name) in &target_ranges {
                     let target_query_start = Instant::now();
                     let target_output_prefix =
@@ -6942,12 +6943,12 @@ fn run() -> io::Result<()> {
                             } else {
                                 "bed"
                             };
-                            let mut out = find_output_stream(&target_output_prefix, ext)?;
+                            let out = output_stream(&mut streams, &target_output_prefix, ext)?;
                             if resolved_format == "bedpe" {
                                 output_results_bedpe(
                                     &wrapper,
                                     &mut results,
-                                    &mut out,
+                                    out,
                                     &name,
                                     query.effective_merge_distance(),
                                     query.original_sequence_coordinates,
@@ -6956,7 +6957,7 @@ fn run() -> io::Result<()> {
                                 output_results_bed(
                                     &wrapper,
                                     &mut results,
-                                    &mut out,
+                                    out,
                                     &name,
                                     query.effective_merge_distance(),
                                     query.merge_strands_for_output("bed"),
@@ -7286,7 +7287,7 @@ fn run() -> io::Result<()> {
                             output_results_fasta(
                                 &wrapper,
                                 &mut results,
-                                &mut find_output_stream(&target_output_prefix, "fa")?,
+                                output_stream(&mut streams, &target_output_prefix, "fa")?,
                                 seq_idx,
                                 &name,
                                 query.effective_merge_distance(),
@@ -7364,6 +7365,7 @@ fn run() -> io::Result<()> {
                         format_duration(target_query_start.elapsed())
                     );
                 }
+                flush_streams(streams)?;
                 // Skip the rest of the normal query path
             } else {
                 // ─── Normal (alignment-based) query path ──────────────────────
@@ -7569,8 +7571,10 @@ fn run() -> io::Result<()> {
                     engine_cli.poa_scoring_str(),
                 )?;
 
-                // Process all target ranges in a unified loop
+                // Process all target ranges in a unified loop. Text outputs
+                // keep one stream per extension, so every BED row lands in it.
                 info!("Querying target ranges");
+                let mut streams: FxHashMap<&'static str, Box<dyn Write>> = FxHashMap::default();
                 for (target_name, target_range, name) in target_ranges {
                     let target_query_start = Instant::now();
                     let target_output_prefix =
@@ -7583,7 +7587,7 @@ fn run() -> io::Result<()> {
                         &impg,
                         &target_name,
                         target_range,
-                        resolved_output_format == "paf" || resolved_output_format == "bedpe", // Store CIGAR for PAF/BEDPE output
+                        matches!(resolved_output_format, "paf" | "bedpe" | "fasta+paf"), // Store CIGAR for PAF output
                         query.min_result_identity,
                         query.min_output_length,
                         query.transitive,
@@ -7601,7 +7605,7 @@ fn run() -> io::Result<()> {
                             output_results_bed(
                                 &impg,
                                 &mut results,
-                                &mut find_output_stream(&target_output_prefix, "bed")?,
+                                output_stream(&mut streams, &target_output_prefix, "bed")?,
                                 &name,
                                 query.effective_merge_distance(),
                                 query.merge_strands_for_output("bed"),
@@ -7614,7 +7618,7 @@ fn run() -> io::Result<()> {
                             output_results_bedpe(
                                 &impg,
                                 &mut results,
-                                &mut find_output_stream(&target_output_prefix, "bed")?,
+                                output_stream(&mut streams, &target_output_prefix, "bedpe")?,
                                 &name,
                                 query.effective_merge_distance(),
                                 query.original_sequence_coordinates,
@@ -7626,7 +7630,7 @@ fn run() -> io::Result<()> {
                             output_results_paf(
                                 &impg,
                                 &mut results,
-                                &mut find_output_stream(&target_output_prefix, "paf")?,
+                                output_stream(&mut streams, &target_output_prefix, "paf")?,
                                 &name,
                                 query.effective_merge_distance(),
                                 query.original_sequence_coordinates,
@@ -7723,7 +7727,7 @@ fn run() -> io::Result<()> {
                             output_results_maf(
                                 &impg,
                                 &mut results,
-                                &mut find_output_stream(&target_output_prefix, "maf")?,
+                                output_stream(&mut streams, &target_output_prefix, "maf")?,
                                 sequence_index.as_ref().unwrap(),
                                 &name,
                                 query.effective_merge_distance(),
@@ -7735,7 +7739,7 @@ fn run() -> io::Result<()> {
                             output_results_fasta(
                                 &impg,
                                 &mut results,
-                                &mut find_output_stream(&target_output_prefix, "fa")?,
+                                output_stream(&mut streams, &target_output_prefix, "fa")?,
                                 sequence_index.as_ref().unwrap(),
                                 &name,
                                 query.effective_merge_distance(),
@@ -7744,22 +7748,23 @@ fn run() -> io::Result<()> {
                             )?;
                         }
                         "fasta+paf" => {
+                            // The PAF takes the homologs before the FASTA
+                            // merge reorders `results` in place.
+                            let mut paf_results = results[1..].to_vec();
                             output_results_fasta(
                                 &impg,
                                 &mut results,
-                                &mut find_output_stream(&target_output_prefix, "fa")?,
+                                output_stream(&mut streams, &target_output_prefix, "fa")?,
                                 sequence_index.as_ref().unwrap(),
                                 &name,
                                 query.effective_merge_distance(),
                                 query.merge_strands_for_output("fasta"),
                                 reverse_complement,
                             )?;
-                            // Skip the first element (the input range) for PAF output
-                            results.remove(0);
                             output_results_paf(
                                 &impg,
-                                &mut results,
-                                &mut find_output_stream(&target_output_prefix, "paf")?,
+                                &mut paf_results,
+                                output_stream(&mut streams, &target_output_prefix, "paf")?,
                                 &name,
                                 query.effective_merge_distance(),
                                 query.original_sequence_coordinates,
@@ -7770,6 +7775,7 @@ fn run() -> io::Result<()> {
                             output_results_fasta_aln(
                                 &impg,
                                 &mut results,
+                                output_stream(&mut streams, &target_output_prefix, "fa")?,
                                 sequence_index.as_ref().unwrap(),
                                 name.clone(),
                                 query.effective_merge_distance(),
@@ -7840,6 +7846,7 @@ fn run() -> io::Result<()> {
                         format_duration(target_query_start.elapsed())
                     );
                 }
+                flush_streams(streams)?;
             } // end of else (normal query path)
         }
         Args::Refine {
@@ -10814,6 +10821,28 @@ fn output_path_for_basename(basename: &Option<String>, extension: &str) -> Optio
     })
 }
 
+/// The stream for `extension`, opened on first use and then reused, so a
+/// multi-row query (`-b`) appends every row instead of truncating the file.
+fn output_stream<'a>(
+    streams: &'a mut FxHashMap<&'static str, Box<dyn Write>>,
+    basename: &Option<String>,
+    extension: &'static str,
+) -> io::Result<&'a mut Box<dyn Write>> {
+    match streams.entry(extension) {
+        std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            Ok(e.insert(find_output_stream(basename, extension)?))
+        }
+    }
+}
+
+fn flush_streams(streams: FxHashMap<&'static str, Box<dyn Write>>) -> io::Result<()> {
+    for (_, mut stream) in streams {
+        stream.flush()?;
+    }
+    Ok(())
+}
+
 /// Helper function to return a Write implementer that is either standard output or a file with the
 /// appropriate basename and extension. When no basename is provided, uses standard output.
 fn find_output_stream(basename: &Option<String>, extension: &str) -> io::Result<Box<dyn Write>> {
@@ -11852,10 +11881,12 @@ fn perform_query(
             approximate_mode,
         )?;
         // Filter by minimum output length for regular queries
+        // (the input range at index 0 stays, as in transitive queries)
         if let Some(min_len) = min_output_length {
+            let mut index = 0usize;
             res.retain(|(query_interval, _, _)| {
-                let length = (query_interval.last - query_interval.first).abs();
-                length >= min_len
+                index += 1;
+                index == 1 || (query_interval.last - query_interval.first).abs() >= min_len
             });
         }
 
@@ -12437,6 +12468,7 @@ fn output_results_maf(
 fn output_results_fasta_aln(
     impg: &impl ImpgIndex,
     results: &mut Vec<AdjustedInterval>,
+    out: &mut dyn Write,
     sequence_index: &UnifiedSequenceIndex,
     _name: String,
     merge_distance: i32,
@@ -12457,8 +12489,7 @@ fn output_results_fasta_aln(
         sequence_index,
         scoring_params,
     );
-    print!("{fasta_aln}");
-    Ok(())
+    out.write_all(fasta_aln.as_bytes())
 }
 
 // Merge adjusted intervals by ignoring the target intervals (optimized for simple genomic interval merging in BED and GFA formats)
@@ -12705,8 +12736,10 @@ fn merge_adjusted_intervals(results: &mut Vec<AdjustedInterval>, merge_distance:
                             next_target.first - current_target.last,
                         )
                     } else {
+                        // Reverse: `next` follows `current` on the query and
+                        // precedes it on the target.
                         (
-                            current_query.first - next_query.last,
+                            next_query.last - current_query.first,
                             current_target.first - next_target.last,
                         )
                     };
