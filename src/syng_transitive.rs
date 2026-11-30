@@ -1412,8 +1412,10 @@ pub fn query_transitive_ext_with_seed_filter(
     // dense regions (same node hit from many overlapping frontier ranges).
     let mut visited_nodes: FxHashSet<u32> = FxHashSet::default();
 
-    let mut frontier: Vec<(String, u64, u64)> =
-        vec![(query_name.to_string(), query_start, query_end)];
+    // Each frontier range carries its strand relative to the queried range;
+    // a hop's strand is relative to its frontier range, so the two compose.
+    let mut frontier: Vec<(String, u64, u64, char)> =
+        vec![(query_name.to_string(), query_start, query_end, '+')];
     let mut all_hits: Vec<HomologousInterval> = Vec::new();
 
     for depth in 0..max_depth {
@@ -1424,8 +1426,8 @@ pub fn query_transitive_ext_with_seed_filter(
         // land inside syncmer-connected neighborhoods, so extending them
         // compounds BFS fan-out without adding new reach.
         let hop_extension = if depth == 0 { query_extension } else { 0 };
-        let mut next_frontier: Vec<(String, u64, u64)> = Vec::new();
-        for (q_name, q_start, q_end) in &frontier {
+        let mut next_frontier: Vec<(String, u64, u64, char)> = Vec::new();
+        for (q_name, q_start, q_end, q_strand) in &frontier {
             let hits = match one_hop_ext_visited_with_seed_filter(
                 syng_index,
                 q_name,
@@ -1451,10 +1453,13 @@ pub fn query_transitive_ext_with_seed_filter(
                 }
             };
             let hits = merge_nearby_on_same_path(hits, merge_distance);
-            for hit in hits {
+            for mut hit in hits {
+                if *q_strand == '-' {
+                    hit.strand = if hit.strand == '+' { '-' } else { '+' };
+                }
                 let key = (hit.genome.clone(), hit.start, hit.end, hit.strand);
                 if visited.insert(key) {
-                    next_frontier.push((hit.genome.clone(), hit.start, hit.end));
+                    next_frontier.push((hit.genome.clone(), hit.start, hit.end, hit.strand));
                     all_hits.push(hit);
                 }
             }
