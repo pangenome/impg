@@ -72,6 +72,67 @@ fn ensure(condition: bool, message: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Global-to-locality node correspondence keyed on |node|: a read from
+/// either strand carries the same vertex with opposite sign, so the map
+/// stores the image of the positive orientation and lookups carry the
+/// sign over.
+#[derive(Default)]
+struct NodeMap(HashMap<u32, i32>);
+
+impl NodeMap {
+    /// Adds `from -> to`; true when new, an error when it contradicts an
+    /// earlier pair.
+    fn insert(&mut self, from: i32, to: i32) -> io::Result<bool> {
+        let to = if from < 0 { -to } else { to };
+        match self.0.entry(from.unsigned_abs()) {
+            std::collections::hash_map::Entry::Occupied(o) => {
+                ensure(*o.get() == to, "conflicting node correspondence")?;
+                Ok(false)
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(to);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Pairs two canonical walks of the same sequence by anchor position
+    /// and returns the number of new pairs. The locality dictionary is a
+    /// subset of the global one, so every locality anchor position must
+    /// appear in the global walk; global-only anchors (the superset
+    /// class) have no locality node and stay unmapped.
+    fn pair_walks(&mut self, local_walk: &[(i32, u64)], global_walk: &[(i32, u64)]) -> io::Result<usize> {
+        let global_by_pos: HashMap<u64, i32> =
+            global_walk.iter().map(|&(node, pos)| (pos, node)).collect();
+        let mut added = 0usize;
+        for &(lnode, lpos) in local_walk {
+            let gnode = *global_by_pos
+                .get(&lpos)
+                .ok_or_else(|| invalid("locality anchor position absent from the global walk"))?;
+            added += usize::from(self.insert(gnode, lnode)?);
+        }
+        Ok(added)
+    }
+
+    fn get(&self, node: i32) -> Option<i32> {
+        let to = *self.0.get(&node.unsigned_abs())?;
+        Some(if node < 0 { -to } else { to })
+    }
+
+    fn contains(&self, node: i32) -> bool {
+        self.0.contains_key(&node.unsigned_abs())
+    }
+
+    /// The mapped vertices, positive orientation.
+    fn nodes(&self) -> impl Iterator<Item = i32> + '_ {
+        self.0.keys().map(|&node| node as i32)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 fn rss_now_kb() -> u64 {
     read_proc_status_kb().map(|(rss, _)| rss).unwrap_or(0)
 }
@@ -1587,8 +1648,8 @@ fn build_global_identity_node_map(
     agc: &AgcIndex,
     universe: &[UniverseRow],
     record_origin: u64,
-) -> io::Result<(HashMap<i32, i32>, usize, usize)> {
-    let mut node_map: HashMap<i32, i32> = HashMap::new();
+) -> io::Result<(NodeMap, usize, usize)> {
+    let mut node_map = NodeMap::default();
     let mut expressibility_pairs = 0usize;
     let mut record_names: BTreeSet<&str> = BTreeSet::new();
     for row in universe {
@@ -1635,14 +1696,8 @@ fn build_global_identity_node_map(
         )?;
         let walk = mem_records::canonical_anchor_walk(global, &content)?;
         for &(node, _position) in &walk {
-            match node_map.entry(node) {
-                std::collections::hash_map::Entry::Occupied(o) => {
-                    ensure(*o.get() == node, "conflicting identity entry")?;
-                }
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(node);
-                    expressibility_pairs += 1;
-                }
+            if node_map.insert(node, node)? {
+                expressibility_pairs += 1;
             }
         }
     }
@@ -1818,7 +1873,7 @@ fn readset_hashes(path: &Path, label: &str) -> io::Result<HashSet<u64>> {
 /// gate-able (the census and cache must come out identical).
 fn scan_shard_file(
     path: &Path,
-    node_map: &HashMap<i32, i32>,
+    node_map: &NodeMap,
     territory_nodes_abs: &HashSet<u32>,
     mode: RemapMode,
     local_panel: Option<&SyngIndex>,
@@ -1834,7 +1889,7 @@ fn scan_shard_file(
 
 fn scan_packets(
     batches: impl Iterator<Item = io::Result<Vec<Vec<u8>>>>,
-    node_map: &HashMap<i32, i32>,
+    node_map: &NodeMap,
     territory_nodes_abs: &HashSet<u32>,
     mode: RemapMode,
     local_panel: Option<&SyngIndex>,
@@ -1889,7 +1944,7 @@ fn scan_packets(
                 if mode == RemapMode::LocalDerive {
                     // the global routing signal: any globally-mappable node
                     let routed = read.records.iter().any(|(_, walk)| {
-                        walk.iter().any(|&(node, _)| node_map.contains_key(&node))
+                        walk.iter().any(|&(node, _)| node_map.contains(node))
                     });
                     if !routed {
                         return Ok((Vec::new(), false));
@@ -1962,7 +2017,7 @@ fn scan_packets(
 /// cuts (proven by the cut2-control-L4 byte-identity run).
 fn cut_records(
     records: &[(Vec<u64>, OwnWalk)],
-    node_map: &HashMap<i32, i32>,
+    node_map: &NodeMap,
     territory_nodes_abs: &HashSet<u32>,
     partial: bool,
     out: &mut Vec<Option<(Vec<u64>, OwnWalk, bool)>>,
@@ -1986,8 +2041,8 @@ fn cut_records(
         let mut mapped = Vec::with_capacity(anchors.len());
         let mut all_mapped = true;
         for &(node, pos) in &anchors {
-            match node_map.get(&node) {
-                Some(&local) => mapped.push((local, pos)),
+            match node_map.get(node) {
+                Some(local) => mapped.push((local, pos)),
                 None => {
                     all_mapped = false;
                     break;
@@ -2002,8 +2057,8 @@ fn cut_records(
         let mut walk_mapped = Vec::with_capacity(walk.len());
         let mut walk_ok = true;
         for &(node, pos) in walk {
-            match node_map.get(&node) {
-                Some(&local) => walk_mapped.push((local, pos)),
+            match node_map.get(node) {
+                Some(local) => walk_mapped.push((local, pos)),
                 None => {
                     walk_ok = false;
                     break;
@@ -2029,11 +2084,11 @@ fn cut_records(
 fn partial_remap(
     tokens: &[u64],
     walk: &OwnWalk,
-    node_map: &HashMap<i32, i32>,
+    node_map: &NodeMap,
 ) -> io::Result<Option<(Vec<u64>, OwnWalk)>> {
     let mut own_kept: OwnWalk = Vec::with_capacity(walk.len());
     for &(node, pos) in walk {
-        if let Some(&local) = node_map.get(&node) {
+        if let Some(local) = node_map.get(node) {
             own_kept.push((local, pos));
         }
     }
@@ -2212,7 +2267,7 @@ fn run_cut(
     // universe rows by their own record headers and fetches the
     // per-row slices from the AGC by coordinate — no locus.fa, no
     // locality syng, no node map (conversion-not-materialization).
-    let node_map: HashMap<i32, i32>;
+    let node_map: NodeMap;
     let node_map_pairs: usize;
     let mut offset_variants: BTreeMap<String, u64> = BTreeMap::new();
     let territory;
@@ -2400,7 +2455,7 @@ fn run_cut(
             let mut store =
                 crate::genome_inference::evidence_store::EvidenceStore::open(&store_prefix)?;
             let (keys, unresolved) =
-                store.buckets_for_nodes(node_map.keys().copied(), &positions);
+                store.buckets_for_nodes(node_map.nodes(), &positions);
             // THE NODE->READ POSTINGS AS THE CANDIDATE SUPPLY (env-gated,
             // default OFF = the unfiltered bucket fetch). The buckets are
             // locus-granular (~10 kb), so a territory's bucket set holds every
@@ -2421,7 +2476,7 @@ fn run_cut(
                 .transpose()?;
             let packets = match &postings {
                 Some(postings) => {
-                    let (incidences, candidates) = postings.mark(node_map.keys().copied());
+                    let (incidences, candidates) = postings.mark(node_map.nodes());
                     let (packets, filtered) =
                         store.packets_for_buckets_filtered(&keys, |read| candidates.contains(read))?;
                     // Report the ratio that is attributable to the postings.
@@ -2635,7 +2690,7 @@ struct GlobalBatchTerritory {
     /// node_map: the territory's own canonical anchors, every node
     /// remapped to itself — the evidence filter, in the panel's own
     /// frame).
-    node_map: HashMap<i32, i32>,
+    node_map: NodeMap,
     node_map_pairs: usize,
     component_contig_source: String,
     /// THE RESTRICTED CENSUS PROFILE'S BASIS (the §10.6.17 product
@@ -2657,7 +2712,7 @@ struct BatchTerritory {
     k: u64,
     territory: TerritoryIndex,
     territory_nodes_abs: HashSet<u32>,
-    node_map: HashMap<i32, i32>,
+    node_map: NodeMap,
     node_map_pairs: usize,
     offset_variants: BTreeMap<String, u64>,
 }
@@ -2792,9 +2847,9 @@ fn map_locus_sources(
     panel: &SyngIndex,
     agc: &AgcIndex,
     sources: &HashMap<String, Vec<u8>>,
-    mut slice_global_nodes: Option<&mut HashSet<i32>>,
+    mut slice_global_nodes: Option<&mut HashSet<u32>>,
 ) -> io::Result<(
-    HashMap<i32, i32>,
+    NodeMap,
     usize,
     usize,
     BTreeMap<String, u64>,
@@ -2807,7 +2862,7 @@ fn map_locus_sources(
     // is derived from the substrate's own statement, with the offset
     // convention (exact or one-base-earlier) verified by sequence
     // identity against the AGC.
-    let mut node_map: HashMap<i32, i32> = HashMap::new();
+    let mut node_map = NodeMap::default();
     let mut node_map_pairs = 0usize;
     let mut global_only_anchor_total = 0usize;
     let mut offset_variants: BTreeMap<String, u64> = BTreeMap::new();
@@ -2850,33 +2905,10 @@ fn map_locus_sources(
         let global_walk = mem_records::canonical_anchor_walk(global, &global_seq)?;
         if let Some(nodes) = slice_global_nodes.as_deref_mut() {
             for &(gnode, _pos) in &global_walk {
-                nodes.insert(gnode);
+                nodes.insert(gnode.unsigned_abs());
             }
         }
-        // The locality dictionary is a subset of the global one, so every
-        // locality anchor position must appear in the global walk; the
-        // global walk may carry EXTRA anchors (the superset class). Pair
-        // on the locality positions (the true correspondence); the
-        // global-only positions have no locality node and stay unmapped.
-        let global_by_pos: HashMap<u64, i32> =
-            global_walk.iter().map(|&(node, pos)| (pos, node)).collect();
-        for &(lnode, lpos) in &local_walk {
-            let gnode = *global_by_pos
-                .get(&lpos)
-                .ok_or_else(|| invalid("locality anchor position absent from the global walk"))?;
-            match node_map.entry(gnode) {
-                std::collections::hash_map::Entry::Occupied(o) => {
-                    ensure(
-                        *o.get() == lnode,
-                        "conflicting node correspondence",
-                    )?;
-                }
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(lnode);
-                    node_map_pairs += 1;
-                }
-            }
-        }
+        node_map_pairs += node_map.pair_walks(&local_walk, &global_walk)?;
         global_only_anchor_total += global_walk
             .len()
             .checked_sub(local_walk.len())
@@ -2897,7 +2929,7 @@ fn batch_build_node_map(
     agc: &AgcIndex,
     sources: &HashMap<String, Vec<u8>>,
 ) -> io::Result<(
-    HashMap<i32, i32>,
+    NodeMap,
     usize,
     usize,
     BTreeMap<String, u64>,
@@ -3421,7 +3453,7 @@ fn run_cut_batch(
     // that territory's node map).
     let mut routing: HashMap<i32, Vec<u16>> = HashMap::new();
     for (index, t) in territories.iter().enumerate() {
-        for &gnode in t.node_map.keys() {
+        for gnode in t.node_map.nodes() {
             routing.entry(gnode).or_default().push(index as u16);
         }
     }
@@ -3493,7 +3525,7 @@ fn run_cut_batch(
                         let mut routed: Vec<u16> = Vec::new();
                         for (_, walk) in &read.records {
                             for &(node, _) in walk {
-                                if let Some(list) = routing_ref.get(&node) {
+                                if let Some(list) = routing_ref.get(&(node.unsigned_abs() as i32)) {
                                     routed.extend_from_slice(list);
                                 }
                             }
@@ -3574,39 +3606,7 @@ fn run_cut_batch(
             batch_emit_territory(t, files, load_seconds, scan_seconds, &started)
         })
         .collect();
-    let mut n_emit_failed = 0usize;
-    for ((name, out_dir), result) in emit_specs.into_iter().zip(emissions) {
-        match result {
-            Ok(summary) => eprintln!("[cut-batch] {}: {}", summary["name"], summary),
-            Err(e) => {
-                // FAIL-CLOSED, ISOLATED: the territory is refused (its
-                // partial outputs removed, the failure named on disk);
-                // the batch's other territories proceed.
-                n_emit_failed += 1;
-                let _ = std::fs::write(out_dir.join("CUT-FAILED.txt"), format!("{e}\n"));
-                for f in [
-                    "cut-census.jsonl",
-                    "cut-cache.bin",
-                    "cut-reads.fasta",
-                    "cut-stats.json",
-                ] {
-                    let _ = std::fs::remove_file(out_dir.join(f));
-                }
-                eprintln!(
-                    "[cut-batch] {}: EMISSION FAILED (fail-closed, isolated): {e}",
-                    name
-                );
-            }
-        }
-    }
-    eprintln!(
-        "[cut-batch] DONE: {} territories in {:.0}s (peak RSS {}kB, {} emission-failures)",
-        n_terr,
-        started.elapsed().as_secs_f64(),
-        rss_now_kb(),
-        n_emit_failed
-    );
-    Ok(())
+    settle_emissions("cut-batch", emit_specs, emissions, n_terr, &started)
 }
 
 
@@ -3830,7 +3830,7 @@ fn cut_batch_global_with(
     // single cut's all-or-nothing remap drops them).
     let mut routing: HashMap<i32, Vec<u16>> = HashMap::new();
     for (index, t) in territories.iter().enumerate() {
-        for &gnode in t.node_map.keys() {
+        for gnode in t.node_map.nodes() {
             routing.entry(gnode).or_default().push(index as u16);
         }
     }
@@ -3946,7 +3946,7 @@ fn cut_batch_global_with(
                         let mut routed: Vec<u16> = Vec::new();
                         for (_, walk) in &read.records {
                             for &(node, _) in walk {
-                                if let Some(list) = routing_ref.get(&node) {
+                                if let Some(list) = routing_ref.get(&(node.unsigned_abs() as i32)) {
                                     routed.extend_from_slice(list);
                                 }
                             }
@@ -4050,40 +4050,52 @@ fn cut_batch_global_with(
             batch_global_emit_territory(&global, t, files, load_seconds, scan_seconds, &started)
         })
         .collect();
-    let mut n_emit_failed = 0usize;
+    settle_emissions("cut-batch-global", emit_specs, emissions, n_terr, &started)
+}
+
+/// Reports every territory's emission. A failed territory is refused in
+/// isolation (its partial outputs removed, the error written to
+/// CUT-FAILED.txt) so the other territories keep their cuts; the batch
+/// then fails, naming the refused territories.
+fn settle_emissions(
+    tag: &str,
+    emit_specs: Vec<(String, PathBuf)>,
+    emissions: Vec<io::Result<serde_json::Value>>,
+    n_terr: usize,
+    started: &Instant,
+) -> io::Result<()> {
+    let mut failed: Vec<String> = Vec::new();
     for ((name, out_dir), result) in emit_specs.into_iter().zip(emissions) {
         match result {
-            Ok(summary) => eprintln!("[cut-batch-global] {}: {}", summary["name"], summary),
+            Ok(summary) => eprintln!("[{tag}] {}: {}", summary["name"], summary),
             Err(e) => {
-                // FAIL-CLOSED, ISOLATED (the local batch's own rule): the
-                // territory is refused, its partial outputs removed, the
-                // failure named on disk; the batch's other territories
-                // proceed.
-                n_emit_failed += 1;
-                let _ = std::fs::write(out_dir.join("CUT-FAILED.txt"), format!("{e}\n"));
-                for f in [
-                    "cut-census.jsonl",
-                    "cut-cache.bin",
-                    "cut-reads.fasta",
-                    "cut-stats.json",
-                ] {
-                    let _ = std::fs::remove_file(out_dir.join(f));
+                eprintln!("[{tag}] {name}: EMISSION FAILED (fail-closed, isolated): {e}");
+                std::fs::write(out_dir.join("CUT-FAILED.txt"), format!("{e}\n"))?;
+                for f in ["cut-census.jsonl", "cut-cache.bin", "cut-reads.fasta", "cut-stats.json"] {
+                    match std::fs::remove_file(out_dir.join(f)) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
                 }
-                eprintln!(
-                    "[cut-batch-global] {}: EMISSION FAILED (fail-closed, isolated): {e}",
-                    name
-                );
+                failed.push(name);
             }
         }
     }
     eprintln!(
-        "[cut-batch-global] DONE: {} territories in {:.0}s (peak RSS {}kB, {} emission-failures)",
-        n_terr,
+        "[{tag}] DONE: {n_terr} territories in {:.0}s (peak RSS {}kB, {} emission-failures)",
         started.elapsed().as_secs_f64(),
         rss_now_kb(),
-        n_emit_failed
+        failed.len()
     );
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "[{tag}] {} of {n_terr} territories failed emission (CUT-FAILED.txt in each): {}",
+            failed.len(),
+            failed.join(", ")
+        )))
+    }
 }
 
 /// THE COMBINED CUT+CALL PROCESS (the shared-index seam): parse the
@@ -4138,7 +4150,9 @@ fn run_cut_call_batch_global(
     let agc = AgcIndex::build_from_files(&[agc_path.display().to_string()])?;
     let load_seconds = load_started.elapsed().as_secs_f64();
     let cut_started = Instant::now();
-    cut_batch_global_with(&global, &agc, shards_dir, specs, load_seconds)?;
+    // A territory whose cut failed is reported after the calls, so the
+    // other territories still get called.
+    let cut_result = cut_batch_global_with(&global, &agc, shards_dir, specs, load_seconds);
     eprintln!(
         "[cut-call-batch-global] cut phase done in {:.0}s; calling {} territories over the loaded panel",
         cut_started.elapsed().as_secs(),
@@ -4183,6 +4197,7 @@ fn run_cut_call_batch_global(
         calls_started.elapsed().as_secs(),
         call_rows.len()
     );
+    cut_result?;
     for result in call_results {
         result?;
     }
@@ -4778,13 +4793,13 @@ pub fn fork_cut_call_batch_global_specs(
                     // form exactly, and the width-4 chunk is the
                     // committed batch shape).
                     let cut_started = Instant::now();
-                    cut_batch_global_with(
+                    let cut_result = cut_batch_global_with(
                         shared_panel,
                         &agc,
                         shards_dir,
                         chunk_specs.to_vec(),
                         load_seconds,
-                    )?;
+                    );
                     eprintln!(
                         "[fork-cut-call-batch-global] child chunk={chunk} cut phase done in {:.0}s",
                         cut_started.elapsed().as_secs()
@@ -4863,6 +4878,7 @@ pub fn fork_cut_call_batch_global_specs(
                             far_bin_prune,
                             &shared_inputs,
                         );
+                        cut_result?;
                         for result in results {
                             result?;
                         }
@@ -5039,12 +5055,12 @@ struct TraceClassSpec {
 
 struct TraceLocality {
     name: String,
-    node_map: HashMap<i32, i32>,
+    node_map: NodeMap,
     territory_nodes_abs: HashSet<u32>,
     /// Every global node id appearing in any locality slice's global
     /// canonical walk (the in-slice reference for the unmapped-anchor
     /// split).
-    slice_global_nodes: HashSet<i32>,
+    slice_global_nodes: HashSet<u32>,
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -5115,14 +5131,14 @@ fn trace_classify_record(
     let mut mapped = Vec::with_capacity(anchors.len());
     let mut unmapped = Vec::new();
     for &(node, pos) in &anchors {
-        match locality.node_map.get(&node) {
-            Some(&local) => mapped.push((local, pos)),
-            None => unmapped.push((node, locality.slice_global_nodes.contains(&node))),
+        match locality.node_map.get(node) {
+            Some(local) => mapped.push((local, pos)),
+            None => unmapped.push((node, locality.slice_global_nodes.contains(&node.unsigned_abs()))),
         }
     }
     let mut walk_mapped = 0usize;
     for &(node, _) in walk {
-        if locality.node_map.contains_key(&node) {
+        if locality.node_map.contains(node) {
             walk_mapped += 1;
         }
     }
@@ -5359,7 +5375,7 @@ fn trace_load_locality(
         .iter()
         .map(|&(node, _, _)| node.unsigned_abs())
         .collect();
-    let mut slice_global_nodes: HashSet<i32> = HashSet::new();
+    let mut slice_global_nodes: HashSet<u32> = HashSet::new();
     let (node_map, _, _, _) =
         map_locus_sources(global, &panel, agc, &sources, Some(&mut slice_global_nodes))?;
     eprintln!(
@@ -5744,6 +5760,45 @@ mod global_frame_tests {
             out.push(b"ACGT"[(state >> 33) as usize % 4]);
         }
         out
+    }
+
+    /// A read and its reverse complement carry the same vertices with
+    /// opposite signs, so the remap must keep both or neither.
+    #[test]
+    fn reverse_strand_reads_remap_like_forward_reads() {
+        let params = SyncmerParams { k: 4, w: 7, seed: 7 };
+        let chromosome = deterministic_sequence(0x5eed, 2000);
+        let record = chromosome[400..1400].to_vec();
+        let global = SyngIndex::build(
+            params,
+            vec![("A#0#chr1".to_string(), chromosome.clone())].into_iter(),
+        );
+        let local = SyngIndex::build(
+            params,
+            vec![("A#0#chr1:400-1400".to_string(), record.clone())].into_iter(),
+        );
+        let local_walk = mem_records::canonical_anchor_walk(&local, &record).unwrap();
+        let global_walk = mem_records::canonical_anchor_walk(&global, &record).unwrap();
+        let mut node_map = NodeMap::default();
+        assert!(node_map.pair_walks(&local_walk, &global_walk).unwrap() > 0);
+        let territory: HashSet<u32> =
+            local_walk.iter().map(|&(node, _)| node.unsigned_abs()).collect();
+        let (mut forward, mut reverse) = (0usize, 0usize);
+        for start in (100..880).step_by(20) {
+            let read = &record[start..start + 120];
+            for (seq, kept) in [
+                (read.to_vec(), &mut forward),
+                (crate::graph::reverse_complement(read), &mut reverse),
+            ] {
+                let mut out = Vec::new();
+                cut_records(&derive_read(&global, &seq).unwrap(), &node_map, &territory, false, &mut out)
+                    .unwrap();
+                *kept += out.iter().filter(|r| matches!(r, Some((_, _, true)))).count();
+            }
+        }
+        eprintln!("kept records touching the territory: forward {forward}, reverse {reverse}");
+        assert!(forward > 0);
+        assert_eq!(forward, reverse);
     }
 
     #[test]
