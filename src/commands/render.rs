@@ -103,13 +103,17 @@ fn render_syng_native(config: &RenderConfig<'_>) -> io::Result<()> {
     render_bundle::write_translation_tsv(&paths.translation_tsv, &tables)?;
 
     if config.emit_gfa {
+        let utf8 = |path: &Path| {
+            path.to_str().map(str::to_string).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not UTF-8", path.display()))
+            })
+        };
+        // The rendered FASTA fills the bases between syncmers, not N.
         syng2gfa::run(
             &syng_prefix,
-            paths.graph_gfa.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "graph GFA path is not UTF-8")
-            })?,
+            &utf8(&paths.graph_gfa)?,
             syng2gfa::GfaVersion::V1_0,
-            &[],
+            &[utf8(&paths.rendered_fasta)?],
             config.syng_gfa_mode,
         )?;
     }

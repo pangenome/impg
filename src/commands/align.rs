@@ -519,11 +519,18 @@ fn run_alignments(
 
     // Run alignments for each unique file pair
     let paf_output_path = format!("{}/alignments.paf", output_dir);
-    let mut combined_writer = BufWriter::new(File::create(&paf_output_path)?);
+    let paf_output = matches!(config.output_format, AlignOutputFormat::Paf);
+    let mut combined_writer = if paf_output {
+        Some(BufWriter::new(File::create(&paf_output_path)?))
+    } else {
+        None
+    };
 
-    // Self-alignment (single file pair, query==target): delegate entirely to
+    // PAF self-alignment (single file pair, query==target): delegate entirely to
     // sweepga::align_self_paf() which handles both batched and unbatched paths.
-    let is_self_alignment = file_pairs.len() == 1 && file_pairs[0].0 == file_pairs[0].1;
+    // A .1aln self-alignment goes through the per-pair loop below.
+    let is_self_alignment =
+        paf_output && file_pairs.len() == 1 && file_pairs[0].0 == file_pairs[0].1;
 
     if is_self_alignment {
         let fasta_path = Path::new(&file_pairs[0].0);
@@ -554,7 +561,8 @@ fn run_alignments(
         .map_err(|e| io::Error::other(format!("{} alignment failed: {}", config.aligner, e)))?;
 
         // Apply filtering unless --no-filter and stream to combined output
-        append_filtered_paf(paf_temp, config, avg_len, &mut combined_writer)?;
+        let writer = combined_writer.as_mut().expect("PAF output has a writer");
+        append_filtered_paf(paf_temp, config, avg_len, writer)?;
     } else {
         for (pair_idx, (query_path, target_path)) in file_pairs.iter().enumerate() {
             if config.show_progress {
@@ -610,7 +618,8 @@ fn run_alignments(
                         })?;
 
                     // Apply filtering unless --no-filter and stream to combined output
-                    append_filtered_paf(paf_temp, config, avg_len, &mut combined_writer)?;
+                    let writer = combined_writer.as_mut().expect("PAF output has a writer");
+                    append_filtered_paf(paf_temp, config, avg_len, writer)?;
                 }
                 AlignOutputFormat::JobList => unreachable!(),
             }
@@ -620,7 +629,9 @@ fn run_alignments(
         drop(pairs_file);
     }
 
-    combined_writer.flush()?;
+    if let Some(mut writer) = combined_writer {
+        writer.flush()?;
+    }
 
     if config.show_progress {
         match config.output_format {

@@ -132,6 +132,11 @@ fn parse_subset_filter(contents: &str) -> SubsetFilter {
         let no_coords = trimmed.split(':').next().unwrap_or(trimmed);
         filter.normalized.insert(no_coords.to_string());
 
+        // A full PanSN name (sample#hap#contig) selects that contig only; a
+        // shorter line selects a whole sample or haplotype.
+        if no_coords.matches('#').count() >= 2 {
+            continue;
+        }
         if let Some((sample, hap)) = extract_sample_and_hap(no_coords) {
             if let Some(hap) = hap {
                 self_insert_sample_hap(&mut filter.sample_haps, sample, hap);
@@ -176,8 +181,7 @@ fn extract_sample_and_hap(name: &str) -> Option<(&str, Option<&str>)> {
 
     if let Some((sample, rest)) = name.split_once('#') {
         let hap_fragment = rest.split('#').next().unwrap_or(rest);
-        let hap = extract_leading_digits(hap_fragment);
-        return Some((sample, hap));
+        return Some((sample, (!hap_fragment.is_empty()).then_some(hap_fragment)));
     }
 
     if !name.contains(':') && !name.trim().is_empty() {
@@ -208,5 +212,17 @@ mod tests {
         // Exact hashed names
         assert!(filter.matches("HG00098#2#chr5"));
         assert!(!filter.matches("HG00098#1#chr5"));
+        assert!(!filter.matches("HG00098#2#chr6"));
+    }
+
+    #[test]
+    fn test_subset_filter_haplotype_names_are_exact() {
+        let filter = parse_subset_filter("HG002#mat
+CHM13#0#chrX
+");
+        assert!(filter.matches("HG002#mat#chr1"));
+        assert!(!filter.matches("HG002#pat#chr1"));
+        assert!(filter.matches("CHM13#0#chrX:0-100"));
+        assert!(!filter.matches("CHM13#0#chr1"));
     }
 }
