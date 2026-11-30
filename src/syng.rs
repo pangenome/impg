@@ -2154,16 +2154,7 @@ fn matched_syncmers_in_sequence_impl(
 fn reverse_complement_into(seq: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(seq.len());
-    for &base in seq.iter().rev() {
-        out.push(match base {
-            b'A' | b'a' => b'T',
-            b'T' | b't' => b'A',
-            b'C' | b'c' => b'G',
-            b'G' | b'g' => b'C',
-            b'N' | b'n' => b'N',
-            _ => base,
-        });
-    }
+    out.extend(seq.iter().rev().map(|&base| crate::graph::complement_base(base)));
 }
 
 fn orient_reverse_query_syncmers(
@@ -3211,6 +3202,11 @@ impl SyngIndex {
     /// Number of syncmer nodes stored in the KmerHash (valid IDs are `1..=N`).
     pub fn num_syncmer_nodes(&self) -> usize {
         unsafe { (*self.kmer_hash).max as usize }
+    }
+
+    /// On-disk seed-policy metadata version; reading a legacy index never upgrades it.
+    pub fn metadata_version(&self) -> u32 {
+        self.metadata_version
     }
 
     /// Syncmer node length in bp (= `w + k`).

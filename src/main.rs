@@ -3,12 +3,12 @@
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use coitrees::{Interval, IntervalTree};
 use crossbeam_channel as channel;
-use impg::alignment_record::{AlignmentFormat, AlignmentRecord, Strand};
+use impg::alignment_record::{AlignmentFormat, AlignmentRecord};
 use impg::commands::{
     ensure_parent_dir, genotype, graph, infer, lace, partition, read_text_from_path_or_stdin,
     refine, render, similarity, write_text_to_path_or_stdout,
 };
-use impg::impg::{AdjustedInterval, CigarOp, Impg};
+use impg::impg::{push_cigar_run, AdjustedInterval, CigarOp, Impg};
 use impg::impg_index::{ImpgIndex, ImpgWrapper};
 use impg::multi_impg::MultiImpg;
 use impg::onealn::OneAlnParser;
@@ -5907,6 +5907,29 @@ GFA engine shorthand:
         common: CommonOpts,
     },
 
+    /// Audit exact junction words and longer same-path placements on assembled SYNG panel paths
+    JunctionQuery {
+        /// Immutable SYNG prefix; coordinate authority only (no patient inference)
+        #[arg(short = 'a', long)]
+        index: String,
+        /// Source AGC with the same named paths and lengths
+        #[arg(long)]
+        assemblies: String,
+        /// JSONL: id, end1/end2 [PanSN path, interbase cut, L/R], insert (null if unknown), coupled cut pairs
+        #[arg(long)]
+        models: String,
+        /// Private output directory; hash-bound, resumable haplotype checkpoints
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// Limit to complete PanSN sample#haplotype groups. Default: all groups in the index
+        #[arg(long, value_delimiter = ',')]
+        sets: Vec<String>,
+        /// Maximum displayed same-path examples per model (never limits search or counts)
+        #[arg(long, default_value_t = 4)]
+        examples: usize,
+        #[clap(flatten)]
+        common: CommonOpts,
+    },
     /// (experimental) Map sequences to a syng index using exact shared syncmers
     Map {
         /// Syng index prefix or .1khash/.1gbwt/.spos/.pstep/.names/.meta path
@@ -9466,6 +9489,11 @@ fn run() -> io::Result<()> {
 
             impg::commands::align::run_align(fasta_files, &output_dir, config)?;
         }
+        Args::JunctionQuery { index, assemblies, models, out, sets, examples, common } => {
+            initialize_threads_and_log(&common);
+            let prefix = detect_syng_prefix(&index).unwrap_or(index);
+            impg::commands::junction_query::run(&prefix, &assemblies, &models, &out, &sets, examples)?;
+        }
         Args::Map {
             index,
             query,
@@ -11290,6 +11318,10 @@ fn load_or_build_per_file_index(
         };
 
         let completed = AtomicUsize::new(0);
+        // Indices build at once: each gets its share of the threads, so the
+        // PAF text held stays about 1 MiB per thread in total
+        let index_threads = NonZeroUsize::new(threads.get() / indices_to_build.len().clamp(1, threads.get()))
+            .expect("threads >= indices in parallel");
 
         // Build indices in parallel
         let build_results: Vec<io::Result<()>> = indices_to_build
@@ -11304,7 +11336,7 @@ fn load_or_build_per_file_index(
                 let single_file = vec![aln_file.clone()];
                 let impg = build_single_index(
                     &single_file,
-                    threads,
+                    index_threads,
                     Some(index_path.to_string_lossy().as_ref()),
                     sequence_files,
                     false,
@@ -11337,6 +11369,10 @@ fn load_or_build_per_file_index(
             result?;
         }
     }
+
+    index_paths
+        .par_iter()
+        .try_for_each(|path| check_index_direction(&path.to_string_lossy(), bidirectional))?;
 
     // Load MultiImpg from all per-file indices
     let multi = if let Some(list_path) = alignment_list {
@@ -11455,6 +11491,7 @@ fn load_or_build_single_index(
 
     // Load existing index
     info!("Reading IMPG index from {index_file}");
+    check_index_direction(&index_file, bidirectional)?;
 
     // Check if all alignment files are newer than the index
     let index_file_metadata = std::fs::metadata(&index_file)?;
@@ -11479,6 +11516,25 @@ fn load_or_build_single_index(
     let reader = BufReader::new(file);
 
     Impg::load_from_file(reader, alignment_files, index_file, sequence_files)
+}
+
+/// Refuse an index built in the other direction than the one this run asks for:
+/// an existing bidirectional index answered `--unidirectional` with reverse edges.
+fn check_index_direction(index_file: &str, bidirectional: bool) -> io::Result<()> {
+    let built = impg::impg::index_built_bidirectional(index_file)?;
+    if built == bidirectional {
+        return Ok(());
+    }
+    let name = |b: bool| if b { "bidirectional" } else { "unidirectional" };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "The index '{index_file}' is {}, but this run asks for a {} index. \
+             Rebuild it with --force-reindex, or run with the direction it was built in.",
+            name(built),
+            name(bidirectional)
+        ),
+    ))
 }
 
 fn build_single_index(
@@ -11519,6 +11575,10 @@ fn build_single_index(
         None
     };
 
+    // Files parse at once: each gets its share of the threads (PAF parse
+    // blocks, BGZF workers), so the total stays about one per thread
+    let file_threads = NonZeroUsize::new(threads.get() / num_alignment_files.clamp(1, threads.get()))
+        .expect("threads >= files in parallel");
     // Process alignment files in parallel, using a per-file local SequenceIndex to avoid global locking
     // We will merge names after parsing and remap IDs in a parallel pass.
     let mut records_by_file_with_local_index: Vec<(Vec<AlignmentRecord>, String, SequenceIndex)> =
@@ -11552,7 +11612,7 @@ fn build_single_index(
                                     format!("Failed to open PAF file: {}", e),
                                 )
                             })?;
-                            impg::paf::parse_paf_file(aln_file, file, threads, &mut local_seq_index)
+                            impg::paf::parse_paf_file(aln_file, file, file_threads, &mut local_seq_index)
                                 .map_err(|e| {
                                     io::Error::new(
                                         io::ErrorKind::InvalidData,
@@ -11613,10 +11673,22 @@ fn build_single_index(
 
     // Build a temporary union of all sequence names and lengths from local indices
     let mut tmp_union_index = SequenceIndex::new();
-    for (_, _, local_idx) in &records_by_file_with_local_index {
+    for (_, aln_file, local_idx) in &records_by_file_with_local_index {
         for (name, id) in &local_idx.name_to_id {
-            let length = local_idx.get_len_from_id(*id).unwrap_or(0);
-            tmp_union_index.get_or_insert_id(name, Some(length));
+            let length = local_idx.get_len_from_id(*id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{aln_file}: sequence '{name}' has no length"),
+                )
+            })?;
+            tmp_union_index
+                .get_or_insert_id_checked(name, length)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{aln_file} and an earlier alignment file disagree: {e}"),
+                    )
+                })?;
         }
     }
 
@@ -12062,21 +12134,8 @@ fn output_results_bedpe(
             );
 
         // Calculate gap-compressed-identity and block-identity from CIGAR
-        let (matches, mismatches, insertions, inserted_bp, deletions, deleted_bp, _block_len) =
-            cigar.iter().fold(
-                (0, 0, 0, 0, 0, 0, 0),
-                |(m, mm, i, i_bp, d, d_bp, bl), op| {
-                    let len = op.len();
-                    match op.op() {
-                        'M' => (m + len, mm, i, i_bp, d, d_bp, bl + len), // We overestimate num. of matches by assuming 'M' represents matches for simplicity
-                        '=' => (m + len, mm, i, i_bp, d, d_bp, bl + len),
-                        'X' => (m, mm + len, i, i_bp, d, d_bp, bl + len),
-                        'I' => (m, mm, i + 1, i_bp + len, d, d_bp, bl + len),
-                        'D' => (m, mm, i, i_bp, d + 1, d_bp + len, bl + len),
-                        _ => (m, mm, i, i_bp, d, d_bp, bl),
-                    }
-                },
-            );
+        let impg::impg::CigarCounts { matches, mismatches, insertions, inserted_bp, deletions, deleted_bp, .. } =
+            impg::impg::cigar_counts(cigar);
         let gap_compressed_identity =
             (matches as f32) / (matches + mismatches + insertions + deletions) as f32;
 
@@ -12171,21 +12230,8 @@ fn output_results_paf(
                 .unwrap()
         };
 
-        let (matches, mismatches, insertions, inserted_bp, deletions, deleted_bp, block_len) =
-            cigar.iter().fold(
-                (0, 0, 0, 0, 0, 0, 0),
-                |(m, mm, i, i_bp, d, d_bp, bl), op| {
-                    let len = op.len();
-                    match op.op() {
-                        'M' => (m + len, mm, i, i_bp, d, d_bp, bl + len), // We overestimate num. of matches by assuming 'M' represents matches for simplicity
-                        '=' => (m + len, mm, i, i_bp, d, d_bp, bl + len),
-                        'X' => (m, mm + len, i, i_bp, d, d_bp, bl + len),
-                        'I' => (m, mm, i + 1, i_bp + len, d, d_bp, bl + len),
-                        'D' => (m, mm, i, i_bp, d + 1, d_bp + len, bl + len),
-                        _ => (m, mm, i, i_bp, d, d_bp, bl),
-                    }
-                },
-            );
+        let impg::impg::CigarCounts { matches, mismatches, insertions, inserted_bp, deletions, deleted_bp, block_len } =
+            impg::impg::cigar_counts(cigar);
         let gap_compressed_identity =
             (matches as f32) / (matches + mismatches + insertions + deletions) as f32;
 
@@ -12640,79 +12686,34 @@ fn merge_adjusted_intervals(results: &mut Vec<AdjustedInterval>, merge_distance:
                     continue;
                 }
 
-                // Handle overlap case
+                // Handle overlap case: merge two projections of one alignment
+                // path. The overlap lengths had the wrong sign on both strands,
+                // so this branch never merged anything.
                 if query_overlap && target_overlap {
-                    // Calculate overlap lengths
-                    let (query_overlap_len, target_overlap_len) = if query_forward {
-                        (
-                            next_query.first - current_query.last,
-                            next_target.first - current_target.last,
-                        )
+                    // The CIGAR runs along the target; on the reverse strand
+                    // `next` comes first there. Query offsets run from `first`
+                    // towards `last` on both strands.
+                    let (a_q, a_t, a_cigar, b_q, b_t, b_cigar) = if query_forward {
+                        (&current_query, &current_target, &current_cigar, &next_query, &next_target, &next_cigar)
                     } else {
-                        // Reverse orientation (remember that first > last in reverse, so we swap first/last)
-                        (
-                            next_query.last - current_query.first,
-                            current_target.first - next_target.last,
-                        )
+                        (&next_query, &next_target, &next_cigar, &current_query, &current_target, &current_cigar)
                     };
-
-                    // Check if overlaps are proportional (same alignment)
-                    if query_overlap_len > 0 && target_overlap_len > 0 {
-                        // Check if CIGAR strings are identical in the overlap region
-                        let overlap_matches = check_cigar_overlap_match(
-                            &current_cigar,
-                            &next_cigar,
-                            query_overlap_len,
-                            query_forward,
-                        );
-
-                        if overlap_matches {
-                            // debug!(
-                            //     "Merge overlapping! Overlap: query={}, target={}, Query: current {}:{}-{}({}), next {}:{}-{}({}); Target: current {}:{}-{}({}), next {}:{}-{}({})",
-                            //     query_overlap_len,
-                            //     target_overlap_len,
-                            //     current_query.metadata,
-                            //     current_query.first,
-                            //     current_query.last,
-                            //     if query_forward { "+" } else { "-" },
-                            //     next_query.metadata,
-                            //     next_query.first,
-                            //     next_query.last,
-                            //     if next_query_forward { "+" } else { "-" },
-                            //     current_target.metadata,
-                            //     current_target.first,
-                            //     current_target.last,
-                            //     if target_forward { "+" } else { "-" },
-                            //     next_target.metadata,
-                            //     next_target.first,
-                            //     next_target.last,
-                            //     if next_target_forward { "+" } else { "-" },
-                            // );
-
-                            // Trim the overlap from the next interval and merge
-                            let trimmed_next_cigar = trim_cigar_prefix(
-                                &next_cigar,
-                                query_overlap_len,
-                                target_overlap_len,
-                            );
-
-                            if query_forward {
-                                current_query.last = next_query.last;
-                                current_target.last = next_target.last;
-                                current_cigar.extend(trimmed_next_cigar);
-                            } else {
-                                current_query.first = next_query.first;
-                                current_target.first = next_target.first;
-
-                                let mut new_cigar = Vec::with_capacity(
-                                    trimmed_next_cigar.len() + current_cigar.len(),
-                                );
-                                new_cigar.extend(trimmed_next_cigar);
-                                new_cigar.extend_from_slice(&current_cigar);
-                                current_cigar = new_cigar;
-                            }
-                            continue;
+                    let along = |x: i32, origin: i32| if query_forward { x - origin } else { origin - x };
+                    if let Some(merged_cigar) = merge_overlapping_cigars(
+                        a_cigar,
+                        b_cigar,
+                        (along(b_q.first, a_q.first), b_t.first - a_t.first),
+                        (along(a_q.last, a_q.first), a_t.last - a_t.first),
+                    ) {
+                        if query_forward {
+                            current_query.last = next_query.last;
+                            current_target.last = next_target.last;
+                        } else {
+                            current_query.first = next_query.first;
+                            current_target.first = next_target.first;
                         }
+                        current_cigar = merged_cigar;
+                        continue;
                     }
                 }
 
@@ -12762,12 +12763,8 @@ fn merge_adjusted_intervals(results: &mut Vec<AdjustedInterval>, merge_distance:
                         // Create gap-filling CIGAR operations
                         let mut gap_cigar = Vec::new();
 
-                        if query_gap > 0 {
-                            gap_cigar.push(CigarOp::new(query_gap, 'I'));
-                        }
-                        if target_gap > 0 {
-                            gap_cigar.push(CigarOp::new(target_gap, 'D'));
-                        }
+                        push_cigar_run(&mut gap_cigar, i64::from(query_gap), 'I');
+                        push_cigar_run(&mut gap_cigar, i64::from(target_gap), 'D');
 
                         // Merge intervals and CIGAR
                         if query_forward {
@@ -12983,10 +12980,17 @@ fn merge_consecutive_cigar_ops(cigar: &mut Vec<CigarOp>) {
 
     let mut write_idx = 0;
     for read_idx in 1..cigar.len() {
-        if cigar[write_idx].op() == cigar[read_idx].op() {
-            // Same operation type - merge by adding lengths
-            let combined_len = cigar[write_idx].len() + cigar[read_idx].len();
-            cigar[write_idx] = CigarOp::new(combined_len, cigar[write_idx].op());
+        let op = cigar[read_idx].op();
+        let room = CigarOp::MAX_LEN - cigar[write_idx].len();
+        if cigar[write_idx].op() == op && room > 0 {
+            // Same operation type: add lengths up to the packed maximum, and
+            // start a new operation with the rest
+            let len = cigar[read_idx].len();
+            cigar[write_idx] = CigarOp::new(cigar[write_idx].len() + len.min(room), op);
+            if len > room {
+                write_idx += 1;
+                cigar[write_idx] = CigarOp::new(len - room, op);
+            }
         } else {
             // Different operation types - keep separate
             write_idx += 1;
@@ -12998,150 +13002,58 @@ fn merge_consecutive_cigar_ops(cigar: &mut Vec<CigarOp>) {
     cigar.truncate(write_idx + 1);
 }
 
-// Check if CIGAR strings match in the overlap region
-fn check_cigar_overlap_match(
-    current_cigar: &[CigarOp],
-    next_cigar: &[CigarOp],
-    query_overlap_len: i32,
-    query_forward: bool,
-) -> bool {
-    // Extract the suffix of current CIGAR that corresponds to the overlap
-    let current_suffix = extract_cigar_suffix(current_cigar, query_overlap_len, query_forward);
-
-    // Extract the prefix of next CIGAR that corresponds to the overlap
-    let next_prefix = extract_cigar_prefix(next_cigar, query_overlap_len, query_forward);
-
-    // Compare if they're identical
-    current_suffix == next_prefix
-}
-
-// Extract the last part of CIGAR that covers query_len bases
-fn extract_cigar_suffix(cigar: &[CigarOp], query_len: i32, forward: bool) -> Vec<CigarOp> {
-    let mut result = Vec::new();
-    let mut remaining_query = query_len;
-
-    // Traverse CIGAR from end to beginning
-    for op in cigar.iter().rev() {
-        if remaining_query <= 0 {
-            break;
-        }
-
-        let query_delta = op
-            .query_delta(if forward {
-                Strand::Forward
-            } else {
-                Strand::Reverse
-            })
-            .abs();
-
-        if query_delta <= remaining_query {
-            // Include entire operation
-            result.push(op.clone());
-            remaining_query -= query_delta;
-        } else if query_delta > 0 {
-            // Include partial operation
-            let scale = remaining_query as f32 / query_delta as f32;
-            let new_len = (op.len() as f32 * scale) as i32;
-            let partial_op = CigarOp::new(new_len, op.op());
-            result.push(partial_op);
-            remaining_query = 0;
-        }
+/// Merge two projections that overlap on one alignment path. `a` starts first
+/// along the CIGAR, `b` starts `b_start` (query, target) bases into `a`, and `a`
+/// spans `a_span` bases. None unless `b` starts on the path of `a` and both
+/// CIGARs agree up to the end of `a`.
+fn merge_overlapping_cigars(
+    a: &[CigarOp],
+    b: &[CigarOp],
+    b_start: (i32, i32),
+    a_span: (i32, i32),
+) -> Option<Vec<CigarOp>> {
+    let (_, mut a_tail) = split_cigar_at(a, b_start)?;
+    let (mut b_head, b_tail) = split_cigar_at(b, (a_span.0 - b_start.0, a_span.1 - b_start.1))?;
+    merge_consecutive_cigar_ops(&mut a_tail);
+    merge_consecutive_cigar_ops(&mut b_head);
+    if a_tail != b_head {
+        return None;
     }
-
-    // Reverse to get correct order
-    result.reverse();
-    result
+    let mut merged = a.to_vec();
+    merged.extend(b_tail);
+    merge_consecutive_cigar_ops(&mut merged);
+    Some(merged)
 }
 
-// Extract the first part of CIGAR that covers query_len bases
-fn extract_cigar_prefix(cigar: &[CigarOp], query_len: i32, forward: bool) -> Vec<CigarOp> {
-    let mut result = Vec::new();
-    let mut remaining_query = query_len;
-
-    for op in cigar.iter() {
-        if remaining_query <= 0 {
-            break;
+/// Split a CIGAR at the point `(q, t)` bases from its start, or None when its
+/// path does not pass through that point.
+fn split_cigar_at(cigar: &[CigarOp], (q, t): (i32, i32)) -> Option<(Vec<CigarOp>, Vec<CigarOp>)> {
+    let (mut qc, mut tc) = (0, 0);
+    for (i, op) in cigar.iter().enumerate() {
+        if (qc, tc) == (q, t) {
+            return Some((cigar[..i].to_vec(), cigar[i..].to_vec()));
         }
-
-        let query_delta = op
-            .query_delta(if forward {
-                Strand::Forward
-            } else {
-                Strand::Reverse
-            })
-            .abs();
-
-        if query_delta <= remaining_query {
-            // Include entire operation
-            result.push(op.clone());
-            remaining_query -= query_delta;
-        } else if query_delta > 0 {
-            // Include partial operation
-            let scale = remaining_query as f32 / query_delta as f32;
-            let new_len = (op.len() as f32 * scale) as i32;
-            let partial_op = CigarOp::new(new_len, op.op());
-            result.push(partial_op);
-            remaining_query = 0;
-        }
-    }
-
-    result
-}
-
-// Trim the prefix of CIGAR by removing operations that cover the first query_len/target_len bases
-fn trim_cigar_prefix(cigar: &[CigarOp], query_len: i32, target_len: i32) -> Vec<CigarOp> {
-    let mut result = Vec::new();
-    let mut query_consumed = 0;
-    let mut target_consumed = 0;
-    let mut start_idx = 0;
-
-    // Find where to start after trimming
-    for (idx, op) in cigar.iter().enumerate() {
-        let q_delta = op.query_delta(Strand::Forward).abs();
-        let t_delta = op.target_delta();
-
-        if query_consumed + q_delta > query_len || target_consumed + t_delta > target_len {
-            // This operation partially overlaps - need to trim it
-            let query_remaining = query_len - query_consumed;
-            let target_remaining = target_len - target_consumed;
-
-            // Calculate how much of this operation to skip
-            let skip_ratio = if q_delta > 0 && t_delta > 0 {
-                (query_remaining as f32 / q_delta as f32)
-                    .min(target_remaining as f32 / t_delta as f32)
-            } else if q_delta > 0 {
-                query_remaining as f32 / q_delta as f32
-            } else if t_delta > 0 {
-                target_remaining as f32 / t_delta as f32
-            } else {
-                0.0
-            };
-
-            let skip_len = (op.len() as f32 * skip_ratio) as i32;
-
-            if skip_len < op.len() {
-                // Create partial operation with remaining length
-                let partial_op = CigarOp::new(op.len() - skip_len, op.op());
-                result.push(partial_op);
+        let (dq, dt) = match op.op() {
+            'I' => (1, 0),
+            'D' => (0, 1),
+            _ => (1, 1),
+        };
+        // The point lies k bases into this operation
+        let k = if dq == 1 { q - qc } else { t - tc };
+        if k > 0 && k <= op.len() && (qc + k * dq, tc + k * dt) == (q, t) {
+            let mut head = cigar[..i].to_vec();
+            head.push(CigarOp::new(k, op.op()));
+            let mut tail = Vec::with_capacity(cigar.len() - i);
+            if k < op.len() {
+                tail.push(CigarOp::new(op.len() - k, op.op()));
             }
-
-            // Add all remaining operations
-            start_idx = idx + 1;
-            break;
+            tail.extend_from_slice(&cigar[i + 1..]);
+            return Some((head, tail));
         }
-
-        query_consumed += q_delta;
-        target_consumed += t_delta;
-
-        if query_consumed >= query_len && target_consumed >= target_len {
-            start_idx = idx + 1;
-            break;
-        }
+        qc += dq * op.len();
+        tc += dt * op.len();
     }
-
-    // Add all remaining operations
-    result.extend_from_slice(&cigar[start_idx..]);
-    result
+    ((qc, tc) == (q, t)).then(|| (cigar.to_vec(), Vec::new()))
 }
 
 fn print_list_sequences(impg: &impl ImpgIndex) {
@@ -13173,24 +13085,22 @@ fn print_stats(impg: &impl ImpgIndex) {
     let target_ids: Vec<u32> = impg.target_ids();
 
     // Process trees in parallel, computing stats without keeping them in memory
-    // when the index can load them back. A tree is evicted only when the index
-    // can reload it: `stats` walks every tree twice, and an in-memory tree that
-    // is evicted is gone.
-    let results: Vec<(u32, usize)> = target_ids
+    // when the index can load them back. One walk collects the count and the
+    // distinct query ids: a second walk for the bridge statistics loaded every
+    // evicted tree from disk again.
+    let results: Vec<(u32, usize, Vec<u32>)> = target_ids
         .par_iter()
-        .map(|&target_id| {
-            // Get tree and count, removing it from memory for efficiency
-            let count = if let Some(tree) = impg.get_or_load_tree(target_id) {
-                let len = tree.len();
+        .map(|&target_id| match impg.get_or_load_tree(target_id) {
+            Some(tree) => {
+                let mut ids: Vec<u32> = tree.iter().map(|iv| iv.metadata.query_id()).collect();
+                ids.sort_unstable();
+                ids.dedup();
                 if impg.can_reload_tree(target_id) {
                     impg.remove_cached_tree(target_id);
                 }
-                len
-            } else {
-                0
-            };
-
-            (target_id, count)
+                (target_id, tree.len(), ids)
+            }
+            None => (target_id, 0, Vec::new()),
         })
         .collect();
 
@@ -13198,9 +13108,11 @@ fn print_stats(impg: &impl ImpgIndex) {
     let mut num_overlaps = 0;
     let mut overlaps_per_seq = FxHashMap::default();
 
-    for (target_id, count) in results {
+    let mut query_ids_set = std::collections::HashSet::new();
+    for (target_id, count, ids) in results {
         num_overlaps += count;
         overlaps_per_seq.insert(target_id, count);
+        query_ids_set.extend(ids);
     }
 
     info!(
@@ -13246,26 +13158,6 @@ fn print_stats(impg: &impl ImpgIndex) {
     use std::collections::HashSet;
     let target_ids_set: HashSet<u32> = impg.target_ids().into_iter().collect();
 
-    // Collect query IDs from all trees
-    let query_ids_set: HashSet<u32> = impg
-        .target_ids()
-        .par_iter()
-        .flat_map(|&target_id| {
-            if let Some(tree) = impg.get_or_load_tree(target_id) {
-                let ids: Vec<u32> = tree
-                    .iter()
-                    .map(|interval| interval.metadata.query_id())
-                    .collect();
-                if impg.can_reload_tree(target_id) {
-                    impg.remove_cached_tree(target_id);
-                }
-                ids
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-
     let bridges: HashSet<u32> = target_ids_set
         .intersection(&query_ids_set)
         .copied()
@@ -13297,6 +13189,93 @@ fn print_stats(impg: &impl ImpgIndex) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cigar_of(ops: &[(i32, char)]) -> Vec<CigarOp> {
+        ops.iter().map(|&(len, op)| CigarOp::new(len, op)).collect()
+    }
+
+    /// Merge `(query first, query last, CIGAR, target first, target last)` rows of query 1 on target 2
+    fn merged(rows: &[(i32, i32, &[(i32, char)], i32, i32)]) -> Vec<(i32, i32, Vec<(i32, char)>, i32, i32)> {
+        let mut results: Vec<AdjustedInterval> = rows
+            .iter()
+            .map(|&(qf, ql, ops, tf, tl)| (Interval::new(qf, ql, 1), cigar_of(ops), Interval::new(tf, tl, 2)))
+            .collect();
+        merge_adjusted_intervals(&mut results, 0);
+        results
+            .iter()
+            .map(|(q, c, t)| (q.first, q.last, c.iter().map(|op| (op.len(), op.op())).collect(), t.first, t.last))
+            .collect()
+    }
+
+    #[test]
+    fn test_merge_adjusted_intervals_merges_overlaps_on_one_path() {
+        // Collinear 0-200 and 100-300, both 200=, stayed two rows with -d 0
+        let fwd = merged(&[(0, 200, &[(200, '=')], 0, 200), (100, 300, &[(200, '=')], 100, 300)]);
+        assert_eq!(fwd, vec![(0, 300, vec![(300, '=')], 0, 300)]);
+        // The same on the reverse strand: query 1000->800 on 0-200, 900->700 on 100-300
+        let rev = merged(&[(1000, 800, &[(200, '=')], 0, 200), (900, 700, &[(200, '=')], 100, 300)]);
+        assert_eq!(rev, vec![(1000, 700, vec![(300, '=')], 0, 300)]);
+        // An insertion before the overlap: b starts on the path of a, 40 bases into its second =
+        let ins = merged(&[
+            (0, 210, &[(100, '='), (10, 'I'), (100, '=')], 0, 200),
+            (150, 310, &[(160, '=')], 140, 300),
+        ]);
+        assert_eq!(ins, vec![(0, 310, vec![(100, '='), (10, 'I'), (200, '=')], 0, 300)]);
+    }
+
+    #[test]
+    fn test_merge_adjusted_intervals_keeps_overlaps_off_the_path() {
+        // b starts at (100, 120), a passes through (100, 100): another diagonal
+        let shifted = merged(&[(0, 200, &[(200, '=')], 0, 200), (100, 300, &[(200, '=')], 120, 320)]);
+        assert_eq!(shifted.len(), 2, "{shifted:?}");
+        // Same endpoints of the overlap, indels placed differently inside it
+        let indels = merged(&[
+            (0, 200, &[(100, '='), (10, 'I'), (10, 'D'), (90, '=')], 0, 200),
+            (50, 250, &[(200, '=')], 50, 250),
+        ]);
+        assert_eq!(indels.len(), 2, "{indels:?}");
+    }
+
+    #[test]
+    fn test_merge_consecutive_cigar_ops_splits_at_the_packed_maximum() {
+        // Two contiguous 300,000,000= blocks overflowed the 29 length bits into 63,129,088X
+        let mut cigar = vec![
+            CigarOp::new(300_000_000, '='),
+            CigarOp::new(300_000_000, '='),
+            CigarOp::new(5, 'X'),
+            CigarOp::new(7, 'X'),
+        ];
+        merge_consecutive_cigar_ops(&mut cigar);
+        let got: Vec<(i32, char)> = cigar.iter().map(|op| (op.len(), op.op())).collect();
+        let rest = 600_000_000 - CigarOp::MAX_LEN;
+        assert_eq!(got, vec![(CigarOp::MAX_LEN, '='), (rest, '='), (12, 'X')]);
+    }
+
+    #[test]
+    fn test_a_split_gap_counts_as_one_gap_event() {
+        // 2= and one 600 Mb insertion, split at the packed limit: gi 2/3, not 2/4
+        let mut cigar = vec![CigarOp::new(2, '=')];
+        push_cigar_run(&mut cigar, 600_000_000, 'I');
+        let counts = impg::impg::cigar_counts(&cigar);
+        assert_eq!((counts.matches, counts.insertions, counts.inserted_bp), (2, 1, 600_000_000));
+        let gi = counts.matches as f64 / (counts.matches + counts.mismatches + counts.insertions + counts.deletions) as f64;
+        assert_eq!(format!("{gi:.6}"), "0.666667");
+    }
+
+    #[test]
+    fn test_push_cigar_run_splits_long_runs() {
+        let mut cigar = Vec::new();
+        push_cigar_run(&mut cigar, 600_000_000, '=');
+        push_cigar_run(&mut cigar, 0, 'I');
+        let got: Vec<(i32, char)> = cigar.iter().map(|op| (op.len(), op.op())).collect();
+        assert_eq!(got, vec![(CigarOp::MAX_LEN, '='), (600_000_000 - CigarOp::MAX_LEN, '=')]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside")]
+    fn test_cigar_op_refuses_a_length_beyond_the_packed_bits() {
+        CigarOp::new(CigarOp::MAX_LEN + 1, '=');
+    }
 
     #[test]
     fn test_parse_subsequence_coordinates() {

@@ -2376,6 +2376,18 @@ fn run_cut(
     // no rewind). Measured on T00048: 18,932,413 packets / 845 MB fetched
     // against 46 GB decompressed, cut-census.jsonl AND cut-cache.bin
     // BYTE-IDENTICAL, 307 s against 637-670 s.
+
+    // IMPG_NODE_POSTINGS is a candidate supply for this store fetch, so on its
+    // own it would be a silent no-op: say so rather than pay for nothing.
+    if std::env::var("IMPG_NODE_POSTINGS").is_ok_and(|value| !value.is_empty())
+        && std::env::var("IMPG_EVIDENCE_STORE").is_err()
+    {
+        eprintln!(
+            "[node-postings] IMPG_NODE_POSTINGS is set but IMPG_EVIDENCE_STORE \
+             (with IMPG_PANEL_POSITIONS) is not: the postings filter the store's \
+             bucket fetch, so they are ignored"
+        );
+    }
     let evidence_packets: Option<Vec<Vec<u8>>> = match (
         std::env::var("IMPG_EVIDENCE_STORE").ok(),
         std::env::var("IMPG_PANEL_POSITIONS").ok(),
@@ -2389,7 +2401,53 @@ fn run_cut(
                 crate::genome_inference::evidence_store::EvidenceStore::open(&store_prefix)?;
             let (keys, unresolved) =
                 store.buckets_for_nodes(node_map.keys().copied(), &positions);
-            let packets = store.packets_for_buckets(&keys)?;
+            // THE NODE->READ POSTINGS AS THE CANDIDATE SUPPLY (env-gated,
+            // default OFF = the unfiltered bucket fetch). The buckets are
+            // locus-granular (~10 kb), so a territory's bucket set holds every
+            // read in the same locus, not only the reads whose walk touches a
+            // territory node: measured on T00048, 14,949,866 packets fetched
+            // for 276,042 kept reads. `<prefix>.n2r` says exactly which reads
+            // touch which nodes, so it can refuse the rest BEFORE they are
+            // decoded and re-derived — the fetch itself is unchanged (the
+            // bytes for a candidate read only exist inside its buckets).
+            let postings = std::env::var("IMPG_NODE_POSTINGS")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|prefix| {
+                    crate::genome_inference::node_postings::NodePostings::open(Path::new(
+                        &format!("{prefix}.n2r"),
+                    ))
+                })
+                .transpose()?;
+            let packets = match &postings {
+                Some(postings) => {
+                    let (incidences, candidates) = postings.mark(node_map.keys().copied());
+                    let (packets, filtered) =
+                        store.packets_for_buckets_filtered(&keys, |read| candidates.contains(read))?;
+                    // Report the ratio that is attributable to the postings.
+                    // NOT a "buckets avoided" figure: the same buckets are read
+                    // either way (a candidate's bytes only exist inside its own
+                    // bucket), so the stored bucket count is not a postings win.
+                    let examined = filtered.records.max(1);
+                    eprintln!(
+                        "[node-postings] marked {incidences} incidences, {} candidate reads \
+                         ({:.1}% of the fetch)",
+                        candidates.ones(),
+                        100.0 * filtered.kept as f64 / examined as f64
+                    );
+                    eprintln!(
+                        "[node-postings] filter: {} records examined, {} skipped, {} survived \
+                         ({} marked candidates, {} not in the fetched buckets)",
+                        filtered.records,
+                        filtered.skipped,
+                        filtered.kept,
+                        candidates.ones(),
+                        candidates.ones().saturating_sub(filtered.kept)
+                    );
+                    packets
+                }
+                None => store.packets_for_buckets(&keys)?,
+            };
             eprintln!(
                 "[cut] EVIDENCE STORE: {} nodes -> {} buckets (unresolved {}), \
                  {} packets fetched, {:.1} MB read, {:.1}s",
@@ -4088,6 +4146,24 @@ fn run_cut_call_batch_global(
     );
     let calls_started = Instant::now();
     let shared_panel: &SyngIndex = &global;
+    // THE CHUNK-INVARIANT CALL INPUTS, derived ONCE for every territory
+    // of this process (the panel's content identity, the routes
+    // graph+sources, the name maps — the same values each territory
+    // would have derived for itself).
+    let inputs_started = Instant::now();
+    let mut inputs_laps = realign_score::InputsLaps::start();
+    let shared_inputs = realign_score::ScoreInputsShared::load(
+        shared_panel,
+        global_panel_prefix,
+        routes_dir,
+        &mut inputs_laps,
+    )?;
+    inputs_laps.emit(inputs_started.elapsed().as_secs_f64());
+    eprintln!(
+        "[inputs-shared] chunk-invariant call inputs derived once in {:.1}s, shared by {} territories",
+        inputs_started.elapsed().as_secs_f64(),
+        call_rows.len(),
+    );
     // The committed combined-process form: the UNPRUNED census view
     // (its receipts are byte-frozen; the product default is the
     // product call path's own statement).
@@ -4100,6 +4176,7 @@ fn run_cut_call_batch_global(
         load_seconds,
         "cut-call-batch-global",
         false,
+        &shared_inputs,
     );
     eprintln!(
         "[cut-call-batch-global] call phase done in {:.0}s ({} concurrent)",
@@ -4118,12 +4195,14 @@ fn run_cut_call_batch_global(
 /// calls run CONCURRENTLY — one scoped thread per call row (the
 /// manifest's own width, never tuned). The shared state is read-only
 /// by construction (the loaded panel, the routes dir, the per-call
-/// options; every mutable thing a call touches is its own: its out
-/// dir, its LaneCache, its Sources handles, its receipt buffers), and
-/// the ONE mutable process-global the call path held (the read
-/// length) is PER-CALL state — so each call sees exactly the
-/// committed fresh-process trajectory at any concurrency; the
-/// outputs are the committed machinery's own, byte-identical by the
+/// options, the chunk-invariant score inputs; every mutable thing a
+/// call touches is its own: its out dir, its receipt buffers — and the
+/// chunk-invariant `ScoreInputsShared` it captures holds only values
+/// derived once, the same values every territory's own derivation
+/// produced), and the ONE mutable process-global the call path held
+/// (the read length) is PER-CALL state — so each call sees exactly the
+/// committed fresh-process trajectory at any concurrency; the outputs
+/// are the committed machinery's own, byte-identical by the
 /// thread-schedule-invariance every gate has proven. Error
 /// discipline: the serial form failed at the first failing row; this
 /// form returns the FIRST error in ROW ORDER (no failure is
@@ -4138,6 +4217,7 @@ fn run_combined_call_rows(
     load_seconds: f64,
     tag: &str,
     far_bin_prune: bool,
+    shared_inputs: &realign_score::ScoreInputsShared,
 ) -> Vec<io::Result<()>> {
     // THE MODEL LABEL states the effective census view exactly as the
     // call-diplotypes CLI does (the -farbin-prune suffix the committed
@@ -4193,7 +4273,11 @@ fn run_combined_call_rows(
                                 far_bin_prune,
                                 qv_biwfa: "genome/instrumented/qv-biwfa/target/release/qv-biwfa".into(),
                             };
-                            realign_score::run_injected(options, Some(shared_panel))?;
+                            realign_score::run_injected(
+                                options,
+                                Some(shared_panel),
+                                Some(shared_inputs),
+                            )?;
                             let calls = out_dir.join("calls.jsonl");
                             let sequences = out_dir.join("calls.jsonl.sequences.jsonl");
                             Ok(serde_json::json!({
@@ -4747,6 +4831,27 @@ pub fn fork_cut_call_batch_global_specs(
                             })
                             .collect();
                     if !call_rows.is_empty() {
+                        // THE CHUNK-INVARIANT CALL INPUTS, derived ONCE
+                        // per child process and shared by every territory
+                        // of the chunk (the panel's content identity, the
+                        // routes graph+sources, the name maps — the same
+                        // values each territory's own derivation produced;
+                        // the census, the locality partition maps and the
+                        // axis attribution stay per territory below).
+                        let inputs_started = Instant::now();
+                        let mut inputs_laps = realign_score::InputsLaps::start();
+                        let shared_inputs = realign_score::ScoreInputsShared::load(
+                            shared_panel,
+                            global_panel_prefix,
+                            routes_dir,
+                            &mut inputs_laps,
+                        )?;
+                        inputs_laps.emit(inputs_started.elapsed().as_secs_f64());
+                        eprintln!(
+                            "[inputs-shared] chunk-invariant call inputs derived once in {:.1}s, shared by {} territories",
+                            inputs_started.elapsed().as_secs_f64(),
+                            call_rows.len(),
+                        );
                         let results = run_combined_call_rows(
                             shared_panel,
                             global_panel_prefix,
@@ -4756,6 +4861,7 @@ pub fn fork_cut_call_batch_global_specs(
                             load_seconds,
                             "fork-cut-call-batch-global",
                             far_bin_prune,
+                            &shared_inputs,
                         );
                         for result in results {
                             result?;

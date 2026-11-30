@@ -982,15 +982,9 @@ fn revcomp(seq: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-pub(super) fn complement(base: u8) -> u8 {
-    match base {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' => b'A',
-        other => other,
-    }
-}
+// It complemented upper-case ACGT only: lower-case and IUPAC bases on the
+// reverse strand kept their forward-strand letter
+use crate::graph::complement_base as complement;
 
 /// Zero-allocation equality check between `revcomp(window)` and `kmer`.
 #[inline]
@@ -3067,10 +3061,10 @@ pub fn precompute_panel_loci(
         .collect();
     let lane_cache = LaneCache {
         lane_lengths: sources.lanes.iter().map(|&(_, len)| len).collect(),
-        sources,
+        sources: std::sync::Arc::new(sources),
         whole_lane: !global_frame,
-        seqs: (0..graph.lanes.len())
-            .map(|_| std::sync::Mutex::new(None))
+        windows: (0..graph.lanes.len())
+            .map(|_| std::sync::Mutex::new(LaneWindows::default()))
             .collect(),
         loads: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
@@ -6768,9 +6762,8 @@ fn seam_map<T: Sync, R: Send>(
 // at module scope so the cache's own byte-identity contract is unit-tested
 // directly). The load policy: whole-lane (the committed per-territory frame
 // — the lanes are the locus.fa record slices) or span-scoped (the GLOBAL
-// frame — the lanes are whole panel paths, so the cache holds the touched
-// SPAN per lane, grown by union on demand; the derived bound is the crops
-// actually requested, never a constant).
+// frame — the lanes are whole panel paths, so the cache holds a BOUNDED SET
+// OF TOUCHED WINDOWS per lane, each covering crops actually requested).
 //
 // THE DELTA-EXTEND GROWTH RULE (the union-regrowth re-decompression fix):
 // on a miss the cached span is extended by ONLY the missing sub-ranges —
@@ -6790,23 +6783,127 @@ fn seam_map<T: Sync, R: Send>(
 // served crop is therefore a slice of the same Sources::fetch answer
 // covering it, and the outputs are invariant; the identity gate re-proves
 // it end-to-end.
+//
+// THE BOUNDED MULTI-WINDOW RULE (the union-hull fix). The correctness
+// invariant is only that SOME resident window cover the requested crop;
+// nothing requires one window to cover the gap between far-apart requests.
+// The union-growth form grew the lane's single span to
+// (min(lo, start), max(hi, end)) — the hull of EVERY request ever made on
+// the path — and delta-fetched the whole gap, so a lane whose requests sit
+// in a handful of disjoint local regions paid for the empty space between
+// them. The measured class (the 31-territory global-frame chunk, one lane
+// set = the whole panel): T00341's bind phase delta-fetched 28,667.6MB
+// through 5,912 lane loads for ~288MB of touched crop volume (100x) and
+// spent 524.1s in the phase, ~= the fetched bytes / 56MB/s. The policy now
+// keeps up to LANE_WINDOW_CAP windows per lane, most-recently-used first,
+// and serves each crop from whichever window covers it: a miss either
+// delta-extends the cheapest resident window whose gap to the request is
+// inside LANE_WINDOW_GAP_BYTES, or fetches the requested crop's aligned
+// span as a NEW window (evicting the least-recently-used above the cap).
+// The merge budget is what keeps the policy from degenerating into
+// per-crop fetching — a walking crop pattern inside one window's aligned
+// span costs no fetch at all, and the 4.13M crops of the T00341 class at
+// the AGC's ~0.4ms per-fetch floor would cost ~1,650s if every crop
+// fetched (3x the union hull's 524.1s). Every served crop is still a
+// slice of one Sources::fetch answer covering it (the same argument as
+// above, applied per window), so the served bytes are unchanged; the
+// identity gate re-proves it end-to-end.
 // ---------------------------------------------------------------------------
+
+/// THE MERGE BUDGET: the widest gap (in bytes) between a request and a
+/// resident window that still delta-extends that window instead of
+/// fetching the request as a new window. The bound's two ends are
+/// measured, not tuned: the AGC's per-fetch cost is a FIXED floor
+/// (~0.4ms — the segment's pack read + whole-pack zstd decompress + LZ
+/// prepare, paid EVERY fetch), so at the ~56MB/s decode rate one extra
+/// fetch buys only ~22KB of deltas; at the other end the per-lane request
+/// positions of the heavy territories form at most 4 clusters per lane at
+/// a 100KB gap threshold (~294MB footprint vs the ~288MB touched), and
+/// that cluster count is FLAT from 250KB to 1MB — so 1MB sits inside a
+/// plateau where bridging a gap costs no extra resident bytes, while the
+/// Mbp-scale gaps between clusters (the hull's 100x) stay unbridged.
+const LANE_WINDOW_GAP_BYTES: u64 = 1 << 20;
+
+/// THE RESIDENT WINDOW CAP per lane (LRU). The measured heavy-territory
+/// class is at most 4 clusters per lane, so 6 leaves headroom without
+/// letting the per-lane footprint drift above the touched volume.
+const LANE_WINDOW_CAP: usize = 6;
+
+/// ONE RESIDENT WINDOW: a contiguous [lo, hi) of the lane whose buffer is
+/// exactly fetch(lo, hi) by the delta-extend invariant.
+struct LaneWindow {
+    lo: u64,
+    hi: u64,
+    seq: std::sync::Arc<Vec<u8>>,
+}
+
+/// A LANE'S RESIDENT WINDOWS, most-recently-used first (the LRU order the
+/// cap evicts by).
+#[derive(Default)]
+struct LaneWindows {
+    windows: Vec<LaneWindow>,
+}
+impl LaneWindows {
+    /// The resident window covering [start, end), promoted to MRU; the
+    /// window's OWN lo is returned with it (the span-relative coordinates
+    /// the crop is sliced at).
+    fn covering(&mut self, start: u64, end: u64) -> Option<(u64, std::sync::Arc<Vec<u8>>)> {
+        let index = self
+            .windows
+            .iter()
+            .position(|window| window.lo <= start && end <= window.hi)?;
+        let window = self.windows.remove(index);
+        let answer = (window.lo, std::sync::Arc::clone(&window.seq));
+        self.windows.insert(0, window);
+        Some(answer)
+    }
+    /// The resident window to delta-extend for [start, end): the one whose
+    /// extension adds the fewest bytes, and only when that added volume
+    /// (the gap between it and the request) is inside the merge budget.
+    fn extendable(&self, start: u64, end: u64) -> Option<usize> {
+        let mut best: Option<(u64, usize)> = None;
+        for (index, window) in self.windows.iter().enumerate() {
+            let added = window.lo.saturating_sub(start) + end.saturating_sub(window.hi);
+            if added > LANE_WINDOW_GAP_BYTES {
+                continue;
+            }
+            if best.map_or(true, |(cheapest, _)| added < cheapest) {
+                best = Some((added, index));
+            }
+        }
+        best.map(|(_, index)| index)
+    }
+    /// Install a fetched window as MRU, retiring any resident window it
+    /// fully covers (that window's bytes are now a slice of this one) and
+    /// evicting the least-recently-used above the cap.
+    fn install(&mut self, lo: u64, hi: u64, seq: std::sync::Arc<Vec<u8>>) {
+        self.windows
+            .retain(|window| !(lo <= window.lo && window.hi <= hi));
+        self.windows.insert(0, LaneWindow { lo, hi, seq });
+        self.windows.truncate(LANE_WINDOW_CAP);
+    }
+}
+
 struct LaneCache {
-    sources: routes::Sources,
+    /// The route sources — shared with the chunk's other territories when
+    /// the caller derived them once per process (`ScoreInputsShared`):
+    /// `fetch` takes `&self` (its memo is a Mutex), so a shared fetch
+    /// returns the same bytes a private one would.
+    sources: std::sync::Arc<routes::Sources>,
     lane_lengths: Vec<u64>,
     whole_lane: bool,
-    seqs: Vec<
-        std::sync::Mutex<
-            Option<(u64, u64, std::sync::Arc<Vec<u8>>)>,
-        >,
-    >,
+    /// The per-lane window sets, one mutex per lane: the lane's loads are
+    /// serialized by construction (the caller's seam plan), and the window
+    /// set behind the lock is the whole span state.
+    windows: Vec<std::sync::Mutex<LaneWindows>>,
     loads: AtomicU64,
     bytes: AtomicU64,
     nanos: AtomicU64,
     /// THE PER-LOAD SEEK-PATTERN TRACE (SS10.6.13 duty 2's receipt
     /// instrument; default OFF — env IMPG_LANE_TRACE=<path> appends
     /// one JSONL line per REAL sources.fetch (the AGC seek): source,
-    /// the fetched range, the delta kind, and the fetch's own wall.
+    /// the fetched range, the kind (`initial` = a cold window fetch,
+    /// `left`/`right` = a delta extension), and the fetch's own wall.
     /// The bind seek-floor anatomy's measured half: the offline
     /// analysis classifies the loads (size histogram, per-lane run
     /// counts, adjacency) against the ~0.4ms per-fetch fixed floor
@@ -6844,17 +6941,17 @@ impl LaneCache {
     }
     fn lane(&self, source: usize) -> io::Result<std::sync::Arc<Vec<u8>>> {
         let started = Instant::now();
-        let mut slot = self.seqs[source].lock().unwrap();
-        if let Some((_, _, seq)) = slot.as_ref() {
-            return Ok(std::sync::Arc::clone(seq));
-        }
+        let mut slot = self.windows[source].lock().unwrap();
         let len = self.lane_lengths[source];
+        if let Some((_, seq)) = slot.covering(0, len) {
+            return Ok(seq);
+        }
         let seq = std::sync::Arc::new(self.sources.fetch(source, 0, len)?);
         self.loads.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(len, Ordering::Relaxed);
         self.nanos
             .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        *slot = Some((0, len, std::sync::Arc::clone(&seq)));
+        slot.install(0, len, std::sync::Arc::clone(&seq));
         Ok(seq)
     }
     fn span(
@@ -6863,23 +6960,25 @@ impl LaneCache {
         start: u64,
         end: u64,
     ) -> io::Result<(u64, std::sync::Arc<Vec<u8>>)> {
-        // The GLOBAL-frame policy: the cached span grows by union to
-        // cover the requested crop; a covering span serves the crop
-        // as a slice (the same bytes the direct fetch returns). The
-        // span's OWN [lo, hi) bounds are returned WITH it: the span is
-        // span-RELATIVE memory (a span grown from lo > 0 is not
-        // addressable by absolute path coordinates — the fetch below
-        // slices at (start - lo), and a covered crop equals the
-        // direct fetch exactly).
+        // The GLOBAL-frame policy: serve the crop from whichever resident
+        // window covers it (the same bytes the direct fetch returns); a
+        // miss extends ONE resident window by delta-fetch when the gap is
+        // inside the merge budget, else fetches the crop's own aligned
+        // span as a new window. The serving window's OWN [lo, hi) bounds
+        // are returned WITH it: the window is span-RELATIVE memory (one
+        // grown from lo > 0 is not addressable by absolute path
+        // coordinates — the fetch below slices at (start - lo), and a
+        // covered crop equals the direct fetch exactly).
         let started = Instant::now();
-        let mut slot = self.seqs[source].lock().unwrap();
+        let mut slot = self.windows[source].lock().unwrap();
         let len = self.lane_lengths[source];
-        if let Some((lo, hi, seq)) = slot.as_ref() {
-            if *lo <= start && end <= *hi {
-                return Ok((*lo, std::sync::Arc::clone(seq)));
-            }
-            let seq = std::sync::Arc::clone(seq);
-            let (new_lo, new_hi) = ((*lo).min(start), (*hi).max(end));
+        if let Some((lo, seq)) = slot.covering(start, end) {
+            return Ok((lo, seq));
+        }
+        if let Some(index) = slot.extendable(start, end) {
+            let window = slot.windows.remove(index);
+            let (lo, hi) = (window.lo, window.hi);
+            let (new_lo, new_hi) = (lo.min(start), hi.max(end));
             // SEGMENT-ALIGNED GROWTH (the seek-floor fix, SS10.6.13
             // duty 2): the AGC's per-fetch cost is a FIXED floor
             // (~0.4ms per touched segment at the panel AGC — the pack
@@ -6906,30 +7005,30 @@ impl LaneCache {
             // load count multiplies).
             let (alo, ahi) = self.sources.aligned_crop(source, new_lo, new_hi);
             let mut grown: Vec<u8> = Vec::with_capacity((ahi - alo) as usize);
-            if alo < *lo {
+            if alo < lo {
                 let fetch_started = Instant::now();
-                grown.extend_from_slice(&self.sources.fetch(source, alo, *lo)?);
+                grown.extend_from_slice(&self.sources.fetch(source, alo, lo)?);
                 let fetch_nanos = fetch_started.elapsed().as_nanos();
-                self.trace_load(source, alo, *lo, "left", fetch_nanos);
+                self.trace_load(source, alo, lo, "left", fetch_nanos);
                 self.loads.fetch_add(1, Ordering::Relaxed);
-                self.bytes.fetch_add(*lo - alo, Ordering::Relaxed);
+                self.bytes.fetch_add(lo - alo, Ordering::Relaxed);
             }
-            grown.extend_from_slice(&seq[..]);
-            if ahi > *hi {
+            grown.extend_from_slice(&window.seq[..]);
+            if ahi > hi {
                 let fetch_started = Instant::now();
-                grown.extend_from_slice(&self.sources.fetch(source, *hi, ahi)?);
+                grown.extend_from_slice(&self.sources.fetch(source, hi, ahi)?);
                 let fetch_nanos = fetch_started.elapsed().as_nanos();
-                self.trace_load(source, *hi, ahi, "right", fetch_nanos);
+                self.trace_load(source, hi, ahi, "right", fetch_nanos);
                 self.loads.fetch_add(1, Ordering::Relaxed);
-                self.bytes.fetch_add(ahi - *hi, Ordering::Relaxed);
+                self.bytes.fetch_add(ahi - hi, Ordering::Relaxed);
             }
             self.nanos
                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let grown = std::sync::Arc::new(grown);
-            *slot = Some((alo, ahi, std::sync::Arc::clone(&grown)));
+            slot.install(alo, ahi, std::sync::Arc::clone(&grown));
             return Ok((alo, grown));
         }
-        // (The initial fetch takes the same alignment: the first
+        // (A new window's fetch takes the same alignment: the first
         // request in a segment pays the segment's decompression once
         // and every later request inside it is a slice serve.)
         let (alo, ahi) = self.sources.aligned_crop(source, start, end.min(len));
@@ -6941,7 +7040,7 @@ impl LaneCache {
         self.bytes.fetch_add(ahi - alo, Ordering::Relaxed);
         self.nanos
             .fetch_add(fetch_nanos as u64, Ordering::Relaxed);
-        *slot = Some((alo, ahi, std::sync::Arc::clone(&seq)));
+        slot.install(alo, ahi, std::sync::Arc::clone(&seq));
         Ok((alo, seq))
     }
     fn fetch(&self, source: usize, start: u64, end: u64) -> io::Result<Vec<u8>> {
@@ -6965,6 +7064,150 @@ impl LaneCache {
     }
 }
 
+/// THE INPUTS PHASE'S COMPONENT BREAKDOWN (IMPG_INPUTS_CENSUS=1,
+/// receipt-side, DEFAULT OFF): sequential laps over the call's inputs
+/// phase, emitted as one stderr line beside the phase's own total.
+/// THE SHAREABILITY AUDIT'S INSTRUMENT: the parts are timed one after
+/// another (never nested), so they sum to the phase total, and the
+/// line states WHICH part is a pure function of (panel, routes) —
+/// shareable by a whole chunk of territories — and which is
+/// inherently per-territory. Default off: `lap` returns before any
+/// Instant read, so no timing call executes and no receipt byte
+/// changes.
+pub struct InputsLaps {
+    enabled: bool,
+    started: Instant,
+    laps: Vec<(&'static str, f64)>,
+}
+impl InputsLaps {
+    pub fn start() -> Self {
+        InputsLaps {
+            enabled: std::env::var("IMPG_INPUTS_CENSUS").is_ok(),
+            started: Instant::now(),
+            laps: Vec::new(),
+        }
+    }
+    pub fn lap(&mut self, component: &'static str) {
+        if !self.enabled {
+            return;
+        }
+        self.laps.push((component, self.started.elapsed().as_secs_f64()));
+        self.started = Instant::now();
+    }
+    pub fn emit(&self, total_seconds: f64) {
+        if !self.enabled {
+            return;
+        }
+        let parts = self
+            .laps
+            .iter()
+            .map(|(component, seconds)| format!("{component} {seconds:.2}s"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!("[score] inputs breakdown: {parts} [total {total_seconds:.1}s]");
+    }
+}
+
+/// THE CHUNK-INVARIANT SCORE INPUTS (the chunk's per-process derivation
+/// share): the call's inputs phase splits along one line — the half that
+/// is a pure function of (panel, routes) and the half that is the
+/// territory's own. The first half is the panel's content identity (an
+/// FNV over every sidecar: ~18.5GB of the HPRC panel), the routes graph,
+/// the opened route sources, and the panel/route name maps; the SAME
+/// values for every territory of a chunk, and a chunk runs its rows
+/// (width 32 at the product form) inside ONE child process. The second
+/// half — the territory's cut census, its locality partition maps, its
+/// region resolution, its axis-node attribution — differs per territory
+/// and stays where it is.
+///
+/// This struct is the first half, derived ONCE per process and captured
+/// by every territory's call: the same shape as the fork-COW panel share
+/// (`shared_panel` in the combined cut+call driver), where the chunk's
+/// territories hold a reference instead of re-deriving. BYTE-IDENTITY:
+/// every member is the value the per-territory derivation produced — the
+/// same files hashed, the same graph parsed, the same name maps built —
+/// and `sources` is shared behind an `Arc` because `Sources::fetch` takes
+/// `&self` (its memo is a Mutex): a concurrent second territory's fetch
+/// returns the same bytes as its own. No territory's product bit reads a
+/// value this share did not compute.
+pub struct ScoreInputsShared {
+    /// The (panel, routes) pair this context was derived from: a call
+    /// naming a different pair is refused loudly, never served another
+    /// panel's identity.
+    panel_prefix: String,
+    routes_dir: PathBuf,
+    identity: PanelIdentity,
+    graph: routes::Graph,
+    path_of_name: HashMap<String, usize>,
+    source_of_name: HashMap<String, usize>,
+    sources: std::sync::Arc<routes::Sources>,
+}
+
+impl ScoreInputsShared {
+    /// Derive the chunk-invariant half over the panel the caller already
+    /// holds loaded (the combined cut+call process's ONE panel load). The
+    /// identity-versus-routes check the per-territory path performs lives
+    /// here, once: it binds this panel to this routes inventory.
+    pub fn load(
+        panel: &SyngIndex,
+        panel_prefix: &str,
+        routes_dir: &Path,
+        laps: &mut InputsLaps,
+    ) -> io::Result<Self> {
+        let identity = PanelIdentity::read(panel_prefix)?;
+        laps.lap("panel-identity");
+        let graph: routes::Graph = read_json(&routes_dir.join("graph.json"))?;
+        if graph.panel != identity || !graph.generation_complete {
+            return Err(invalid("incompatible route inventory"));
+        }
+        laps.lap("routes-graph");
+        let lanes = graph
+            .lanes
+            .iter()
+            .map(|lane| (lane.name.clone(), lane.length))
+            .collect::<Vec<_>>();
+        let sources = routes::Sources::open(&graph.source_paths, lanes)?;
+        laps.lap("routes-sources");
+        let path_of_name: HashMap<String, usize> = panel
+            .name_map
+            .name_to_path
+            .iter()
+            .map(|(name, &path)| (name.clone(), path as usize))
+            .collect();
+        let source_of_name: HashMap<String, usize> = graph
+            .lanes
+            .iter()
+            .map(|lane| (lane.name.clone(), lane.id))
+            .collect();
+        laps.lap("name-maps");
+        Ok(ScoreInputsShared {
+            panel_prefix: panel_prefix.to_string(),
+            routes_dir: routes_dir.to_path_buf(),
+            identity,
+            graph,
+            path_of_name,
+            source_of_name,
+            sources: std::sync::Arc::new(sources),
+        })
+    }
+
+    /// The reuse gate: the shared inputs speak for exactly the (panel,
+    /// routes) pair this call names — the values are held, never
+    /// reinterpreted for another panel.
+    fn ensure_names(&self, panel_prefix: &str, routes_dir: &Path) -> io::Result<()> {
+        ensure(
+            self.panel_prefix == panel_prefix && self.routes_dir == routes_dir,
+            &format!(
+                "the shared score inputs were derived from panel {:?} + routes {}; this \
+                 call names panel {panel_prefix:?} + routes {}",
+                self.panel_prefix,
+                self.routes_dir.display(),
+                routes_dir.display(),
+            ),
+        )
+    }
+}
+
 /// THE INJECTED-INDEX SEAM (the shared-index cut+call lever): `run` is
 /// the committed path — it loads the panel itself, exactly as before.
 /// `run_injected` runs the SAME machinery over a panel the caller
@@ -6976,9 +7219,18 @@ impl LaneCache {
 /// routes graph exactly as the loaded path does; a mismatched panel
 /// fails loudly at that check).
 pub fn run(options: Options) -> io::Result<()> {
-    run_injected(options, None)
+    run_injected(options, None, None)
 }
-pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io::Result<()> {
+/// `shared_inputs` is the chunk-invariant half of the inputs phase, when
+/// the caller (the combined cut+call driver) already derived it for this
+/// process: `Some(context)` reuses it, `None` derives it here — the same
+/// values either way (`ScoreInputsShared::ensure_names` binds the reuse
+/// to the (panel, routes) pair this call names).
+pub fn run_injected(
+    options: Options,
+    injected_panel: Option<&SyngIndex>,
+    shared_inputs: Option<&ScoreInputsShared>,
+) -> io::Result<()> {
     // (THE PER-CALL READ LENGTH — the concurrent-calls audit's
     // finding, the one mutable process-global the call path held:
     // E, the skipped-positions sites, the unit likelihood and the
@@ -7223,9 +7475,9 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
     // counters only, all emitted to stderr; no receipt field changes,
     // no behavior change.)
     let inputs_started = Instant::now();
+    let mut inputs_laps = InputsLaps::start();
     let fetch_calls = AtomicU64::new(0);
     let fetch_bytes = AtomicU64::new(0);
-    let identity = PanelIdentity::read(&options.panel)?;
     let loaded_panel;
     let panel: &SyngIndex = match injected_panel {
         Some(panel) => panel,
@@ -7234,28 +7486,28 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
             &loaded_panel
         }
     };
+    inputs_laps.lap("panel-load");
+    // THE CHUNK-INVARIANT HALF (panel identity, routes graph, route
+    // sources, name maps): reused when this process already derived it
+    // for the chunk's other territories, derived here otherwise.
+    let derived_inputs;
+    let inputs: &ScoreInputsShared = match shared_inputs {
+        Some(shared) => {
+            shared.ensure_names(&options.panel, &options.routes)?;
+            inputs_laps.lap("shared-inputs-reused");
+            shared
+        }
+        None => {
+            derived_inputs =
+                ScoreInputsShared::load(panel, &options.panel, &options.routes, &mut inputs_laps)?;
+            &derived_inputs
+        }
+    };
+    let identity = &inputs.identity;
     let k = panel.syncmer_length_bp() as u64;
-    let graph: routes::Graph = read_json(&options.routes.join("graph.json"))?;
-    if graph.panel != identity || !graph.generation_complete {
-        return Err(invalid("incompatible route inventory"));
-    }
-    let lanes = graph
-        .lanes
-        .iter()
-        .map(|lane| (lane.name.clone(), lane.length))
-        .collect::<Vec<_>>();
-    let sources = routes::Sources::open(&graph.source_paths, lanes)?;
-    let path_of_name: HashMap<String, usize> = panel
-        .name_map
-        .name_to_path
-        .iter()
-        .map(|(name, &path)| (name.clone(), path as usize))
-        .collect();
-    let source_of_name: HashMap<&str, usize> = graph
-        .lanes
-        .iter()
-        .map(|lane| (lane.name.as_str(), lane.id))
-        .collect();
+    let sources = &inputs.sources;
+    let path_of_name = &inputs.path_of_name;
+    let source_of_name = &inputs.source_of_name;
     // (Phase 1, lever 2 — the call-bound fix: a per-lane in-memory
     // sequence cache over the route sources. Phase 0 measured the
     // binding verify loop at ~90%/93% of the whole instrument wall,
@@ -7282,21 +7534,23 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
     // rows span hundreds of chromosome-scale lanes), so the whole-
     // lane policy would hold the panel in RAM per territory. The
     // span-scoped policy serves the same bytes from the touched
-    // SPAN per lane — the derived bound is the crops the call
-    // itself requests; the committed local frame keeps the
-    // whole-lane policy verbatim.)
+    // windows per lane — a bounded set, each window only as wide as
+    // the crops it serves plus the merge budget (LaneCache's own
+    // rule); the committed local frame keeps the whole-lane policy
+    // verbatim.)
     let lane_cache = LaneCache {
         lane_lengths: sources.lanes.iter().map(|&(_, len)| len).collect(),
-        sources,
+        sources: std::sync::Arc::clone(sources),
         whole_lane: !options.global_frame,
-        seqs: (0..graph.lanes.len())
-            .map(|_| std::sync::Mutex::new(None))
+        windows: (0..inputs.graph.lanes.len())
+            .map(|_| std::sync::Mutex::new(LaneWindows::default()))
             .collect(),
         loads: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
         nanos: AtomicU64::new(0),
         lane_trace: Default::default(),
     };
+    inputs_laps.lap("lane-cache-skeleton");
     let fetch_seq = |name: &str, lo: u64, hi: u64| -> io::Result<Vec<u8>> {
         let path_idx = *path_of_name
             .get(name)
@@ -7331,6 +7585,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
             "census record ids are not dense",
         )?;
     }
+    inputs_laps.lap("census");
 
     // The partition graph maps; the AXIS ROWS (the component path's
     // own member rows) ranked by start map to the component's window
@@ -7448,6 +7703,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
     for &locus in &loci {
         ensure((locus as usize) < n_windows, "locus outside the window span")?;
     }
+    inputs_laps.lap("maps-frame-loci");
     // (Stage 2, rule 8's EDGE REFINEMENT: the per-window axis-node
     // attribution, built ONCE per component from the panel's own
     // stored walks over every window's axis row. A fold's image
@@ -7482,6 +7738,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
         } else {
             None
         };
+    inputs_laps.lap("axis-attribution");
     let inputs_seconds = inputs_started.elapsed().as_secs_f64();
     eprintln!(
         "[score] phase inputs: panel+routes+census+partition maps \
@@ -7489,6 +7746,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
         census_records.len(),
         n_windows,
     );
+    inputs_laps.emit(inputs_seconds);
     rss.probe("inputs")?;
 
     // ------------------------------------- slice D gate 1: the frame audit
@@ -7499,7 +7757,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
     // sequence-verified in-process against the fetched panel sequence.)
     if options.frame_audit_only {
         let audit_started = Instant::now();
-        let mut store = RowStore::new(&panel, &path_of_name, &fetch_seq, k, false);
+        let mut store = RowStore::new(&panel, path_of_name, &fetch_seq, k, false);
         for &locus in &loci {
             let partition = window_partition[locus as usize];
             let map = maps
@@ -7765,7 +8023,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
     // pairing). The repair — the canonical-scheme skeleton — is the
     // default.
     let stored_frame = std::env::var("IMPG_REALIGN_STORED_WALK_SKELETON").is_ok();
-    let mut store = RowStore::new(&panel, &path_of_name, &fetch_seq, k, stored_frame);
+    let mut store = RowStore::new(&panel, path_of_name, &fetch_seq, k, stored_frame);
     let contig = panel_component
         .splitn(3, '#')
         .nth(2)
@@ -7807,7 +8065,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
         let routes_digest = routes_graph_digest(&options.routes.join("graph.json"))?;
         let attempt = (|| -> io::Result<()> {
             let keys = PanelPrecomputeKeys {
-                panel: identity.clone(),
+                panel: identity.to_owned(),
                 k,
                 component: panel_component.clone(),
                 frame: if options.global_frame {
@@ -7837,7 +8095,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
             // never partial without naming it.)
             let bind = match asset.bind {
                 Some(paths) => {
-                    Some(BindScaffoldServe::from_asset(paths, &path_of_name, panel)?)
+                    Some(BindScaffoldServe::from_asset(paths, path_of_name, panel)?)
                 }
                 None => {
                     ensure(
@@ -8840,7 +9098,7 @@ pub fn run_injected(options: Options, injected_panel: Option<&SyngIndex>) -> io:
                         axis_end,
                         options.flank_overlap,
                         &options.exclude_paths,
-                        &path_of_name,
+                        path_of_name,
                         &|path_idx| panel.name_map.path_to_length[path_idx],
                         k,
                     )?;
@@ -14694,9 +14952,9 @@ mod tests {
         assert_eq!(&whole[20_000..], &sources.fetch(0, 25_000, 30_000).unwrap()[..]);
         let cache = LaneCache {
             lane_lengths: vec![len],
-            sources,
+            sources: std::sync::Arc::new(sources),
             whole_lane: false,
-            seqs: vec![std::sync::Mutex::new(None)],
+            windows: vec![std::sync::Mutex::new(LaneWindows::default())],
             loads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             nanos: AtomicU64::new(0),
@@ -14732,13 +14990,15 @@ mod tests {
         // lane, every crop a slice of it.
         let whole_cache = LaneCache {
             lane_lengths: vec![len],
-            sources: routes::Sources::open(
-                &[fa.display().to_string()],
-                vec![("lane0".into(), len)],
-            )
-            .unwrap(),
+            sources: std::sync::Arc::new(
+                routes::Sources::open(
+                    &[fa.display().to_string()],
+                    vec![("lane0".into(), len)],
+                )
+                .unwrap(),
+            ),
             whole_lane: true,
-            seqs: vec![std::sync::Mutex::new(None)],
+            windows: vec![std::sync::Mutex::new(LaneWindows::default())],
             loads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             nanos: AtomicU64::new(0),
@@ -14750,6 +15010,124 @@ mod tests {
         );
         assert_eq!(whole_cache.loads.load(Ordering::Relaxed), 1);
         assert_eq!(whole_cache.bytes.load(Ordering::Relaxed), len);
+        let _ = std::fs::remove_file(&fa);
+        let _ = std::fs::remove_file(dir.join("lane.fa.fai"));
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn lane_cache_bounded_windows_serve_direct_fetch_bytes_when_scattered() {
+        // THE BOUNDED MULTI-WINDOW CONTRACT, unit-proved: a scattered
+        // request pattern never grows one window across the gap
+        // between far-apart requests (the union-hull form's 100x
+        // volume), the resident set never exceeds LANE_WINDOW_CAP, a
+        // gap inside the merge budget still delta-extends (the
+        // per-fetch floor stays amortised), crops inside a resident
+        // window cost NO fetch (the property that makes per-crop
+        // fetching the wrong shape), and every served crop is
+        // byte-identical to a COLD direct fetch — including the crops
+        // of an evicted window, refetched after eviction.
+        let len = 16u64 << 20;
+        let seq: Vec<u8> = (0..len)
+            .map(|i| b"ACGT"[(i.wrapping_mul(2_654_435_761u64) % 4) as usize])
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "impg-lanecache-windows-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("lane.fa");
+        {
+            use std::io::Write;
+            let mut out = std::fs::File::create(&fa).unwrap();
+            writeln!(out, ">lane0").unwrap();
+            for chunk in seq.chunks(60) {
+                out.write_all(chunk).unwrap();
+                out.write_all(b"\n").unwrap();
+            }
+        }
+        // The byte-identity oracle: a SEPARATE Sources instance, so every
+        // comparison below is against a cold direct fetch, never against
+        // a memo the cache itself filled.
+        let direct = routes::Sources::open(
+            &[fa.display().to_string()],
+            vec![("lane0".into(), len)],
+        )
+        .unwrap();
+        let cache = LaneCache {
+            lane_lengths: vec![len],
+            sources: std::sync::Arc::new(
+                routes::Sources::open(
+                    &[fa.display().to_string()],
+                    vec![("lane0".into(), len)],
+                )
+                .unwrap(),
+            ),
+            whole_lane: false,
+            windows: vec![std::sync::Mutex::new(LaneWindows::default())],
+            loads: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            nanos: AtomicU64::new(0),
+            lane_trace: Default::default(),
+        };
+        // Every request: byte-identical to the cold direct fetch, and the
+        // resident set inside the cap afterwards. The resident count is
+        // returned so the eviction transitions are asserted exactly.
+        let request = |start: u64, end: u64| {
+            let served = cache.fetch(0, start, end).unwrap();
+            assert_eq!(
+                served,
+                direct.fetch(0, start, end).unwrap(),
+                "served crop {start}..{end} differs from the cold direct fetch"
+            );
+            let resident = cache.windows[0].lock().unwrap().windows.len();
+            assert!(
+                resident <= LANE_WINDOW_CAP,
+                "{resident} resident windows after {start}..{end} exceeds the cap"
+            );
+            resident
+        };
+        // (1) THE DENSE RUN: one wide request warms one window; a hundred
+        // walking crops inside it are slices, so the cache does NOT fetch
+        // per crop (the amortisation the merge budget exists to keep).
+        assert_eq!(request(1_000, 201_000), 1);
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 1);
+        for step in 0..100u64 {
+            let start = 1_000 + 2_000 * step;
+            request(start, start + 1_500);
+        }
+        assert_eq!(
+            cache.loads.load(Ordering::Relaxed),
+            1,
+            "crops inside a resident window must not refetch"
+        );
+        // (2) THE SCATTER: seven requests 2MiB apart — each gap is far
+        // outside the merge budget, so each is a NEW window, the union
+        // hull is never built, and the cap starts evicting at the
+        // seventh resident window.
+        for step in 0..7u64 {
+            let start = 2_097_152 * (step + 1);
+            request(start, start + 2_000);
+        }
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 8);
+        assert_eq!(cache.bytes.load(Ordering::Relaxed), 200_000 + 7 * 2_000);
+        // (3) THE EVICTED WINDOW'S CROPS STILL SERVE THE SAME BYTES: the
+        // dense window (least recently used two installs ago) is gone, so
+        // this is a cold refetch — and it must be byte-identical.
+        assert_eq!(request(1_000, 201_000), LANE_WINDOW_CAP);
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 9);
+        // (4) THE MERGE BUDGET STILL AMORTISES: a request 98KB past a
+        // resident window's right edge extends it with ONE delta fetch of
+        // the gap — no new window, no re-decompression of the covered
+        // interior.
+        let bridged = 2_097_152 * 7;
+        assert_eq!(request(bridged + 98_000, bridged + 100_000), LANE_WINDOW_CAP);
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 10);
+        // The fetch-volume receipt: the dense window (200_000), the seven
+        // scattered crops (7 x 2_000), the cold refetch (200_000), and
+        // the bridged gap ([the 14MiB window's end, +98KB) = 98_000) —
+        // NOT the union hull's 200_000 + (14MiB - 1_000) of gap.
+        assert_eq!(cache.bytes.load(Ordering::Relaxed), 512_000);
         let _ = std::fs::remove_file(&fa);
         let _ = std::fs::remove_file(dir.join("lane.fa.fai"));
         let _ = std::fs::remove_dir(&dir);
