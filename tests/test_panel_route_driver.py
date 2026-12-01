@@ -124,7 +124,7 @@ class NativeProfileStreamTest(unittest.TestCase):
 
     def test_actual_source_access_dependencies_are_separate_inputs(self):
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
+            root = Path(d).resolve()  # macOS: /var is a link to /private/var
             fasta = root / "plain.fa"
             bgzf = root / "bgzf.fa.gz"
             fasta.write_bytes(b">s\nACGT\n")
