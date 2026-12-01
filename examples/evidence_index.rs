@@ -385,7 +385,7 @@ fn build(dir: &str, prefix: &str) -> io::Result<()> {
     let sum_bytes = std::fs::metadata(&sum)?.len();
     println!("shard.{prefix}");
     println!("  bucket width       {width} nodes (~{} kb)", width / 1000);
-    println!("  reads (with walks) {}", table.iter().map(|_| 0).count() * 0 + buckets.values().map(|v| v.len()).sum::<usize>());
+    println!("  reads (with walks) {}", buckets.values().map(|v| v.len()).sum::<usize>());
     println!("  buckets            {}", table.len());
     println!("  max walk span      {max_span_buckets} buckets (the query's rewind)");
     println!("  read {:.1}s  place {:.1}s  write {:.1}s", read_time.as_secs_f64(), place.as_secs_f64(), write.as_secs_f64());

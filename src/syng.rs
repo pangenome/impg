@@ -4221,13 +4221,16 @@ impl SyngIndex {
     }
 
     fn syncmer_node_orientation_counts(&self, node_id: u32) -> io::Result<NodeOccurrenceCounts> {
-        if node_id == 0 || node_id > i32::MAX as u32 {
-            return Ok(NodeOccurrenceCounts {
-                forward: 0,
-                reverse: 0,
-            });
+        let signed_node = i32::try_from(node_id).unwrap_or(0);
+        if !self.valid_walk_node(signed_node) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "syncmer node {node_id} is not in the index (1..={})",
+                    self.num_syncmer_nodes()
+                ),
+            ));
         }
-        let signed_node = node_id as i32;
         let forward = self.signed_node_occurrence_count(signed_node)?;
         let reverse = self.signed_node_occurrence_count(-signed_node)?;
         Ok(NodeOccurrenceCounts { forward, reverse })

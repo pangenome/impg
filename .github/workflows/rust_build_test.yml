@@ -127,3 +127,16 @@ jobs:
 
       - name: Check examples compile
         run: cargo check --release --examples
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets
+
+      - name: Python tests
+        run: |
+          python3 tests/test_panel_route_driver.py
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            export LD_LIBRARY_PATH="target/release:$LD_LIBRARY_PATH"
+            arch=$([[ "$(uname -m)" == "aarch64" ]] && echo arm || echo x64)
+            curl -fsSL "https://github.com/refresh-bio/agc/releases/download/v3.2.1/agc-3.2_${arch}_linux.tar.gz" | tar -xz -C "${{ runner.temp }}"
+            python3 tests/junction_query_cli.py target/release/impg "${{ runner.temp }}/agc-3.2_${arch}_linux/agc" "${{ runner.temp }}/junction_query"
+          fi
