@@ -217,9 +217,7 @@ mod tests {
 
     #[test]
     fn test_subset_filter_haplotype_names_are_exact() {
-        let filter = parse_subset_filter("HG002#mat
-CHM13#0#chrX
-");
+        let filter = parse_subset_filter("HG002#mat\nCHM13#0#chrX\n");
         assert!(filter.matches("HG002#mat#chr1"));
         assert!(!filter.matches("HG002#pat#chr1"));
         assert!(filter.matches("CHM13#0#chrX:0-100"));
