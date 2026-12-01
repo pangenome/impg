@@ -601,7 +601,15 @@ fn test_1aln_without_x_lines_projects() {
         assert!(output.status.success(), "{what}: {}", String::from_utf8_lossy(&output.stderr));
         output.stdout
     };
-    ok(run(&tools.join("FastGA"), dir, &["-T1", "-1:ab.1aln", "a.fa", "b.fa"]), "FastGA");
+    // FastGA calls FAtoGDB and GIXmake by name: they ship next to it
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").expect("PATH is set"));
+    let fastga = Command::new(tools.join("FastGA"))
+        .current_dir(dir)
+        .env("PATH", path)
+        .args(["-T1", "-1:ab.1aln", "a.fa", "b.fa"])
+        .output()
+        .expect("failed to run FastGA");
+    ok(fastga, "FastGA");
     let ascii = String::from_utf8(ok(run(&tools.join("ONEview"), dir, &["ab.1aln"]), "ONEview")).unwrap();
     assert!(ascii.lines().any(|l| l.starts_with("X ")), "FastGA wrote no X line");
     let stripped: String = ascii
