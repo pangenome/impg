@@ -305,7 +305,7 @@ fn test_bed_rows_share_one_output_file() {
     let binary = get_impg_binary();
     write_fixture(work_dir);
     write_index(&binary, work_dir);
-    std::fs::write(work_dir.join("r.bed"), "t2\t0\t100\tr1\nt2\t500\t600\tr2\n").unwrap();
+    std::fs::write(work_dir.join("r.bed"), "t2\t0\t200\tr1\nt2\t500\t700\tr2\n").unwrap();
 
     for (format, extension) in [("bed", "bed"), ("bedpe", "bedpe"), ("paf", "paf")] {
         ok_stdout(
@@ -348,7 +348,7 @@ fn test_min_output_length_keeps_the_homolog() {
                     work_dir,
                     &[
                         "query", "-a", "a.paf", "-i", "a.impg", "-r", "A:390-410", "-d", "0", "-l",
-                        length, "-o", format,
+                        length, "-o", format, "--min-transitive-len", "1",
                     ],
                 ),
                 &format!("query -l {length} -o {format}"),
