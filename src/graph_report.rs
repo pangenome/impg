@@ -1139,10 +1139,11 @@ fn compute_metrics(
         *degree.entry(to.as_str()).or_insert(0) += 1;
     }
     let (starts, ends) = endpoint_counts(&parsed.paths);
+    // Endpoint labels carry the orientation (`12+`); tips are plain node ids.
     let endpoint_nodes: HashSet<&str> = starts
         .keys()
         .chain(ends.keys())
-        .map(|node| node.as_str())
+        .map(|label| &label[..label.len() - 1])
         .collect();
     let mut tips = 0usize;
     let mut internal_tips = 0usize;
@@ -2491,6 +2492,24 @@ P\tp2\t1+,4+\t*
         assert_eq!(report.top_long_links[0].from, "1");
         assert_eq!(report.top_long_links[0].to, "4");
         assert_eq!(report.top_long_links[0].path_support, 1);
+    }
+
+    #[test]
+    fn path_ends_are_not_internal_tips() {
+        let gfa = "\
+H\tVN:Z:1.0
+S\t1\tAAAA
+S\t2\tCCCC
+S\t3\tGGGG
+S\t4\tTTTT
+L\t1\t+\t2\t+\t0M
+L\t2\t+\t3\t+\t0M
+L\t2\t+\t4\t+\t0M
+P\tp1\t1+,2+,3+\t*
+";
+        let report = describe_gfa("tips.gfa", gfa, &GraphReportOptions::default()).unwrap();
+        assert_eq!(report.metrics.tips, 3);
+        assert_eq!(report.metrics.internal_tips, 1, "only node 4 ends no path");
     }
 
     #[test]

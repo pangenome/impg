@@ -1509,13 +1509,20 @@ impl Impg {
         };
         let mut consumed_orig_q = 0;
 
+        // FastGA-type tracepoints encode an all-match alignment as the single
+        // (0, 0) sentinel: one segment spanning the whole alignment.
+        let pure_match = matches!(alignment.mode_data, TracepointModeData::Fastga { .. })
+            && alignment.tracepoints == [0];
+
         // Scan tracepoints and collect those that overlap the requested range
         for (idx, &tracepoint) in alignment.tracepoints.iter().enumerate() {
             // Query delta (unsigned magnitude along original query axis)
             let query_delta = match &alignment.mode_data {
                 TracepointModeData::Standard { query_deltas, .. } => query_deltas[idx] as i32,
                 TracepointModeData::Fastga { .. } => {
-                    let raw = if idx == 0 {
+                    let raw = if pure_match {
+                        orig_q_total
+                    } else if idx == 0 {
                         first_boundary
                     } else {
                         trace_spacing
@@ -1525,7 +1532,11 @@ impl Impg {
                     clamped
                 }
             };
-            let abs_tracepoint = tracepoint.abs() as i32;
+            let abs_tracepoint = if pure_match {
+                orig_q_total
+            } else {
+                tracepoint.abs() as i32
+            };
 
             // Compute signed scan and project deltas based on entry type and directions
             let (scan_delta, project_delta, abs_scan_delta) = if is_reversed_entry {

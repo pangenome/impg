@@ -541,3 +541,107 @@ fn test_every_tracepoint_type_matches_the_paf_path() {
         }
     }
 }
+
+/// FastGA-type TPA stores an all-match record as the single (0, 0) sentinel;
+/// a query inside it must still project like the PAF (record `q` is `1000=`).
+#[test]
+fn test_fastga_pure_match_record_projects_inside() {
+    let temp_dir = TempDir::new().unwrap();
+    let dir = temp_dir.path();
+    let binary = get_impg_binary();
+    write_sequences(&dir.join("seqs.fa"));
+    write_paf(&dir.join("a.paf"));
+    index_file(&binary, dir, "a.paf", "paf.impg");
+    let rows = |aln: &str, idx: &str, region: &str| -> Vec<String> {
+        let out = query(
+            &binary,
+            dir,
+            &["-a", aln, "-i", idx, "--sequence-files", "seqs.fa", "-r", region, "-d", "0", "-o", "paf"],
+        );
+        assert!(out.status.success(), "{aln} {region}: {}", String::from_utf8_lossy(&out.stderr));
+        data_rows(&out.stdout)
+            .iter()
+            .map(|r| r.split('\t').filter(|f| !f.starts_with("gi:f:") && !f.starts_with("bi:f:")).collect::<Vec<_>>().join("\t"))
+            .collect()
+    };
+    use tpa::TracepointType as T;
+    for tp_type in [T::Fastga, T::FastgaNoDiff] {
+        let name = format!("{tp_type:?}").to_lowercase();
+        tpa::paf_to_tpa(
+            dir.join("a.paf").to_str().unwrap(),
+            dir.join(format!("{name}.tpa")).to_str().unwrap(),
+            tpa::CompressionConfig { tp_type, ..tpa::CompressionConfig::default() },
+        )
+        .unwrap_or_else(|e| panic!("{name}: PAF to TPA failed: {e}"));
+        index_file(&binary, dir, &format!("{name}.tpa"), &format!("{name}.impg"));
+        for region in ["q:100-900", "q:0-1000"] {
+            let expected = rows("a.paf", "paf.impg", region);
+            assert!(!expected.is_empty(), "{region}: the PAF path printed no row");
+            assert_eq!(rows(&format!("{name}.tpa"), &format!("{name}.impg"), region), expected, "{name} {region}");
+        }
+    }
+}
+
+/// FastGA -N writes .1aln records without X lines; such a file must project
+/// like the same file with its X lines.
+#[test]
+fn test_1aln_without_x_lines_projects() {
+    let temp_dir = TempDir::new().unwrap();
+    let dir = temp_dir.path();
+    let binary = get_impg_binary();
+    let tools = binary.parent().unwrap();
+    let t = dna(20000, 5);
+    let mut q = t.clone();
+    for i in (500..20000).step_by(700) {
+        q[i] = if q[i] == b'A' { b'C' } else { b'A' };
+    }
+    std::fs::write(dir.join("a.fa"), format!(">t\n{}\n", String::from_utf8_lossy(&t))).unwrap();
+    std::fs::write(dir.join("b.fa"), format!(">q\n{}\n", String::from_utf8_lossy(&q))).unwrap();
+    let ok = |output: Output, what: &str| {
+        assert!(output.status.success(), "{what}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    // FastGA calls FAtoGDB and GIXmake by name: they ship next to it
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").expect("PATH is set"));
+    let fastga = Command::new(tools.join("FastGA"))
+        .current_dir(dir)
+        .env("PATH", path)
+        .args(["-T1", "-1:ab.1aln", "a.fa", "b.fa"])
+        .output()
+        .expect("failed to run FastGA");
+    ok(fastga, "FastGA");
+    let ascii = String::from_utf8(ok(run(&tools.join("ONEview"), dir, &["ab.1aln"]), "ONEview")).unwrap();
+    assert!(ascii.lines().any(|l| l.starts_with("X ")), "FastGA wrote no X line");
+    let stripped: String = ascii
+        .lines()
+        .filter(|l| !l.starts_with("X ") && !l.starts_with("% A # X ") && !l.starts_with("% A + X "))
+        .filter(|l| !l.starts_with("# X ") && !l.starts_with("@ X ") && !l.starts_with("+ X "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(dir.join("nox.txt"), stripped).unwrap();
+    ok(run(&tools.join("ONEview"), dir, &["-b", "-t", "aln", "-o", "nox.1aln", "nox.txt"]), "ONEview -b");
+
+    let mut rows = Vec::new();
+    for aln in ["ab", "nox"] {
+        index_file(&binary, dir, &format!("{aln}.1aln"), &format!("{aln}.impg"));
+        let stdout = ok(
+            query(
+                &binary,
+                dir,
+                &[
+                    "-a", &format!("{aln}.1aln"), "-i", &format!("{aln}.impg"), "--sequence-files", "a.fa",
+                    "b.fa", "-r", "t:1000-2000", "-d", "0", "-o", "paf",
+                ],
+            ),
+            &format!("query {aln}.1aln"),
+        );
+        rows.push(
+            data_rows(&stdout)
+                .iter()
+                .map(|r| r.split('\t').filter(|f| !f.starts_with("gi:f:") && !f.starts_with("bi:f:")).collect::<Vec<_>>().join("\t"))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(!rows[0].is_empty());
+    assert_eq!(rows[1], rows[0], "the .1aln without X lines projects differently");
+}

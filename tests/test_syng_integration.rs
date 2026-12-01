@@ -440,6 +440,15 @@ fn test_syng_render_bundle_preserves_source_namespace() {
         );
     }
 
+    // The panel has no N, so the segments between syncmers carry real bases.
+    let gfa = std::fs::read_to_string(bundle.join("graph.gfa")).unwrap();
+    let n_bases: usize = gfa
+        .lines()
+        .filter(|l| l.starts_with("S\t"))
+        .map(|l| l.split('\t').nth(2).unwrap().bytes().filter(|&b| b == b'N').count())
+        .sum();
+    assert_eq!(n_bases, 0, "graph.gfa segments hold N bases");
+
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(bundle.join("manifest.json")).unwrap())
             .unwrap();

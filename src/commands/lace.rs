@@ -2,7 +2,7 @@ use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
 use bitvec::{bitvec, prelude::BitVec};
 use gzp::{
     deflate::{Bgzf, Gzip}, // Both Gzip and Bgzf are in deflate module
-    par::compress::{ParCompress, ParCompressBuilder},
+    par::compress::ParCompressBuilder,
     Compression,
 };
 use handlegraph::handle::{Handle, NodeId};
@@ -44,6 +44,26 @@ fn get_compression_format(compress_arg: &str, output_path: &str) -> Format {
             Format::No
         }
     }
+}
+
+/// A writer for the non-zstd formats; `Format::Bzip` stands for BGZF here.
+fn parallel_writer(output_file: File, format: Format) -> std::io::Result<Box<dyn Write>> {
+    fn builder<F: gzp::FormatSpec>() -> std::io::Result<ParCompressBuilder<F>> {
+        Ok(ParCompressBuilder::new()
+            .num_threads(rayon::current_num_threads())
+            .map_err(|e| std::io::Error::other(format!("Failed to set threads: {e}")))?
+            .compression_level(Compression::new(6)))
+    }
+    Ok(match format {
+        Format::Gzip => Box::new(builder::<Gzip>()?.from_writer(output_file)),
+        Format::Bzip => Box::new(builder::<Bgzf>()?.from_writer(output_file)),
+        Format::No => Box::new(output_file),
+        other => {
+            return Err(std::io::Error::other(format!(
+                "unsupported output compression {other:?}"
+            )))
+        }
+    })
 }
 
 // Compact edge representation using bit-packed orientations
@@ -367,7 +387,7 @@ pub fn run_gfa_lace(
     );
 
     // Write the combined graph to output
-    match write_graph_to_gfa(
+    write_graph_to_gfa(
         &mut combined_graph,
         &path_key_ranges,
         output,
@@ -375,12 +395,9 @@ pub fn run_gfa_lace(
         fill_gaps,
         sequence_index,
         verbose > 1,
-    ) {
-        Ok(_) => info!(
-            "Successfully wrote the combined graph to {output} ({compression_format:?} format)"
-        ),
-        Err(e) => error!("Error writing the GFA file: {e}"),
-    }
+    )
+    .map_err(|e| std::io::Error::other(format!("writing {output}: {e}")))?;
+    info!("Successfully wrote the combined graph to {output} ({compression_format:?} format)");
 
     Ok(())
 }
@@ -1011,39 +1028,7 @@ fn write_graph_to_gfa(
         }
         _ => {
             // Handle other compression formats with Box<dyn Write>
-            let writer: Box<dyn Write> = match compression_format {
-                Format::Gzip => {
-                    // Use parallel gzip compression
-                    let parz: ParCompress<Gzip> = ParCompressBuilder::new()
-                        .num_threads(rayon::current_num_threads())
-                        .map_err(|e| std::io::Error::other(format!("Failed to set threads: {e}")))?
-                        .compression_level(Compression::new(6))
-                        .from_writer(output_file);
-                    Box::new(parz)
-                }
-                Format::Bzip => {
-                    // Use parallel BGZF compression
-                    let parz: ParCompress<Bgzf> = ParCompressBuilder::new()
-                        .num_threads(rayon::current_num_threads())
-                        .map_err(|e| std::io::Error::other(format!("Failed to set threads: {e}")))?
-                        .compression_level(Compression::new(6))
-                        .from_writer(output_file);
-                    Box::new(parz)
-                }
-                Format::No => {
-                    // No compression
-                    Box::new(output_file)
-                }
-                _ => {
-                    // Fallback to niffler for other formats
-                    niffler::get_writer(
-                        Box::new(output_file),
-                        compression_format,
-                        niffler::compression::Level::Six,
-                    )
-                    .map_err(std::io::Error::other)?
-                }
-            };
+            let writer = parallel_writer(output_file, compression_format)?;
 
             let mut file = BufWriter::new(writer);
 
@@ -1692,26 +1677,7 @@ fn write_merged_vcf(
         }
         _ => {
             // Handle other compression formats with Box<dyn Write>
-            let writer: Box<dyn Write> = match compression_format {
-                Format::Gzip => {
-                    let parz: ParCompress<Gzip> = ParCompressBuilder::new()
-                        .num_threads(rayon::current_num_threads())
-                        .map_err(|e| std::io::Error::other(format!("Failed to set threads: {e}")))?
-                        .compression_level(Compression::new(6))
-                        .from_writer(output_file);
-                    Box::new(parz)
-                }
-                Format::No => Box::new(output_file),
-                _ => {
-                    // Use niffler for other formats
-                    niffler::get_writer(
-                        Box::new(output_file),
-                        compression_format,
-                        niffler::compression::Level::Six,
-                    )
-                    .map_err(std::io::Error::other)?
-                }
-            };
+            let writer = parallel_writer(output_file, compression_format)?;
 
             let mut file = BufWriter::new(writer);
 

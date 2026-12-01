@@ -46,8 +46,8 @@ fn decompress_gz(gz_path: &Path, out_path: &Path) {
 
 /// Build the `.1aln` fixture once: yeast chrV, 7 strains.
 ///
-/// `impg align --format 1aln` writes PAF for a single input FASTA, so the file is
-/// converted with `PAFtoALN`, which ships next to the impg binary.
+/// The filtered PAF of `impg align` is converted with `PAFtoALN`, which ships
+/// next to the impg binary.
 fn fixture() -> Option<&'static Path> {
     FIXTURE_DIR
         .get_or_init(|| {
@@ -68,7 +68,7 @@ fn fixture() -> Option<&'static Path> {
                     "-o",
                     "aln",
                     "--format",
-                    "1aln",
+                    "paf",
                     "-t",
                     "2",
                 ],
@@ -81,27 +81,25 @@ fn fixture() -> Option<&'static Path> {
                 return None;
             }
 
-            if !work.join("aln/alignments.1aln").exists() {
-                let paf_to_aln = binary.parent().unwrap().join("PAFtoALN");
-                if !paf_to_aln.exists() {
-                    eprintln!(
-                        "refine fixture: {} is not next to the impg binary",
-                        paf_to_aln.display()
-                    );
-                    return None;
-                }
-                let output = Command::new(&paf_to_aln)
-                    .current_dir(work)
-                    .args(["-T2", "aln/alignments.paf", "seqs.fa"])
-                    .output()
-                    .expect("failed to run PAFtoALN");
-                if !output.status.success() {
-                    eprintln!(
-                        "refine fixture: PAFtoALN failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    return None;
-                }
+            let paf_to_aln = binary.parent().unwrap().join("PAFtoALN");
+            if !paf_to_aln.exists() {
+                eprintln!(
+                    "refine fixture: {} is not next to the impg binary",
+                    paf_to_aln.display()
+                );
+                return None;
+            }
+            let output = Command::new(&paf_to_aln)
+                .current_dir(work)
+                .args(["-T2", "aln/alignments.paf", "seqs.fa"])
+                .output()
+                .expect("failed to run PAFtoALN");
+            if !output.status.success() {
+                eprintln!(
+                    "refine fixture: PAFtoALN failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return None;
             }
 
             if work.join("aln/alignments.1aln").exists() {

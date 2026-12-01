@@ -145,6 +145,18 @@ impl OneAlnParser {
             }
         }
 
+        // FastGA -N writes no X line. Without the per-segment diff counts every
+        // segment is realigned (as for TPA FastgaNoDiff); a pure-insertion
+        // segment gets 1 so it cannot read as the (0, 0) all-match sentinel.
+        if trace_diffs.is_empty() {
+            trace_diffs = alignment.tracepoints.iter().map(|&t| i64::from(t == 0)).collect();
+        } else if trace_diffs.len() != alignment.tracepoints.len() {
+            return Err(ParseErr::InvalidFormat(format!(
+                "alignment has {} tracepoints but {} diffs",
+                alignment.tracepoints.len(),
+                trace_diffs.len()
+            )));
+        }
         alignment.mode_data = TracepointModeData::Fastga {
             diffs: trace_diffs,
             trace_spacing,
