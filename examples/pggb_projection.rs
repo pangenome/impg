@@ -598,12 +598,12 @@ fn main() {
             .map(|m| format!("{}:{}-{}", m.path_name, m.start, m.end))
             .collect();
         let observed_names: HashSet<String> = pggb.paths.keys().cloned().collect();
-        for missing in expected_names.difference(&observed_names) {
+        if let Some(missing) = expected_names.difference(&observed_names).next() {
             panic!(
                 "partition {partition}: members.bed row {missing} has no pggb path"
             );
         }
-        for extra in observed_names.difference(&expected_names) {
+        if let Some(extra) = observed_names.difference(&expected_names).next() {
             panic!(
                 "partition {partition}: pggb path {extra} is not a members.bed row"
             );

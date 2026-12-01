@@ -427,13 +427,13 @@ enum Outer {
     Right,
 }
 
-#[allow(clippy::too_many_arguments)]
 use std::sync::atomic::{AtomicU64, Ordering};
 static PROF_FETCH_NS: AtomicU64 = AtomicU64::new(0);
 static PROF_ALIGN_NS: AtomicU64 = AtomicU64::new(0);
 static PROF_FETCH_COUNT: AtomicU64 = AtomicU64::new(0);
 static PROF_ALIGN_COUNT: AtomicU64 = AtomicU64::new(0);
 
+#[allow(clippy::too_many_arguments)]
 fn project_end_align(
     sub_query: &[u8],
     target_fwd_start: u64,

@@ -1218,7 +1218,7 @@ impl JunctionSpanIndex {
             x_l.saturating_sub(left.start)
         });
         cap = cap.min(sources.lanes[left.source].1).min(sources.lanes[right.source].1);
-        while cap > 0 {
+        if cap > 0 {
             let left_bytes = Self::traversal_bytes_before(sources, left, x_l, cap)?;
             let right_bytes = Self::traversal_bytes_before(sources, right, x_r, cap)?;
             if left_bytes == right_bytes {
@@ -1255,7 +1255,7 @@ impl JunctionSpanIndex {
             right.end.saturating_sub(x_r)
         });
         cap = cap.min(sources.lanes[left.source].1).min(sources.lanes[right.source].1);
-        while cap > 0 {
+        if cap > 0 {
             let left_bytes = Self::traversal_bytes_after(sources, left, x_l, cap)?;
             let right_bytes = Self::traversal_bytes_after(sources, right, x_r, cap)?;
             if left_bytes == right_bytes {
