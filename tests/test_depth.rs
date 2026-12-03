@@ -93,3 +93,53 @@ fn stats_count_each_pangenome_base_once() {
     assert!(summary.contains("Total pangenome bases: 4000"), "{summary}");
     assert!(summary.contains("Total anchor bases: 1000"), "{summary}");
 }
+
+/// Region mode prints, for every sample, ranges on the sequence it names:
+/// here through a reverse-strand alignment, queried from both of its sides,
+/// with a bidirectional and a unidirectional index.
+#[test]
+fn region_ranges_are_on_the_named_sequence() {
+    let dir = TempDir::new().unwrap();
+    // Q 100-600 aligns to T 1000-1500 on the reverse strand: Q 100 <-> T 1500
+    fs::write(
+        dir.path().join("rev.paf"),
+        "Q#1#c\t1000\t100\t600\t-\tT#1#c\t2000\t1000\t1500\t500\t500\t60\tcg:Z:500=\n",
+    )
+    .unwrap();
+    for direction in [&[][..], &["--unidirectional"]] {
+        for (region, expected) in [
+            (
+                "Q#1#c:200-300",
+                "Q#1#c\t200\t300\t2\tQ#1#c:200-300\tT#1#c:1300-1400",
+            ),
+            (
+                "T#1#c:1300-1400",
+                "T#1#c\t1300\t1400\t2\tQ#1#c:200-300\tT#1#c:1300-1400",
+            ),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_impg"))
+                .current_dir(dir.path())
+                .args([
+                    "depth",
+                    "-a",
+                    "rev.paf",
+                    "-t",
+                    "1",
+                    "-r",
+                    region,
+                    "--force-reindex",
+                ])
+                .args(direction)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let rows: Vec<&str> = stdout.lines().skip(1).collect();
+            assert_eq!(rows, [expected], "{region} {direction:?}");
+        }
+    }
+}

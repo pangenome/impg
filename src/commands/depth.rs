@@ -34,6 +34,9 @@ pub struct DepthConfig {
     /// Use the CIGAR-precise query/BFS (`--use-BFS`) instead of raw alignment
     /// extents with linear interpolation
     pub use_cigar_bfs: bool,
+    /// The index stores each alignment in the trees of both its sequences
+    /// (the default; `--unidirectional` stores it in its target's tree only)
+    pub bidirectional_index: bool,
 }
 
 impl DepthConfig {
@@ -1901,15 +1904,23 @@ fn query_region_depth(
         }
     }
 
-    // Alignments where the region's sequence is the query, found in the other
-    // sequences' trees
-    for other_id in impg.target_ids().into_iter().filter(|&id| id != target_id) {
+    // A unidirectional index keeps an alignment in its target's tree only:
+    // those where the region's sequence is the query are in the other trees.
+    // A bidirectional index already returned them above.
+    let other_trees = if config.bidirectional_index {
+        Vec::new()
+    } else {
+        impg.target_ids()
+    };
+    for other_id in other_trees.into_iter().filter(|&id| id != target_id) {
         for aln in impg
             .raw_alignments(other_id, None)?
             .iter()
             .filter(|aln| aln.query_id == target_id)
         {
-            if aln.query_end <= target_start || aln.query_start >= target_end {
+            let start = (aln.query_start as i64).max(region_start);
+            let end = (aln.query_end as i64).min(region_end);
+            if start >= end {
                 continue;
             }
             let other_name = seq_name(impg, other_id)?;
@@ -1917,14 +1928,21 @@ fn query_region_depth(
             if sample == target_sample || !included(sample) {
                 continue;
             }
+            // The other sequence's range aligned to [start, end) of the region
+            let (other_start, other_end) = project_linear(
+                (aln.query_start as i64, aln.query_end as i64),
+                (aln.target_start as i64, aln.target_end as i64),
+                (start, end),
+                aln.is_reverse,
+            );
             alignments.push(RegionAlignment {
                 sample: sample.to_string(),
                 query_name: other_name.to_string(),
-                query_start: aln.query_start as i64,
-                query_end: aln.query_end as i64,
-                target_start: aln.query_start as i64,
-                target_end: aln.query_end as i64,
-                is_reverse: false,
+                query_start: other_start,
+                query_end: other_end,
+                target_start: start,
+                target_end: end,
+                is_reverse: aln.is_reverse,
             });
         }
     }

@@ -9062,6 +9062,7 @@ fn run() -> io::Result<()> {
                 min_distance_between_ranges: transitive_opts.min_distance_between_ranges,
                 merge_adjacent,
                 use_cigar_bfs: use_bfs,
+                bidirectional_index: !alignment.unidirectional,
             };
 
             let regions = match (&target_range, &target_bed) {
