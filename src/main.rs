@@ -4422,7 +4422,8 @@ struct UntangleOpts {
     #[clap(short = 'w', long, value_name = "SIZE|auto", value_parser = parse_untangle_window, conflicts_with = "cut_points_input")]
     window: Option<UntangleWindow>,
 
-    /// Merge segments shorter than this (bp, k/m suffixes) into the previous segment
+    /// Merge segments shorter than this (bp, k/m suffixes): into the previous segment with
+    /// -w SIZE, keeping the most supported cut of each cluster with -w auto (see below)
     #[arg(help_heading = "Segmentation")]
     #[clap(short = 'm', long, value_parser = parse_merge_distance, default_value = "0", conflicts_with = "cut_points_input")]
     merge_dist: i32,
@@ -5166,13 +5167,17 @@ of each such record, of every target cut inside the record. So queries
 aligned to the same target position get a boundary at the homologous
 position, and query stretches with no record to any target keep only their
 own cuts (the record ends around them). Records count if they pass
---min-result-identity and --min-output-length. Walking from position 0, a
-boundary is kept only if it lies at least -m bp after the last kept one, and
-a final segment shorter than -m is merged into the previous one; -w auto
-applies this to the target cuts before projecting them, and to the query
-cuts. --cut-points-output writes the boundaries, --cut-points-input reads
-them back as they are, so several runs (for example one per target) share the
-same segments.
+--min-result-identity and --min-output-length. With -w SIZE, walking from
+position 0, a boundary is kept only if it lies at least -m bp after the last
+kept one, and a final segment shorter than -m is merged into the previous one.
+With -w auto, -m merges by support, on the targets before projecting and then
+on the queries: a record start or end counts 1, a projected target cut counts
+the support of the target cut; boundaries are taken by decreasing support
+(ties: smaller position first) and kept if they lie at least -m bp from every
+boundary kept so far, 0 and the sequence end included. So each cluster of
+cuts closer than -m keeps its most supported position. --cut-points-output
+writes the boundaries, --cut-points-input reads them back as they are, so
+several runs (for example one per target) share the same segments.
 
 Target intervals: the records of a segment on one target sequence whose
 target-side spans overlap or touch form one target interval, on either strand

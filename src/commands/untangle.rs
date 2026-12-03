@@ -22,6 +22,7 @@ use crate::sequence_index::UnifiedSequenceIndex;
 use log::{debug, info, warn};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::ops::AddAssign;
 use std::sync::Once;
@@ -188,32 +189,73 @@ pub fn merge_cut_points(points: &[i32], merge_dist: i32) -> Vec<i32> {
     kept
 }
 
-/// Boundaries from alignment records: 0, `len` and `points` (clamped to
-/// `[0, len]`), sorted, then merged with [`merge_cut_points`].
-pub fn auto_cut_points(
+/// Boundaries from alignment records, merged by support.
+///
+/// `points` are `(position, support)` pairs, clamped to `[0, len]`; the
+/// supports of equal positions add up. 0 and `len` are always boundaries. The
+/// other positions are taken by decreasing support, ties by increasing
+/// position, and a position is kept only if it lies at least `merge_dist` bp
+/// from every boundary kept so far (0 and `len` included). So each cluster of
+/// cuts closer than `merge_dist` keeps its most supported position, and every
+/// segment is at least `merge_dist` bp unless the sequence itself is shorter.
+/// Returns the boundaries, sorted, with their supports.
+pub fn supported_cut_points(
     len: i32,
-    points: impl IntoIterator<Item = i32>,
+    points: impl IntoIterator<Item = (i32, u64)>,
     merge_dist: i32,
-) -> Vec<i32> {
-    let mut all = vec![0, len];
-    all.extend(points.into_iter().map(|p| p.clamp(0, len)));
+) -> Vec<(i32, u64)> {
+    let mut all: Vec<(i32, u64)> = points
+        .into_iter()
+        .map(|(p, n)| (p.clamp(0, len), n))
+        .collect();
     all.sort_unstable();
-    all.dedup();
-    merge_cut_points(&all, merge_dist)
+    let mut summed: Vec<(i32, u64)> = Vec::with_capacity(all.len());
+    for (p, n) in all {
+        match summed.last_mut() {
+            Some((lp, ln)) if *lp == p => *ln += n,
+            _ => summed.push((p, n)),
+        }
+    }
+    let support_at = |p: i32| {
+        summed
+            .binary_search_by_key(&p, |&(q, _)| q)
+            .map_or(0, |i| summed[i].1)
+    };
+    let mut kept: BTreeMap<i32, u64> = BTreeMap::new();
+    kept.insert(0, support_at(0));
+    kept.insert(len, support_at(len));
+    let mut candidates: Vec<(i32, u64)> = summed
+        .iter()
+        .copied()
+        .filter(|&(p, _)| p != 0 && p != len)
+        .collect();
+    candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (p, n) in candidates {
+        let prev = *kept.range(..p).next_back().expect("0 is kept").0;
+        let next = *kept.range(p..).next().expect("len is kept").0;
+        if p - prev >= merge_dist && next - p >= merge_dist {
+            kept.insert(p, n);
+        }
+    }
+    kept.into_iter().collect()
 }
 
 /// Project `points` of the other side of record `r` (`q`, strictly inside its
 /// span) onto the queried side (`t`) through the CIGAR. A point inside an
 /// insertion (bases only on the other side) maps to the queried-side position
-/// of that insertion. Returns the projections in walk order.
+/// of that insertion. Returns the projections in the order of `points`.
 pub fn project_points(r: &AdjustedInterval, points: &[i32]) -> io::Result<Vec<i32>> {
     let (q, cigar, t) = r;
     let reverse = q.first > q.last;
     let dir: i64 = if reverse { -1 } else { 1 };
-    let mut todo: Vec<i64> = points.iter().map(|&p| i64::from(p)).collect();
-    todo.sort_unstable_by_key(|&p| p * dir);
+    let mut todo: Vec<(i64, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (i64::from(p), i))
+        .collect();
+    todo.sort_unstable_by_key(|&(p, _)| p * dir);
     let (mut tp, mut qp) = (i64::from(t.first), i64::from(q.first));
-    let mut out = Vec::with_capacity(todo.len());
+    let mut out = vec![0; todo.len()];
     let mut next = 0;
     for op in cigar {
         let len = i64::from(op.len());
@@ -228,9 +270,9 @@ pub fn project_points(r: &AdjustedInterval, points: &[i32]) -> io::Result<Vec<i3
                 ))
             }
         };
-        while next < todo.len() && (todo[next] - qp) * dir <= q_len {
-            let offset = (todo[next] - qp) * dir;
-            out.push((tp + offset.min(t_len)) as i32);
+        while next < todo.len() && (todo[next].0 - qp) * dir <= q_len {
+            let offset = (todo[next].0 - qp) * dir;
+            out[todo[next].1] = (tp + offset.min(t_len)) as i32;
             next += 1;
         }
         tp += t_len;
@@ -691,12 +733,14 @@ fn name_ranks(seq_index: &SequenceIndex) -> io::Result<Vec<u32>> {
 /// Cut points of `-w auto`, shared by homologous positions of the queries.
 ///
 /// 1. Target cuts: for each target T, 0, `len(T)` and every start and end on T
-///    of its kept records (see [`classify`]) to query sequences, merged with
-///    `merge_dist` on T.
+///    of its kept records (see [`classify`]) to query sequences, each record
+///    end with support 1, merged by support with `merge_dist` on T
+///    ([`supported_cut_points`]).
 /// 2. Query cuts: for each query Q, 0, `len(Q)`, every start and end on Q of
-///    its kept records to targets, and the projection onto Q, through the
-///    CIGAR of each such record, of every cut of its target that lies strictly
-///    inside the record's target span; merged with `merge_dist` on Q.
+///    its kept records to targets (support 1 each), and the projection onto Q,
+///    through the CIGAR of each such record, of every cut of its target that
+///    lies strictly inside the record's target span (with the support of the
+///    target cut); merged by support with `merge_dist` on Q.
 ///
 /// So queries aligned to the same target position get a boundary at the
 /// homologous position, and a stretch of Q with no record to any target lies
@@ -722,7 +766,7 @@ fn shared_auto_cut_points(
         "Cut points 1/2: cutting {} target sequences at their records to query sequences",
         target_ids.len()
     );
-    let per_target: Vec<(u32, Vec<i32>, Counts)> = target_ids
+    let per_target: Vec<(u32, Vec<(i32, u64)>, Counts)> = target_ids
         .par_iter()
         .map(|&t| {
             let len = seq_len(seq_index, t)?;
@@ -737,14 +781,14 @@ fn shared_auto_cut_points(
                     Fate::NotTarget => counts.not_target += 1,
                     Fate::Kept => {
                         counts.kept += 1;
-                        points.extend([r.2.first, r.2.last]);
+                        points.extend([(r.2.first, 1), (r.2.last, 1)]);
                     }
                 }
             }
-            Ok((t, auto_cut_points(len, points, merge_dist), counts))
+            Ok((t, supported_cut_points(len, points, merge_dist), counts))
         })
         .collect::<io::Result<_>>()?;
-    let mut target_cuts: Vec<Vec<i32>> = vec![Vec::new(); targets.len()];
+    let mut target_cuts: Vec<Vec<(i32, u64)>> = vec![Vec::new(); targets.len()];
     let mut counts = Counts::default();
     for (t, cuts, c) in per_target {
         counts += c;
@@ -784,18 +828,22 @@ fn shared_auto_cut_points(
                     Fate::NotTarget => counts.not_target += 1,
                     Fate::Kept => {
                         counts.kept += 1;
-                        points.extend([r.2.first, r.2.last]);
+                        points.extend([(r.2.first, 1), (r.2.last, 1)]);
                         let (lo, hi) = (r.0.first.min(r.0.last), r.0.first.max(r.0.last));
                         let cuts = &target_cuts[r.0.metadata as usize];
-                        let inside = &cuts
-                            [cuts.partition_point(|&c| c <= lo)..cuts.partition_point(|&c| c < hi)];
-                        let on_query = project_points(r, inside)?;
+                        let inside = &cuts[cuts.partition_point(|&(c, _)| c <= lo)
+                            ..cuts.partition_point(|&(c, _)| c < hi)];
+                        let positions: Vec<i32> = inside.iter().map(|&(c, _)| c).collect();
+                        let on_query = project_points(r, &positions)?;
                         projected += on_query.len();
-                        points.extend(on_query);
+                        points.extend(on_query.into_iter().zip(inside.iter().map(|&(_, n)| n)));
                     }
                 }
             }
-            let cuts = auto_cut_points(len, points, merge_dist);
+            let cuts: Vec<i32> = supported_cut_points(len, points, merge_dist)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect();
             debug!(
                 "{}: {} records to targets, {} projected target cut points, {} segments",
                 seq_name(seq_index, q)?,
@@ -1147,13 +1195,44 @@ mod tests {
 
     #[test]
     fn auto_cut_points_follow_record_starts_and_ends() {
+        let cuts = |points: &[i32], m| -> Vec<i32> {
+            supported_cut_points(100, points.iter().map(|&p| (p, 1)), m)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect()
+        };
         let points = [0, 100, 30, 60, 55, 120, -5, 10];
+        assert_eq!(cuts(&points, 0), vec![0, 10, 30, 55, 60, 100]);
+        // equal support: the leftmost position of a cluster wins
+        assert_eq!(cuts(&points, 20), vec![0, 30, 55, 100]);
+        assert_eq!(cuts(&[], 20), vec![0, 100]);
+    }
+
+    #[test]
+    fn each_cluster_of_cuts_keeps_its_most_supported_position() {
+        // 39805 is one record end, 40000 five: 40000 wins within -m 1000
+        let points = [(39805, 1), (39994, 1), (40000, 3), (40000, 2), (40004, 1)];
         assert_eq!(
-            auto_cut_points(100, points, 0),
-            vec![0, 10, 30, 55, 60, 100]
+            supported_cut_points(100_000, points, 1000),
+            vec![(0, 0), (40000, 5), (100_000, 0)]
         );
-        assert_eq!(auto_cut_points(100, points, 20), vec![0, 30, 55, 100]);
-        assert_eq!(auto_cut_points(100, [], 20), vec![0, 100]);
+        // with -m 0 every position stays, with the summed supports
+        assert_eq!(supported_cut_points(100_000, points, 0).len(), 2 + 4);
+        // ties go to the smaller position; positions closer than -m to 0 or
+        // the end are dropped, whatever their support
+        assert_eq!(
+            supported_cut_points(100, [(45, 2), (40, 2), (5, 9), (97, 9), (60, 1)], 10),
+            vec![(0, 0), (40, 2), (60, 1), (100, 0)]
+        );
+        // every segment is at least -m long
+        let many: Vec<(i32, u64)> = (1..200).map(|i| (i * 37 % 1000, (i % 7) as u64)).collect();
+        for m in [1, 10, 50, 333] {
+            let kept = supported_cut_points(1000, many.iter().copied(), m);
+            assert!(
+                kept.windows(2).all(|w| w[1].0 - w[0].0 >= m),
+                "m={m}: {kept:?}"
+            );
+        }
     }
 
     #[test]
@@ -1163,13 +1242,13 @@ mod tests {
         let fwd = rec(1, (100, 210), &ops, (0, 100));
         assert_eq!(
             project_points(&fwd, &[200, 120, 150, 155, 160]).unwrap(),
-            vec![20, 50, 50, 50, 90]
+            vec![90, 20, 50, 50, 50]
         );
         // reverse: other side walks down from 210
         let rev = rec(1, (210, 100), &ops, (0, 100));
         assert_eq!(
             project_points(&rev, &[120, 155, 190]).unwrap(),
-            vec![20, 50, 80]
+            vec![80, 50, 20]
         );
         // a deletion (bases only on the queried side) is skipped
         let del = rec(1, (0, 90), &[(40, '='), (10, 'D'), (50, '=')], (0, 100));
