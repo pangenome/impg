@@ -1,12 +1,13 @@
 //! `impg depth`: how many samples have a homolog at each position of the pangenome.
 //!
-//! The whole-pangenome mode walks every sequence once. Each sequence region that
-//! no earlier anchor has claimed becomes an anchor: its homologs (direct
-//! alignments, or a transitive search with `-x`) are projected onto it, a
-//! sweep line counts the samples that cover each anchor interval, and every
-//! homologous region found is marked processed so that later anchors skip it.
-//! Hub sequences (the `--ref` sample, or the sequences aligned to the most
-//! other samples) are anchored first, over their whole length.
+//! The whole-pangenome mode walks the sequences in a fixed order. Each region
+//! that no earlier anchor region reported becomes an anchor: its homologs
+//! (direct alignments, or a transitive search with `-x`) are projected onto
+//! it, without the homolog bases already reported, and a sweep line counts the
+//! samples that cover each anchor interval. Every base is reported in one row
+//! (as anchor or as a sample range), and the output does not depend on the
+//! number of threads. The `--ref` sample's sequences come first, over their
+//! whole length.
 //!
 //! The region mode (`-r`/`-b`) reports, for given regions, the depth and the
 //! positions of every sample along the region.
@@ -20,8 +21,6 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::io::{self, BufWriter, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 /// How homologs are searched, in every mode.
 pub struct DepthConfig {
@@ -307,18 +306,6 @@ impl DepthStats {
         });
     }
 
-    fn merge(&mut self, other: DepthStats) {
-        self.total_bases += other.total_bases;
-        self.pangenome_total_bases += other.pangenome_total_bases;
-        for (depth, bases) in other.depth_distribution {
-            *self.depth_distribution.entry(depth).or_insert(0) += bases;
-        }
-        for (depth, bases) in other.pangenome_depth_distribution {
-            *self.pangenome_depth_distribution.entry(depth).or_insert(0) += bases;
-        }
-        self.intervals.extend(other.intervals);
-    }
-
     fn max_depth(&self) -> usize {
         self.depth_distribution.keys().copied().max().unwrap_or(0)
     }
@@ -502,13 +489,19 @@ struct SparseDepthInterval {
     start: i64,
     end: i64,
     samples: Vec<SamplePosition>,
-    /// Sum over samples of the union length of their homologous query ranges
-    pangenome_bases: i64,
 }
 
 impl SparseDepthInterval {
     fn depth(&self) -> usize {
         self.samples.len()
+    }
+
+    /// Bases of all samples in the interval: the sum of their ranges.
+    fn pangenome_bases(&self) -> i64 {
+        self.samples
+            .iter()
+            .map(|&(_, _, start, end)| end - start)
+            .sum()
     }
 
     fn get_sample(&self, sample_id: u16) -> Option<(u32, i64, i64)> {
@@ -558,28 +551,6 @@ impl SampleBitmap {
     }
 }
 
-/// Union length of possibly overlapping intervals.
-fn interval_union_length(intervals: &mut [(i64, i64)]) -> i64 {
-    intervals.sort_unstable_by_key(|&(start, _)| start);
-    let mut total = 0;
-    let mut current: Option<(i64, i64)> = None;
-    for &(start, end) in intervals.iter() {
-        match &mut current {
-            Some((_, cur_end)) if start <= *cur_end => *cur_end = (*cur_end).max(end),
-            _ => {
-                if let Some((s, e)) = current {
-                    total += e - s;
-                }
-                current = Some((start, end));
-            }
-        }
-    }
-    if let Some((s, e)) = current {
-        total += e - s;
-    }
-    total.max(0)
-}
-
 /// Depth intervals of the anchor region `[region_start, region_end)`. The
 /// alignments must include the anchor covering itself. Each sample reports
 /// the alignment that overlaps an interval the most.
@@ -612,26 +583,15 @@ fn sweep_line_depth(
             let (start, end) = (prev.max(region_start), pos.min(region_end));
             if pos > prev && active.active > 0 && start < end {
                 let mut samples: Vec<SamplePosition> = Vec::new();
-                let mut pangenome_bases = 0;
                 for sid in active.bits.iter_ones() {
-                    // Union of this sample's query projections per contig, and the
-                    // alignment with the largest overlap for the output
-                    let mut by_contig: FxHashMap<u32, Vec<(i64, i64)>> = FxHashMap::default();
+                    // The alignment with the largest overlap represents the sample
                     let mut best: Option<(i64, usize)> = None;
                     for &i in &active_alns[sid] {
                         let aln = &alignments[i];
                         let overlap = end.min(aln.target_end) - start.max(aln.target_start);
-                        if overlap <= 0 {
-                            continue;
-                        }
-                        let projected = project_linear(
-                            (aln.target_start, aln.target_end),
-                            (aln.query_start, aln.query_end),
-                            (start, end),
-                            aln.is_reverse,
-                        );
-                        by_contig.entry(aln.query_id).or_default().push(projected);
-                        if best.is_none_or(|(best_overlap, _)| overlap > best_overlap) {
+                        if overlap > 0
+                            && best.is_none_or(|(best_overlap, _)| overlap > best_overlap)
+                        {
                             best = Some((overlap, i));
                         }
                     }
@@ -645,17 +605,12 @@ fn sweep_line_depth(
                         );
                         samples.push((sid as u16, aln.query_id, q_start, q_end));
                     }
-                    pangenome_bases += by_contig
-                        .values_mut()
-                        .map(|ivs| interval_union_length(ivs))
-                        .sum::<i64>();
                 }
                 if !samples.is_empty() {
                     intervals.push(SparseDepthInterval {
                         start,
                         end,
                         samples,
-                        pangenome_bases,
                     });
                 }
             }
@@ -698,14 +653,10 @@ fn split_intervals_by_window(
                     )
                 })
                 .collect();
-            let pangenome_bases = (iv.pangenome_bases as f64
-                * ((chunk_end - pos) as f64 / len as f64))
-                .round() as i64;
             result.push(SparseDepthInterval {
                 start: pos,
                 end: chunk_end,
                 samples,
-                pangenome_bases,
             });
             pos = chunk_end;
         }
@@ -713,8 +664,9 @@ fn split_intervals_by_window(
     result
 }
 
-/// Merge adjacent intervals whose depths stay within `tolerance` (a fraction):
-/// samples are united and their query ranges extended.
+/// Merge adjacent intervals whose depths stay within `tolerance` (a fraction)
+/// and whose shared samples continue on the same sequence, with neither gap
+/// nor overlap: samples are united and their query ranges extended.
 fn merge_sparse_intervals(
     intervals: Vec<SparseDepthInterval>,
     tolerance: f64,
@@ -722,6 +674,16 @@ fn merge_sparse_intervals(
     if tolerance <= 0.0 {
         return intervals;
     }
+    let continues = |cur: &SparseDepthInterval, next: &SparseDepthInterval| {
+        next.samples
+            .iter()
+            .all(|&(sid, query_id, start, end)| match cur.get_sample(sid) {
+                Some((cur_id, cur_start, cur_end)) => {
+                    cur_id == query_id && (start == cur_end || end == cur_start)
+                }
+                None => true,
+            })
+    };
     let mut merged: Vec<SparseDepthInterval> = Vec::new();
     let (mut min_depth, mut max_depth) = (0, 0);
     for iv in intervals {
@@ -729,10 +691,10 @@ fn merge_sparse_intervals(
         match merged.last_mut() {
             Some(cur)
                 if iv.start == cur.end
-                    && within_tolerance(min_depth, max_depth, depth, tolerance) =>
+                    && within_tolerance(min_depth, max_depth, depth, tolerance)
+                    && continues(cur, &iv) =>
             {
                 cur.end = iv.end;
-                cur.pangenome_bases += iv.pangenome_bases;
                 min_depth = min_depth.min(depth);
                 max_depth = max_depth.max(depth);
                 let mut by_sample: FxHashMap<u16, (u32, i64, i64)> = cur
@@ -1013,10 +975,105 @@ struct GlobalCtx<'a, I: ImpgIndex> {
 
 struct AnchorRegionResult {
     intervals: Vec<SparseDepthInterval>,
-    /// Homologous regions to mark as processed: (seq_id, start, end)
-    discovered_regions: Vec<(u32, i64, i64)>,
     anchor_seq_id: u32,
     anchor_sample_id: u16,
+}
+
+impl AnchorRegionResult {
+    /// Bases this result reports, as (seq_id, start, end): the anchor
+    /// intervals and the range of every other sample.
+    fn reported(&self) -> impl Iterator<Item = (u32, i64, i64)> + '_ {
+        self.intervals.iter().flat_map(move |iv| {
+            std::iter::once((self.anchor_seq_id, iv.start, iv.end)).chain(
+                iv.samples
+                    .iter()
+                    .filter(move |s| s.0 != self.anchor_sample_id)
+                    .map(|&(_, query_id, start, end)| (query_id, start, end)),
+            )
+        })
+    }
+}
+
+/// Bases reported by earlier anchor regions: `base` (fixed while a unit of
+/// work runs) plus the regions the unit reported itself. Every range looked
+/// up is recorded in `reads`.
+struct Claims<'a> {
+    base: &'a [IntervalSet],
+    local: FxHashMap<u32, IntervalSet>,
+    reads: Vec<(u32, i64, i64)>,
+    writes: Vec<(u32, i64, i64)>,
+}
+
+impl<'a> Claims<'a> {
+    fn new(base: &'a [IntervalSet]) -> Self {
+        Self {
+            base,
+            local: FxHashMap::default(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    /// Parts of `[start, end)` of `seq_id` that no anchor region reported.
+    fn unclaimed(&mut self, seq_id: u32, start: i64, end: i64) -> Vec<(i64, i64)> {
+        self.reads.push((seq_id, start, end));
+        let gaps = self.base[seq_id as usize].complement_within(start, end);
+        match self.local.get(&seq_id) {
+            Some(local) => gaps
+                .into_iter()
+                .flat_map(|(s, e)| local.complement_within(s, e))
+                .collect(),
+            None => gaps,
+        }
+    }
+
+    fn claim(&mut self, result: &AnchorRegionResult) {
+        for (seq_id, start, end) in result.reported() {
+            self.local.entry(seq_id).or_default().add(start, end);
+            self.writes.push((seq_id, start, end));
+        }
+    }
+}
+
+/// Parts of a homolog whose query bases no earlier anchor region reported,
+/// each with its anchor range by linear interpolation.
+fn unclaimed_parts(aln: AnchorAlignment, claims: &mut Claims) -> Vec<AnchorAlignment> {
+    let (query_len, target_len) = (
+        aln.query_end - aln.query_start,
+        aln.target_end - aln.target_start,
+    );
+    let gaps = claims.unclaimed(aln.query_id, aln.query_start, aln.query_end);
+    if gaps == [(aln.query_start, aln.query_end)] {
+        return vec![aln];
+    }
+    let to_target = |pos: i64| {
+        let offset =
+            ((pos - aln.query_start) as f64 / query_len as f64 * target_len as f64).round() as i64;
+        if aln.is_reverse {
+            aln.target_end - offset
+        } else {
+            aln.target_start + offset
+        }
+    };
+    gaps.into_iter()
+        .filter_map(|(start, end)| {
+            let (a, b) = (to_target(start), to_target(end));
+            (a.min(b) < a.max(b)).then_some(AnchorAlignment {
+                query_start: start,
+                query_end: end,
+                target_start: a.min(b),
+                target_end: a.max(b),
+                ..aln
+            })
+        })
+        .collect()
+}
+
+/// Anchor regions found in one unit of work, and the claims they read and wrote.
+struct UnitOutcome {
+    results: Vec<AnchorRegionResult>,
+    reads: Vec<(u32, i64, i64)>,
+    writes: Vec<(u32, i64, i64)>,
 }
 
 impl<I: ImpgIndex> GlobalCtx<'_, I> {
@@ -1033,72 +1090,102 @@ impl<I: ImpgIndex> GlobalCtx<'_, I> {
         Ok(alns)
     }
 
-    /// Depth of an anchor region from its direct alignments (`alns`, sorted by
-    /// target start), without reading CIGARs.
-    fn anchor_region_direct(
+    /// Depth intervals of an anchor region from the homologs placed on it.
+    /// Homolog bases reported by earlier anchor regions are left out, and a
+    /// sample range that overlaps one reported earlier in the region (two
+    /// alignments of the same bases) is cut to its longest new part, or
+    /// dropped when nothing is new, so that no base is reported twice.
+    fn sweep(
         &self,
-        alns: &[RawAlignmentInterval],
         anchor_seq_id: u32,
-        region_start: i64,
-        region_end: i64,
+        (region_start, region_end): (i64, i64),
+        homologs: Vec<AnchorAlignment>,
+        claims: &mut Claims,
     ) -> AnchorRegionResult {
         let anchor_sample_id = self.samples.sample(anchor_seq_id);
-        let mut discovered_regions = vec![(anchor_seq_id, region_start, region_end)];
         let mut alignments = vec![AnchorAlignment::anchor(
             anchor_sample_id,
             anchor_seq_id,
             region_start,
             region_end,
         )];
-        let end_idx = alns.partition_point(|aln| (aln.target_start as i64) < region_end);
-        for aln in alns[..end_idx]
-            .iter()
-            .filter(|aln| aln.target_end as i64 > region_start)
-        {
-            let query_sample_id = self.samples.sample(aln.query_id);
-            if is_self_alignment(
-                query_sample_id,
-                anchor_sample_id,
-                aln.query_id,
-                anchor_seq_id,
-            ) {
-                continue;
-            }
-            let target_start = (aln.target_start as i64).max(region_start);
-            let target_end = (aln.target_end as i64).min(region_end);
-            let (query_start, query_end) = clip_query_linear(aln, target_start, target_end);
-            alignments.push(AnchorAlignment {
-                sample_id: query_sample_id,
-                query_id: aln.query_id,
-                query_start,
-                query_end,
-                target_start,
-                target_end,
-                is_reverse: aln.is_reverse,
+        alignments.extend(
+            homologs
+                .into_iter()
+                .flat_map(|aln| unclaimed_parts(aln, claims)),
+        );
+        let mut intervals = sweep_line_depth(
+            &alignments,
+            self.samples.num_samples(),
+            region_start,
+            region_end,
+        );
+        let mut reported: FxHashMap<u32, IntervalSet> = FxHashMap::default();
+        for iv in &mut intervals {
+            iv.samples.retain_mut(|(sample_id, query_id, start, end)| {
+                if *sample_id == anchor_sample_id {
+                    return true;
+                }
+                let set = reported.entry(*query_id).or_default();
+                let new = set.complement_within(*start, *end);
+                let Some(&(new_start, new_end)) = new.iter().max_by_key(|&&(s, e)| e - s) else {
+                    return false;
+                };
+                (*start, *end) = (new_start, new_end);
+                set.add(new_start, new_end);
+                true
             });
-            discovered_regions.push((aln.query_id, aln.query_start as i64, aln.query_end as i64));
         }
         AnchorRegionResult {
-            intervals: sweep_line_depth(
-                &alignments,
-                self.samples.num_samples(),
-                region_start,
-                region_end,
-            ),
-            discovered_regions,
+            intervals,
             anchor_seq_id,
             anchor_sample_id,
         }
     }
 
-    /// Depth of an anchor region from its transitive homologs. Callers bound
-    /// the region size (see `TRANSITIVE_CHUNK_SIZE`).
-    fn anchor_region_transitive(
+    /// Homologs of an anchor region from its direct alignments (`alns`,
+    /// sorted by target start), without reading CIGARs.
+    fn direct_homologs(
+        &self,
+        alns: &[RawAlignmentInterval],
+        anchor_seq_id: u32,
+        region_start: i64,
+        region_end: i64,
+    ) -> Vec<AnchorAlignment> {
+        let anchor_sample_id = self.samples.sample(anchor_seq_id);
+        let end_idx = alns.partition_point(|aln| (aln.target_start as i64) < region_end);
+        alns[..end_idx]
+            .iter()
+            .filter(|aln| aln.target_end as i64 > region_start)
+            .filter_map(|aln| {
+                let sample_id = self.samples.sample(aln.query_id);
+                if is_self_alignment(sample_id, anchor_sample_id, aln.query_id, anchor_seq_id) {
+                    return None;
+                }
+                let target_start = (aln.target_start as i64).max(region_start);
+                let target_end = (aln.target_end as i64).min(region_end);
+                let (query_start, query_end) = clip_query_linear(aln, target_start, target_end);
+                Some(AnchorAlignment {
+                    sample_id,
+                    query_id: aln.query_id,
+                    query_start,
+                    query_end,
+                    target_start,
+                    target_end,
+                    is_reverse: aln.is_reverse,
+                })
+            })
+            .collect()
+    }
+
+    /// Transitive homologs of an anchor region. Callers bound the region size
+    /// (see `TRANSITIVE_CHUNK_SIZE`).
+    fn transitive_homologs(
         &self,
         anchor_seq_id: u32,
         region_start: i64,
         region_end: i64,
-    ) -> io::Result<AnchorRegionResult> {
+    ) -> io::Result<Vec<AnchorAlignment>> {
         let anchor_sample_id = self.samples.sample(anchor_seq_id);
         let hits = transitive_hits(
             self.impg,
@@ -1107,71 +1194,65 @@ impl<I: ImpgIndex> GlobalCtx<'_, I> {
             region_start as i32,
             region_end as i32,
         )?;
-        let mut discovered_regions = vec![(anchor_seq_id, region_start, region_end)];
-        let mut alignments = vec![AnchorAlignment::anchor(
-            anchor_sample_id,
-            anchor_seq_id,
-            region_start,
-            region_end,
-        )];
-        for (hit, anchored) in hits.iter().zip(anchor_ranges(
-            &hits,
-            anchor_seq_id,
-            region_start,
-            region_end,
-        )) {
-            let query_sample_id = self.samples.sample(hit.query_id);
-            if !self.seq_included[hit.query_id as usize] || query_sample_id == anchor_sample_id {
-                continue;
-            }
-            discovered_regions.push((hit.query_id, hit.query_start, hit.query_end));
-            if let Some((target_start, target_end)) = anchored {
-                alignments.push(AnchorAlignment {
-                    sample_id: query_sample_id,
+        let anchored = anchor_ranges(&hits, anchor_seq_id, region_start, region_end);
+        Ok(hits
+            .iter()
+            .zip(anchored)
+            .filter_map(|(hit, anchored)| {
+                let sample_id = self.samples.sample(hit.query_id);
+                if !self.seq_included[hit.query_id as usize] || sample_id == anchor_sample_id {
+                    return None;
+                }
+                let (target_start, target_end) = anchored?;
+                Some(AnchorAlignment {
+                    sample_id,
                     query_id: hit.query_id,
                     query_start: hit.query_start,
                     query_end: hit.query_end,
                     target_start,
                     target_end,
                     is_reverse: hit.is_reverse,
-                });
-            }
-        }
-        if self.config.use_cigar_bfs {
-            // CIGAR projections can stop short of the alignment ends: mark the
-            // full extent of the direct alignments, so that later anchors do
-            // not report these regions again
-            for aln in self.impg.raw_alignments(
-                anchor_seq_id,
-                Some((region_start as i32, region_end as i32)),
-            )? {
-                let query_sample_id = self.samples.sample(aln.query_id);
-                if self.seq_included[aln.query_id as usize]
-                    && !is_self_alignment(
-                        query_sample_id,
-                        anchor_sample_id,
-                        aln.query_id,
-                        anchor_seq_id,
-                    )
-                {
-                    discovered_regions.push((
-                        aln.query_id,
-                        aln.query_start as i64,
-                        aln.query_end as i64,
-                    ));
+                })
+            })
+            .collect())
+    }
+
+    /// Anchor regions of the parts of `[start, end)` on `seq_id` that no
+    /// anchor region reported (in `base`, or earlier in this unit), with the
+    /// homolog bases already reported left out.
+    fn process_unit(
+        &self,
+        (seq_id, start, end): (u32, i64, i64),
+        base: &[IntervalSet],
+    ) -> io::Result<UnitOutcome> {
+        let mut claims = Claims::new(base);
+        let regions = claims.unclaimed(seq_id, start, end);
+        // Direct alignments are loaded once per unit, not per region
+        let direct = if self.config.is_transitive() || regions.is_empty() {
+            None
+        } else {
+            Some(self.direct_alignments(seq_id, None)?)
+        };
+        let mut results = Vec::with_capacity(regions.len());
+        for (region_start, region_end) in regions {
+            let homologs = match &direct {
+                Some(alns) => self.direct_homologs(alns, seq_id, region_start, region_end),
+                // Regions shorter than --min-transitive-len cannot start a transitive search
+                None if region_end - region_start < self.config.min_transitive_len as i64 => {
+                    let range = Some((region_start as i32, region_end as i32));
+                    let alns = self.direct_alignments(seq_id, range)?;
+                    self.direct_homologs(&alns, seq_id, region_start, region_end)
                 }
-            }
+                None => self.transitive_homologs(seq_id, region_start, region_end)?,
+            };
+            let result = self.sweep(seq_id, (region_start, region_end), homologs, &mut claims);
+            claims.claim(&result);
+            results.push(result);
         }
-        Ok(AnchorRegionResult {
-            intervals: sweep_line_depth(
-                &alignments,
-                self.samples.num_samples(),
-                region_start,
-                region_end,
-            ),
-            discovered_regions,
-            anchor_seq_id,
-            anchor_sample_id,
+        Ok(UnitOutcome {
+            results,
+            reads: claims.reads,
+            writes: claims.writes,
         })
     }
 }
@@ -1180,7 +1261,6 @@ impl<I: ImpgIndex> GlobalCtx<'_, I> {
 #[derive(Default)]
 struct IntervalSet {
     intervals: Vec<(i64, i64)>,
-    total_length: i64,
 }
 
 impl IntervalSet {
@@ -1200,13 +1280,14 @@ impl IntervalSet {
         } else {
             end
         };
-        let removed: i64 = self.intervals[first..last]
-            .iter()
-            .map(|&(s, e)| e - s)
-            .sum();
         self.intervals
             .splice(first..last, [(merged_start, merged_end)]);
-        self.total_length += merged_end - merged_start - removed;
+    }
+
+    /// Whether any interval overlaps `[start, end)`.
+    fn overlaps(&self, start: i64, end: i64) -> bool {
+        let idx = self.intervals.partition_point(|&(_, e)| e <= start);
+        self.intervals.get(idx).is_some_and(|&(s, _)| s < end)
     }
 
     /// Parts of `[start, end)` not in the set.
@@ -1226,38 +1307,6 @@ impl IntervalSet {
             gaps.push((pos, end));
         }
         gaps
-    }
-}
-
-/// Processed regions of every sequence, one lock per sequence.
-struct ProcessedTracker {
-    processed: Vec<Mutex<IntervalSet>>,
-}
-
-impl ProcessedTracker {
-    fn new(num_sequences: usize) -> Self {
-        Self {
-            processed: (0..num_sequences)
-                .map(|_| Mutex::new(IntervalSet::default()))
-                .collect(),
-        }
-    }
-
-    fn unprocessed(&self, seq_id: u32, start: i64, end: i64) -> Vec<(i64, i64)> {
-        let set = self.processed[seq_id as usize].lock().unwrap();
-        if set.total_length >= end - start {
-            return Vec::new();
-        }
-        set.complement_within(start, end)
-    }
-
-    fn mark(&self, regions: &[(u32, i64, i64)]) {
-        for &(seq_id, start, end) in regions {
-            self.processed[seq_id as usize]
-                .lock()
-                .unwrap()
-                .add(start, end);
-        }
     }
 }
 
@@ -1303,17 +1352,16 @@ fn compute_alignment_degrees(
         .collect()
 }
 
-/// Whole-pangenome depth, reported in the coordinates of the anchor that
-/// claimed each region.
+/// Whole-pangenome depth, reported in the coordinates of the anchor of each
+/// region.
 ///
-/// Anchors are taken in this order: the `--ref` sample's sequences, then by
-/// alignment degree and length (both descending). Hub sequences (the `--ref`
-/// sample, or else sequences whose degree is at least half the maximum) are
-/// all processed over their whole length in a first phase; the other
-/// sequences then report only the regions no anchor has claimed. Output rows
-/// are written as anchors complete. With more than one thread, the second
-/// phase runs sequences concurrently, so which anchor claims a region (and
-/// the rows reported) can change between runs.
+/// Sequences are taken in this order: the `--ref` sample's, then by alignment
+/// degree and length (both descending). The `--ref` sequences are anchored
+/// over their whole length, independently of each other, so a base homologous
+/// to two of them is reported in a row of each. Every other sequence reports
+/// only the regions no earlier anchor region reported, with only the homolog
+/// bases not yet reported, so that each of its bases is in exactly one row.
+/// Rows are written in this order, whatever the number of threads.
 pub fn compute_depth_global(
     impg: &impl ImpgIndex,
     config: &DepthConfig,
@@ -1383,7 +1431,7 @@ pub fn compute_depth_global(
                     "Ref-only mode: '{name}' (output filtered to this sample's anchored regions)"
                 );
             } else {
-                info!("Ref-anchored mode: '{name}' (Phase 1 anchor, coordinate system priority)");
+                info!("Ref-anchored mode: '{name}' (anchored first, over its whole length)");
             }
             Some(id)
         }
@@ -1415,35 +1463,33 @@ pub fn compute_depth_global(
     let total_sequences = sequence_order.len();
     debug!("Sequence processing order: {total_sequences} sequences");
 
-    let (phase1_seqs, phase2_seqs): (Vec<u32>, Vec<u32>) = match ref_sample_id {
-        Some(ref_id) => sequence_order
+    // Units of work: whole sequences, or TRANSITIVE_CHUNK_SIZE windows with -x
+    let units_of = |seq_ids: &[u32]| -> Vec<(u32, i64, i64)> {
+        seq_ids
             .iter()
-            .partition(|&&id| samples.sample(id) == ref_id),
-        None => {
-            let hub_threshold = max_degree.div_ceil(2);
-            if hub_threshold > 1 {
-                let (hubs, rest): (Vec<u32>, Vec<u32>) = sequence_order
-                    .iter()
-                    .partition(|&&id| degrees[id as usize] >= hub_threshold);
-                if !hubs.is_empty() {
-                    info!(
-                        "Auto-detected {} hub sequences (degree >= {}) for Phase 1",
-                        hubs.len(),
-                        hub_threshold
-                    );
-                }
-                (hubs, rest)
-            } else {
-                (Vec::new(), sequence_order)
-            }
-        }
+            .flat_map(|&id| {
+                let len = samples.len(id);
+                let step = if is_transitive {
+                    TRANSITIVE_CHUNK_SIZE
+                } else {
+                    len
+                };
+                (0..len)
+                    .step_by(step as usize)
+                    .map(move |s| (id, s, (s + step).min(len)))
+            })
+            .collect()
     };
+    let (ref_seqs, other_seqs): (Vec<u32>, Vec<u32>) = sequence_order
+        .iter()
+        .partition(|&&id| ref_sample_id == Some(samples.sample(id)));
+    let (ref_units, other_units) = (units_of(&ref_seqs), units_of(&other_seqs));
 
     // Output: TSV rows, or statistics with --stats
-    let writer: Option<Mutex<Box<dyn Write + Send>>> = if opts.stats {
+    let mut writer: Option<Box<dyn Write>> = if opts.stats {
         None
     } else {
-        let mut w: Box<dyn Write + Send> = match opts.output_prefix {
+        let mut w: Box<dyn Write> = match opts.output_prefix {
             Some(prefix) => Box::new(BufWriter::new(std::fs::File::create(format!(
                 "{prefix}.depth.tsv"
             ))?)),
@@ -1454,63 +1500,51 @@ pub fn compute_depth_global(
             write!(w, "\t{name}")?;
         }
         writeln!(w)?;
-        Some(Mutex::new(w))
+        Some(w)
     };
-    let stats_acc: Option<Mutex<DepthStats>> =
-        opts.stats.then(|| Mutex::new(DepthStats::default()));
-    let row_counter = AtomicUsize::new(0);
+    let mut stats = DepthStats::default();
+    let mut rows = 0usize;
 
-    let write_results = |results: Vec<AnchorRegionResult>| -> io::Result<()> {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut local_stats = opts.stats.then(DepthStats::default);
-        for result in results {
-            if opts.ref_only && ref_sample_id != Some(result.anchor_sample_id) {
+    let mut write_result = |result: AnchorRegionResult| -> io::Result<()> {
+        if opts.ref_only && ref_sample_id != Some(result.anchor_sample_id) {
+            return Ok(());
+        }
+        let anchor_name = seq_name(impg, result.anchor_seq_id)?;
+        let intervals = match opts.window_size {
+            Some(window_size) => split_intervals_by_window(result.intervals, window_size),
+            None => result.intervals,
+        };
+        for iv in merge_sparse_intervals(intervals, opts.merge_tolerance) {
+            let Some(w) = writer.as_mut() else {
+                let names = if opts.combined_output {
+                    iv.samples
+                        .iter()
+                        .map(|&(sid, ..)| samples.names[sid as usize].clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                stats.add(
+                    anchor_name,
+                    (iv.start, iv.end),
+                    iv.depth(),
+                    names,
+                    iv.pangenome_bases(),
+                );
                 continue;
-            }
-            let anchor_name = seq_name(impg, result.anchor_seq_id)?;
-            let intervals = match opts.window_size {
-                Some(window_size) => split_intervals_by_window(result.intervals, window_size),
-                None => result.intervals,
             };
-            for iv in merge_sparse_intervals(intervals, opts.merge_tolerance) {
-                if let Some(stats) = &mut local_stats {
-                    let names = if opts.combined_output {
-                        iv.samples
-                            .iter()
-                            .map(|&(sid, ..)| samples.names[sid as usize].clone())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    stats.add(
-                        anchor_name,
-                        (iv.start, iv.end),
-                        iv.depth(),
-                        names,
-                        iv.pangenome_bases,
-                    );
-                    continue;
+            rows += 1;
+            write!(w, "{}\t{}\t{}", rows, iv.end - iv.start, iv.depth())?;
+            for sid in 0..num_samples as u16 {
+                if sid == result.anchor_sample_id {
+                    write!(w, "\t{}:{}-{}", anchor_name, iv.start, iv.end)?;
+                } else if let Some((query_id, start, end)) = iv.get_sample(sid) {
+                    write!(w, "\t{}:{start}-{end}", seq_name(impg, query_id)?)?;
+                } else {
+                    write!(w, "\tNA")?;
                 }
-                let rid = row_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                write!(buf, "{}\t{}\t{}", rid, iv.end - iv.start, iv.depth())?;
-                for sid in 0..num_samples as u16 {
-                    if sid == result.anchor_sample_id {
-                        write!(buf, "\t{}:{}-{}", anchor_name, iv.start, iv.end)?;
-                    } else if let Some((query_id, start, end)) = iv.get_sample(sid) {
-                        let query_name = seq_name(impg, query_id)?;
-                        write!(buf, "\t{query_name}:{start}-{end}")?;
-                    } else {
-                        write!(buf, "\tNA")?;
-                    }
-                }
-                writeln!(buf)?;
             }
-        }
-        if let (Some(local), Some(acc)) = (local_stats, &stats_acc) {
-            acc.lock().unwrap().merge(local);
-        }
-        if let Some(w) = writer.as_ref().filter(|_| !buf.is_empty()) {
-            w.lock().unwrap().write_all(&buf)?;
+            writeln!(w)?;
         }
         Ok(())
     };
@@ -1521,122 +1555,84 @@ pub fn compute_depth_global(
         samples: &samples,
         seq_included: &seq_included,
     };
-    let tracker = ProcessedTracker::new(num_sequences);
-    // Mark the homologs of an anchor region processed as soon as it is done
-    let claim = |result: AnchorRegionResult| {
-        tracker.mark(&result.discovered_regions);
-        result
-    };
-    let processed_count = AtomicUsize::new(0);
+    // Bases reported so far, per sequence
+    let mut claimed: Vec<IntervalSet> =
+        (0..num_sequences).map(|_| IntervalSet::default()).collect();
 
-    // Phase 1: hub sequences, all completed before Phase 2 starts
-    if !phase1_seqs.is_empty() {
-        if is_transitive {
-            // Transitive: one task per chunk, to use all threads on few long hubs
-            let chunks: Vec<(u32, i64, i64)> = phase1_seqs
-                .iter()
-                .flat_map(|&id| {
-                    let len = samples.len(id);
-                    (0..len)
-                        .step_by(TRANSITIVE_CHUNK_SIZE as usize)
-                        .map(move |s| (id, s, (s + TRANSITIVE_CHUNK_SIZE).min(len)))
-                })
-                .collect();
-            info!(
-                "Phase 1: {} hub sequences -> {} chunks ({}MB each), chunk-level parallelism",
-                phase1_seqs.len(),
-                chunks.len(),
-                TRANSITIVE_CHUNK_SIZE / 1_000_000
-            );
-            let pb = progress_bar(chunks.len(), "chunks", "Phase 1: hub sequences");
-            chunks
-                .par_iter()
-                .try_for_each(|&(seq_id, start, end)| -> io::Result<()> {
-                    write_results(vec![claim(
-                        ctx.anchor_region_transitive(seq_id, start, end)?,
-                    )])?;
-                    pb.inc(1);
-                    Ok(())
-                })?;
-            pb.finish_and_clear();
-        } else {
-            info!(
-                "Phase 1: {} hub sequences, sequence-level parallelism",
-                phase1_seqs.len()
-            );
-            let pb = progress_bar(phase1_seqs.len(), "seqs", "Phase 1: hub sequences");
-            phase1_seqs
-                .par_iter()
-                .try_for_each(|&seq_id| -> io::Result<()> {
-                    let alns = ctx.direct_alignments(seq_id, None)?;
-                    write_results(vec![claim(ctx.anchor_region_direct(
-                        &alns,
-                        seq_id,
-                        0,
-                        samples.len(seq_id),
-                    ))])?;
-                    pb.inc(1);
-                    Ok(())
-                })?;
-            pb.finish_and_clear();
-        }
-        let whole: Vec<(u32, i64, i64)> = phase1_seqs
-            .iter()
-            .map(|&id| (id, 0, samples.len(id)))
-            .collect();
-        tracker.mark(&whole);
-        processed_count.store(phase1_seqs.len(), Ordering::Relaxed);
+    // --ref sequences: anchored over their whole length, each independent of
+    // the others (no claims exist yet), so all run in parallel
+    if !ref_units.is_empty() {
         info!(
-            "Phase 1 complete: {} hub sequences processed",
-            phase1_seqs.len()
+            "Reference: {} sequences, {} units of work",
+            ref_seqs.len(),
+            ref_units.len()
         );
+        let pb = progress_bar(ref_units.len(), "units", "reference sequences");
+        let outcomes = ref_units
+            .par_iter()
+            .map(|&unit| {
+                let outcome = ctx.process_unit(unit, &claimed);
+                pb.inc(1);
+                outcome
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        pb.finish_and_clear();
+        for outcome in outcomes {
+            for &(seq_id, start, end) in &outcome.writes {
+                claimed[seq_id as usize].add(start, end);
+            }
+            for result in outcome.results {
+                write_result(result)?;
+            }
+        }
+        info!("Reference sequences complete");
     }
 
-    // Phase 2: the regions of the other sequences that no anchor has claimed
-    let label = if phase1_seqs.is_empty() {
-        "remaining sequences"
+    // Other sequences, in order: each reports only bases that no earlier
+    // anchor region reported. Units run in parallel rounds against the claims
+    // at the start of the round; a unit that read a range claimed by an
+    // earlier unit of the same round runs again, so that the output is the
+    // one of the sequential order, whatever the number of threads.
+    if opts.ref_only {
+        info!("Ref-only mode: skipping the other sequences");
     } else {
-        "Phase 2: remaining sequences"
-    };
-    let pb = progress_bar(total_sequences, "seqs", label);
-    pb.set_position(processed_count.load(Ordering::Relaxed) as u64);
-    phase2_seqs
-        .par_iter()
-        .try_for_each(|&seq_id| -> io::Result<()> {
-            let unprocessed = tracker.unprocessed(seq_id, 0, samples.len(seq_id));
-            // Direct alignments are loaded once per sequence, not per gap
-            let direct = if is_transitive || unprocessed.is_empty() {
-                None
-            } else {
-                Some(ctx.direct_alignments(seq_id, None)?)
-            };
-            for (start, end) in unprocessed {
-                let results = match &direct {
-                    Some(alns) => vec![claim(ctx.anchor_region_direct(alns, seq_id, start, end))],
-                    // Gaps shorter than --min-transitive-len cannot start a transitive search
-                    None if end - start < config.min_transitive_len as i64 => {
-                        let alns =
-                            ctx.direct_alignments(seq_id, Some((start as i32, end as i32)))?;
-                        vec![claim(ctx.anchor_region_direct(&alns, seq_id, start, end))]
-                    }
-                    None => (start..end)
-                        .step_by(TRANSITIVE_CHUNK_SIZE as usize)
-                        .map(|s| {
-                            ctx.anchor_region_transitive(
-                                seq_id,
-                                s,
-                                (s + TRANSITIVE_CHUNK_SIZE).min(end),
-                            )
-                            .map(claim)
-                        })
-                        .collect::<io::Result<Vec<_>>>()?,
-                };
-                write_results(results)?;
+        let round_size = rayon::current_num_threads();
+        let pb = progress_bar(other_units.len(), "units", "sequences");
+        let mut rerun = 0usize;
+        for round in other_units.chunks(round_size) {
+            let outcomes: Vec<io::Result<UnitOutcome>> = round
+                .par_iter()
+                .map(|&unit| ctx.process_unit(unit, &claimed))
+                .collect();
+            let mut round_claims: FxHashMap<u32, IntervalSet> = FxHashMap::default();
+            for (&unit, outcome) in round.iter().zip(outcomes) {
+                let mut outcome = outcome?;
+                let stale = outcome.reads.iter().any(|&(seq_id, start, end)| {
+                    round_claims
+                        .get(&seq_id)
+                        .is_some_and(|set| set.overlaps(start, end))
+                });
+                if stale {
+                    rerun += 1;
+                    outcome = ctx.process_unit(unit, &claimed)?;
+                }
+                for &(seq_id, start, end) in &outcome.writes {
+                    claimed[seq_id as usize].add(start, end);
+                    round_claims.entry(seq_id).or_default().add(start, end);
+                }
+                for result in outcome.results {
+                    write_result(result)?;
+                }
+                pb.inc(1);
             }
-            pb.set_position(processed_count.fetch_add(1, Ordering::Relaxed) as u64 + 1);
-            Ok(())
-        })?;
-    pb.finish_and_clear();
+        }
+        pb.finish_and_clear();
+        info!(
+            "Other sequences complete: {} units of work, {} run again after a claim of the same round",
+            other_units.len(),
+            rerun
+        );
+    }
 
     // FAI sequences absent from the index have depth 1 over their whole length
     if let Some(fai) = &fai_sequences {
@@ -1650,19 +1646,9 @@ pub fn compute_depth_global(
                 continue;
             }
             unaligned += 1;
-            if let Some(acc) = &stats_acc {
-                let names = if opts.combined_output {
-                    vec![sample.to_string()]
-                } else {
-                    Vec::new()
-                };
-                acc.lock()
-                    .unwrap()
-                    .add(seq_name, (0, *seq_len), 1, names, *seq_len);
-            } else if let Some(w) = &writer {
-                let rid = row_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                let mut w = w.lock().unwrap();
-                write!(w, "{rid}\t{seq_len}\t1")?;
+            if let Some(w) = writer.as_mut() {
+                rows += 1;
+                write!(w, "{rows}\t{seq_len}\t1")?;
                 for name in &samples.names {
                     if name == sample {
                         write!(w, "\t{seq_name}:0-{seq_len}")?;
@@ -1671,13 +1657,22 @@ pub fn compute_depth_global(
                     }
                 }
                 writeln!(w)?;
+            } else {
+                let names = if opts.combined_output {
+                    vec![sample.to_string()]
+                } else {
+                    Vec::new()
+                };
+                stats.add(seq_name, (0, *seq_len), 1, names, *seq_len);
             }
         }
         info!("Reported {unaligned} FAI sequences absent from the alignments with depth 1");
     }
 
-    if let Some(acc) = stats_acc {
-        let mut stats = acc.into_inner().unwrap();
+    if let Some(mut w) = writer {
+        w.flush()?;
+        info!("Depth complete: {total_sequences} sequences, {rows} intervals output");
+    } else {
         let prefix = opts.output_prefix.unwrap_or("depth_stats");
         let summary_path = format!("{prefix}.summary.txt");
         let mut summary = BufWriter::new(std::fs::File::create(&summary_path)?);
@@ -1695,13 +1690,6 @@ pub fn compute_depth_global(
             stats.total_bases,
             stats.intervals.len(),
             stats.max_depth()
-        );
-    } else if let Some(w) = writer {
-        w.into_inner().unwrap().flush()?;
-        info!(
-            "Depth complete: {} sequences, {} intervals output",
-            total_sequences,
-            row_counter.load(Ordering::Relaxed)
         );
     }
     Ok(())

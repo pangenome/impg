@@ -5380,7 +5380,7 @@ GFA engine shorthand:
     /// Compute pangenome coverage depth: how many samples have a homolog at each position.
     ///
     /// Modes:
-    ///   (default)     Whole-pangenome depth with auto hub detection
+    ///   (default)     Whole-pangenome depth, each base reported in one row
     ///   --ref SAMPLE  Ref-anchored: prioritize SAMPLE as coordinate-system anchor
     ///   --ref + --ref-only  Ref-only: output only the ref sample's anchored regions
     ///   -r / -b       Region query: depth for specific genomic regions
