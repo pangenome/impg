@@ -143,3 +143,51 @@ fn region_ranges_are_on_the_named_sequence() {
         }
     }
 }
+
+/// Global mode with --window-size: each window's sample ranges are the
+/// ranges aligned to the window, also through a reverse-strand alignment.
+#[test]
+fn windowed_ranges_follow_the_alignment_strand() {
+    let dir = TempDir::new().unwrap();
+    // B 100-1100 aligns to A 0-1000 on the reverse strand: B b <-> A 1100 - b
+    fs::write(
+        dir.path().join("star.paf"),
+        "B#1#c\t1200\t100\t1100\t-\tA#1#c\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=\n",
+    )
+    .unwrap();
+    for merge in ["0", "0.05"] {
+        let tsv = depth(
+            dir.path(),
+            &[
+                "-t",
+                "1",
+                "--window-size",
+                "300",
+                "--merge-tolerance",
+                merge,
+            ],
+        );
+        let mut paired = 0;
+        for line in tsv.lines().skip(1) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let range = |cell: &str| {
+                let (_, range) = cell.rsplit_once(':').unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                (start.parse::<i64>().unwrap(), end.parse::<i64>().unwrap())
+            };
+            if let ["NA", _] | [_, "NA"] = fields[3..] {
+                continue;
+            }
+            let ((a_start, a_end), (b_start, b_end)) = (range(fields[3]), range(fields[4]));
+            assert_eq!(
+                (a_start, a_end),
+                (1100 - b_end, 1100 - b_start),
+                "merge {merge}: {line}"
+            );
+            paired += 1;
+        }
+        // B anchors (it is longer): windows 100-300, 300-600, 600-900, 900-1100
+        let expected = if merge == "0" { 4 } else { 1 };
+        assert_eq!(paired, expected, "merge {merge}: {tsv}");
+    }
+}

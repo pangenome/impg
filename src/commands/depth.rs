@@ -483,8 +483,16 @@ impl AnchorAlignment {
     }
 }
 
-/// (sample_id, query_seq_id, query_start, query_end)
-type SamplePosition = (u16, u32, i64, i64);
+/// A sample's range `[start, end)` on `query_id` that covers an anchor
+/// interval; with `is_reverse`, `start` faces the interval's end.
+#[derive(Debug, Clone, Copy)]
+struct SamplePosition {
+    sample_id: u16,
+    query_id: u32,
+    start: i64,
+    end: i64,
+    is_reverse: bool,
+}
 
 /// Anchor interval with the samples covering it (sorted by sample id).
 #[derive(Debug, Clone)]
@@ -501,19 +509,15 @@ impl SparseDepthInterval {
 
     /// Bases of all samples in the interval: the sum of their ranges.
     fn pangenome_bases(&self) -> i64 {
-        self.samples
-            .iter()
-            .map(|&(_, _, start, end)| end - start)
-            .sum()
+        self.samples.iter().map(|s| s.end - s.start).sum()
     }
 
-    fn get_sample(&self, sample_id: u16) -> Option<(u32, i64, i64)> {
+    fn get_sample(&self, sample_id: u16) -> Option<&SamplePosition> {
         let idx = self
             .samples
-            .binary_search_by_key(&sample_id, |s| s.0)
+            .binary_search_by_key(&sample_id, |s| s.sample_id)
             .ok()?;
-        let (_, query_id, start, end) = self.samples[idx];
-        Some((query_id, start, end))
+        Some(&self.samples[idx])
     }
 }
 
@@ -606,7 +610,13 @@ fn sweep_line_depth(
                             (start, end),
                             aln.is_reverse,
                         );
-                        samples.push((sid as u16, aln.query_id, q_start, q_end));
+                        samples.push(SamplePosition {
+                            sample_id: sid as u16,
+                            query_id: aln.query_id,
+                            start: q_start,
+                            end: q_end,
+                            is_reverse: aln.is_reverse,
+                        });
                     }
                 }
                 if !samples.is_empty() {
@@ -631,7 +641,7 @@ fn sweep_line_depth(
 }
 
 /// Cut intervals at multiples of `window_size`, scaling the sample query
-/// ranges and pangenome bases to each piece.
+/// ranges to each piece (from their end for reverse-strand ranges).
 fn split_intervals_by_window(
     intervals: Vec<SparseDepthInterval>,
     window_size: i64,
@@ -646,14 +656,14 @@ fn split_intervals_by_window(
             let samples = iv
                 .samples
                 .iter()
-                .map(|&(sid, qid, qs, qe)| {
-                    let q_len = (qe - qs) as f64;
-                    (
-                        sid,
-                        qid,
-                        qs + (frac(pos) * q_len) as i64,
-                        qs + (frac(chunk_end) * q_len) as i64,
-                    )
+                .map(|s| {
+                    let offset = |p: i64| (frac(p) * (s.end - s.start) as f64) as i64;
+                    let (start, end) = if s.is_reverse {
+                        (s.end - offset(chunk_end), s.end - offset(pos))
+                    } else {
+                        (s.start + offset(pos), s.start + offset(chunk_end))
+                    };
+                    SamplePosition { start, end, ..*s }
                 })
                 .collect();
             result.push(SparseDepthInterval {
@@ -668,8 +678,8 @@ fn split_intervals_by_window(
 }
 
 /// Merge adjacent intervals whose depths stay within `tolerance` (a fraction)
-/// and whose shared samples continue on the same sequence, with neither gap
-/// nor overlap: samples are united and their query ranges extended.
+/// and whose shared samples continue on the same sequence and strand, with
+/// neither gap nor overlap: samples are united and their ranges extended.
 fn merge_sparse_intervals(
     intervals: Vec<SparseDepthInterval>,
     tolerance: f64,
@@ -680,9 +690,15 @@ fn merge_sparse_intervals(
     let continues = |cur: &SparseDepthInterval, next: &SparseDepthInterval| {
         next.samples
             .iter()
-            .all(|&(sid, query_id, start, end)| match cur.get_sample(sid) {
-                Some((cur_id, cur_start, cur_end)) => {
-                    cur_id == query_id && (start == cur_end || end == cur_start)
+            .all(|s| match cur.get_sample(s.sample_id) {
+                Some(c) => {
+                    c.query_id == s.query_id
+                        && c.is_reverse == s.is_reverse
+                        && if s.is_reverse {
+                            s.end == c.start
+                        } else {
+                            s.start == c.end
+                        }
                 }
                 None => true,
             })
@@ -700,25 +716,18 @@ fn merge_sparse_intervals(
                 cur.end = iv.end;
                 min_depth = min_depth.min(depth);
                 max_depth = max_depth.max(depth);
-                let mut by_sample: FxHashMap<u16, (u32, i64, i64)> = cur
-                    .samples
-                    .drain(..)
-                    .map(|(sid, qid, qs, qe)| (sid, (qid, qs, qe)))
-                    .collect();
-                for (sid, qid, qs, qe) in iv.samples {
-                    by_sample
-                        .entry(sid)
-                        .and_modify(|e| {
-                            e.1 = e.1.min(qs);
-                            e.2 = e.2.max(qe);
-                        })
-                        .or_insert((qid, qs, qe));
+                for s in iv.samples {
+                    match cur
+                        .samples
+                        .binary_search_by_key(&s.sample_id, |c| c.sample_id)
+                    {
+                        Ok(i) => {
+                            let c = &mut cur.samples[i];
+                            (c.start, c.end) = (c.start.min(s.start), c.end.max(s.end));
+                        }
+                        Err(i) => cur.samples.insert(i, s),
+                    }
                 }
-                cur.samples = by_sample
-                    .into_iter()
-                    .map(|(sid, (qid, qs, qe))| (sid, qid, qs, qe))
-                    .collect();
-                cur.samples.sort_by_key(|s| s.0);
             }
             _ => {
                 (min_depth, max_depth) = (depth, depth);
@@ -990,8 +999,8 @@ impl AnchorRegionResult {
             std::iter::once((self.anchor_seq_id, iv.start, iv.end)).chain(
                 iv.samples
                     .iter()
-                    .filter(move |s| s.0 != self.anchor_sample_id)
-                    .map(|&(_, query_id, start, end)| (query_id, start, end)),
+                    .filter(move |s| s.sample_id != self.anchor_sample_id)
+                    .map(|s| (s.query_id, s.start, s.end)),
             )
         })
     }
@@ -1125,16 +1134,16 @@ impl<I: ImpgIndex> GlobalCtx<'_, I> {
         );
         let mut reported: FxHashMap<u32, IntervalSet> = FxHashMap::default();
         for iv in &mut intervals {
-            iv.samples.retain_mut(|(sample_id, query_id, start, end)| {
-                if *sample_id == anchor_sample_id {
+            iv.samples.retain_mut(|s| {
+                if s.sample_id == anchor_sample_id {
                     return true;
                 }
-                let set = reported.entry(*query_id).or_default();
-                let new = set.complement_within(*start, *end);
+                let set = reported.entry(s.query_id).or_default();
+                let new = set.complement_within(s.start, s.end);
                 let Some(&(new_start, new_end)) = new.iter().max_by_key(|&&(s, e)| e - s) else {
                     return false;
                 };
-                (*start, *end) = (new_start, new_end);
+                (s.start, s.end) = (new_start, new_end);
                 set.add(new_start, new_end);
                 true
             });
@@ -1522,7 +1531,7 @@ pub fn compute_depth_global(
                 let names = if opts.combined_output {
                     iv.samples
                         .iter()
-                        .map(|&(sid, ..)| samples.names[sid as usize].clone())
+                        .map(|s| samples.names[s.sample_id as usize].clone())
                         .collect()
                 } else {
                     Vec::new()
@@ -1541,8 +1550,8 @@ pub fn compute_depth_global(
             for sid in 0..num_samples as u16 {
                 if sid == result.anchor_sample_id {
                     write!(w, "\t{}:{}-{}", anchor_name, iv.start, iv.end)?;
-                } else if let Some((query_id, start, end)) = iv.get_sample(sid) {
-                    write!(w, "\t{}:{start}-{end}", seq_name(impg, query_id)?)?;
+                } else if let Some(s) = iv.get_sample(sid) {
+                    write!(w, "\t{}:{}-{}", seq_name(impg, s.query_id)?, s.start, s.end)?;
                 } else {
                     write!(w, "\tNA")?;
                 }
