@@ -263,6 +263,94 @@ Q3\t3000\t0\t3000\t+\tT\t10000\t3000\t6000\t3000\t3000\t60\tcg:Z:3000=
     }
 }
 
+/// odgi untangle -G: target ranges in segment and rank order, a range
+/// extended while segments continue on the same target and strand.
+#[test]
+fn gene_order_merges_contiguous_ranges() {
+    let tmp = TempDir::new().unwrap();
+    write_small(tmp.path());
+    let base = ["untangle", "-a", "small.paf", "-w", "5k", "-G"];
+    let run_with = |extra: &[&str]| run_ok(tmp.path(), &[&base[..], extra].concat());
+    // every interval: B and C alternate, so no range continues the previous one
+    assert_eq!(
+        run_with(&["-q", "A", "-n", "0"]),
+        "A\tB:0-5000,C:5000-8000,B:5000-10000,C:2000-5000\n"
+    );
+    // best only: A's two segments continue on B; C's reverse ranges do not
+    // continue (A 5000-8000 then 2000-5000), as in odgi
+    assert_eq!(
+        run_with(&[]),
+        "A\tB:0-10000\nB\tA:0-10000\nC\tA:5000-8000,A:2000-5000\n"
+    );
+    // a query without reported intervals still gets its line
+    assert_eq!(run_with(&["-q", "C", "-r", "B"]), "C\t\n");
+}
+
+/// odgi untangle -g: molecule, gene, query start, query end, strand (1/0).
+#[test]
+fn gggenes_writes_query_ranges_and_strand() {
+    let tmp = TempDir::new().unwrap();
+    write_small(tmp.path());
+    assert_eq!(
+        run_ok(
+            tmp.path(),
+            &["untangle", "-a", "small.paf", "-w", "5k", "-g"]
+        ),
+        "molecule\tgene\tstart\tend\tstrand\n\
+         A\tB\t0\t10000\t1\nB\tA\t0\t10000\t1\n\
+         C\tA\t0\t5000\t0\nC\tA\t5000\t10000\t0\n"
+    );
+    let out = run(
+        tmp.path(),
+        &["untangle", "-a", "small.paf", "-w", "5k", "-g", "-G"],
+    );
+    assert!(!out.status.success(), "-g with -G must fail");
+}
+
+/// odgi untangle -s: segments with self.cov above N are skipped (0: off).
+#[test]
+fn max_self_coverage_skips_repetitive_segments() {
+    let tmp = TempDir::new().unwrap();
+    // D = E, and D[0,2000) = D[2500,4500)
+    let paf = "\
+D\t10000\t0\t10000\t+\tE\t10000\t0\t10000\t10000\t10000\t60\tcg:Z:10000=
+D\t10000\t0\t2000\t+\tD\t10000\t2500\t4500\t2000\t2000\t60\tcg:Z:2000=
+";
+    fs::write(tmp.path().join("self.paf"), paf).unwrap();
+    let base = [
+        "untangle", "-a", "self.paf", "-q", "D", "-r", "E", "-w", "5k",
+    ];
+    let self_cov = |out: &str| -> Vec<(String, String)> {
+        rows(out)
+            .iter()
+            .map(|r| {
+                let f: Vec<&str> = r.split('\t').collect();
+                (f[1].to_string(), f[8].to_string())
+            })
+            .collect()
+    };
+    let all = run_ok(tmp.path(), &base);
+    assert_eq!(
+        self_cov(&all),
+        [
+            ("0".to_string(), "1.400000".to_string()),
+            ("5000".to_string(), "1.000000".to_string())
+        ]
+    );
+    // -s 0 is off, -s 1.4 keeps 1.4, -s 1.2 skips the first segment
+    assert_eq!(run_ok(tmp.path(), &[&base[..], &["-s", "0"]].concat()), all);
+    assert_eq!(
+        run_ok(tmp.path(), &[&base[..], &["-s", "1.4"]].concat()),
+        all
+    );
+    assert_eq!(
+        self_cov(&run_ok(tmp.path(), &[&base[..], &["-s", "1.2"]].concat())),
+        [("5000".to_string(), "1.000000".to_string())]
+    );
+    let bad = run(tmp.path(), &[&base[..], &["-s=-1"]].concat());
+    assert!(!bad.status.success(), "-s -1 must fail");
+}
+
 #[test]
 fn errors_are_reported() {
     let tmp = TempDir::new().unwrap();
@@ -359,6 +447,11 @@ fn output_does_not_depend_on_threads() {
             "auto",
             vec!["-w", "auto", "-m", "500", "-n", "3", "-o", "paf"],
         ),
+        ("gene order", vec!["-w", "1k", "-n", "2", "-G"]),
+        (
+            "gggenes",
+            vec!["-w", "auto", "-m", "500", "-n", "2", "-g", "-s", "1.5"],
+        ),
     ] {
         let outs: Vec<String> = ["1", "8"]
             .iter()
@@ -368,9 +461,10 @@ fn output_does_not_depend_on_threads() {
                 run_ok(tmp.path(), &a)
             })
             .collect();
+        // -G writes one line per query (24), the others one line per target range
         assert!(
-            outs[0].lines().count() > 100,
-            "{mode}: too few lines to test"
+            outs[0].lines().count() >= 24 && outs[0].len() > 10_000,
+            "{mode}: too little output to test"
         );
         assert_eq!(outs[0], outs[1], "{mode}: -t 1 and -t 8 differ");
     }

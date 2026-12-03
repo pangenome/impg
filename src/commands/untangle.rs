@@ -57,6 +57,8 @@ pub struct UntangleConfig {
     pub min_result_identity: Option<f64>,
     /// Drop alignment records whose target side is shorter than this (as `impg query`)
     pub min_output_length: i32,
+    /// Skip segments whose self coverage is above this (0: off), as `odgi untangle -s`
+    pub max_self_coverage: f64,
 }
 
 impl UntangleConfig {
@@ -72,6 +74,12 @@ impl UntangleConfig {
             if !(0.0..=1.0).contains(&id) {
                 return bad(format!("--min-result-identity ({id}) must be in [0, 1]"));
             }
+        }
+        if !(self.max_self_coverage >= 0.0 && self.max_self_coverage.is_finite()) {
+            return bad(format!(
+                "--max-self-coverage ({}) must be a finite number >= 0",
+                self.max_self_coverage
+            ));
         }
         if self.min_output_length < 0 {
             return bad(format!(
@@ -136,6 +144,8 @@ pub struct Counts {
     pub beyond_n_best: usize,
     /// Target intervals within --n-best dropped by --min-jaccard
     pub below_jaccard: usize,
+    /// Segments skipped: self coverage above --max-self-coverage
+    pub above_self_coverage: usize,
 }
 
 impl AddAssign for Counts {
@@ -150,6 +160,7 @@ impl AddAssign for Counts {
         self.reported += o.reported;
         self.beyond_n_best += o.beyond_n_best;
         self.below_jaccard += o.below_jaccard;
+        self.above_self_coverage += o.above_self_coverage;
     }
 }
 
@@ -960,7 +971,7 @@ pub fn run_untangle(
         work.len(),
         rayon::current_num_threads()
     );
-    let scored: Vec<(SegmentResult, Counts)> = work
+    let scored: Vec<(Option<SegmentResult>, Counts)> = work
         .par_iter()
         .map(|&(q, s, e)| {
             let records = query_records(impg, q, s, e, true, config, sequence_index)?;
@@ -983,15 +994,19 @@ pub fn run_untangle(
                     ),
                 )
             })?;
+            if config.max_self_coverage > 0.0 && self_coverage > config.max_self_coverage {
+                counts.above_self_coverage += 1;
+                return Ok((None, counts));
+            }
             let hits = rank_intervals(candidates, &name_rank, config, &mut counts);
             Ok((
-                SegmentResult {
+                Some(SegmentResult {
                     query: q,
                     start: s,
                     end: e,
                     self_coverage,
                     hits,
-                },
+                }),
                 counts,
             ))
         })
@@ -999,7 +1014,7 @@ pub fn run_untangle(
     let mut counts = Counts::default();
     let segments: Vec<SegmentResult> = scored
         .into_iter()
-        .map(|(seg, c)| {
+        .filter_map(|(seg, c)| {
             counts += c;
             seg
         })
@@ -1020,8 +1035,14 @@ pub fn run_untangle(
         "Target intervals: {} built; dropped {} beyond --n-best, {} below --min-jaccard; {} reported",
         counts.intervals, counts.beyond_n_best, counts.below_jaccard, counts.reported
     );
+    if config.max_self_coverage > 0.0 {
+        info!(
+            "Segments: {} skipped with self.cov above --max-self-coverage {}",
+            counts.above_self_coverage, config.max_self_coverage
+        );
+    }
     info!(
-        "Step 2/2 done in {:.2} s: {} of {} segments have at least one reported target interval",
+        "Step 2/2 done in {:.2} s: {} of {} scored segments have at least one reported target interval",
         started.elapsed().as_secs_f64(),
         with_hits,
         segments.len()
@@ -1108,6 +1129,96 @@ pub fn write_paf(
     Ok(n)
 }
 
+/// Target ranges of one query in segment order, as `odgi untangle -G/-g`:
+/// every reported target interval of every segment, in rank order; an
+/// interval extends the previous range if it is on the same target and
+/// strand and both its segment and its target interval start where the range
+/// ends. Returns `(target, query start, query end, target start, target end,
+/// reverse)`.
+fn gene_order(segments: &[SegmentResult]) -> Vec<(u32, i32, i32, i32, i32, bool)> {
+    let mut ranges: Vec<(u32, i32, i32, i32, i32, bool)> = Vec::new();
+    for seg in segments {
+        for h in &seg.hits {
+            match ranges.last_mut() {
+                Some(r)
+                    if r.0 == h.target
+                        && r.2 == seg.start
+                        && r.4 == h.start
+                        && r.5 == h.reverse =>
+                {
+                    r.2 = seg.end;
+                    r.4 = h.end;
+                }
+                _ => ranges.push((h.target, seg.start, seg.end, h.start, h.end, h.reverse)),
+            }
+        }
+    }
+    ranges
+}
+
+/// The segments of each query in `queries` order (`segments` are sorted by
+/// query in that order, then by start).
+fn segments_by_query<'a>(
+    queries: &'a [(u32, Vec<i32>)],
+    segments: &'a [SegmentResult],
+) -> impl Iterator<Item = (u32, &'a [SegmentResult])> {
+    let mut rest = segments;
+    queries.iter().map(move |(q, _)| {
+        let n = rest.iter().take_while(|s| s.query == *q).count();
+        let (mine, tail) = rest.split_at(n);
+        rest = tail;
+        (*q, mine)
+    })
+}
+
+/// Write the gene order, as `odgi untangle -G`: one line per query,
+/// `query<TAB>target:start-end,...` (target coordinates of the ranges of
+/// [`gene_order`]; a query without ranges gets an empty list).
+pub fn write_gene_order(
+    out: &mut dyn Write,
+    output: &UntangleOutput,
+    seq_index: &SequenceIndex,
+) -> io::Result<usize> {
+    let mut n = 0;
+    for (q, segs) in segments_by_query(&output.cut_points, &output.segments) {
+        let ranges = gene_order(segs)
+            .into_iter()
+            .map(|(t, _, _, ts, te, _)| Ok(format!("{}:{ts}-{te}", seq_name(seq_index, t)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        writeln!(out, "{}\t{}", seq_name(seq_index, q)?, ranges.join(","))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// gggenes header, as `odgi untangle -g`.
+pub const GGGENES_HEADER: &str = "molecule\tgene\tstart\tend\tstrand";
+
+/// Write a gggenes table, as `odgi untangle -g`: one line per range of
+/// [`gene_order`], `query, target, query start, query end, strand` with
+/// strand 1 forward and 0 reverse.
+pub fn write_gggenes(
+    out: &mut dyn Write,
+    output: &UntangleOutput,
+    seq_index: &SequenceIndex,
+) -> io::Result<usize> {
+    writeln!(out, "{GGGENES_HEADER}")?;
+    let mut n = 0;
+    for (q, segs) in segments_by_query(&output.cut_points, &output.segments) {
+        let qname = seq_name(seq_index, q)?;
+        for (t, qs, qe, _, _, reverse) in gene_order(segs) {
+            writeln!(
+                out,
+                "{qname}\t{}\t{qs}\t{qe}\t{}",
+                seq_name(seq_index, t)?,
+                if reverse { 0 } else { 1 }
+            )?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,6 +1262,7 @@ mod tests {
             min_jaccard,
             min_result_identity: None,
             min_output_length: 0,
+            max_self_coverage: 0.0,
         }
     }
 

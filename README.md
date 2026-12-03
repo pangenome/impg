@@ -286,6 +286,11 @@ impg untangle -a aln.paf -r chr13 --cut-points-input cuts.tsv > chr13.bedpe
 
 # Every target interval of 5 kb windows, filtered as impg query -l 3000 --min-result-identity 0.95
 impg untangle -a aln.paf -w 5k -n 0 -l 3000 --min-result-identity 0.95 > windows.bedpe
+
+# As odgi untangle -G / -g: each query as a mosaic of target ranges, or a gggenes
+# table; -s 2 skips segments with self coverage above 2 (repeats)
+impg untangle -a aln.paf -w auto -m 1k -R references.txt -G > mosaics.tsv
+impg untangle -a aln.paf -w auto -m 1k -R references.txt -g -s 2 > gggenes.tsv
 ```
 
 ### `lace` — combine many per-window graphs into one

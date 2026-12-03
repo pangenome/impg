@@ -4459,10 +4459,27 @@ struct UntangleOpts {
     #[clap(short = 'l', long, value_parser = parse_merge_distance, default_value = "0")]
     min_output_length: i32,
 
+    /// Skip query segments whose self coverage (self.cov) is above N (0: off), as odgi untangle -s
+    #[arg(help_heading = "Scoring and reporting")]
+    #[clap(short = 's', long, value_name = "N", default_value_t = 0.0)]
+    max_self_coverage: f64,
+
     /// Output format: bedpe (as odgi untangle) or paf (as odgi untangle -p)
     #[arg(help_heading = "Output options")]
     #[clap(short = 'o', long, value_parser = ["bedpe", "paf"], default_value = "bedpe")]
     output_format: String,
+
+    /// Write each query as a series of target ranges, query<TAB>target:start-end,... (as odgi
+    /// untangle -G) instead of BEDPE
+    #[arg(help_heading = "Output options")]
+    #[clap(short = 'G', long, action, conflicts_with_all = ["output_format", "gggenes_output"])]
+    gene_order: bool,
+
+    /// Write a gggenes table, molecule gene start end strand (as odgi untangle -g), instead of
+    /// BEDPE
+    #[arg(help_heading = "Output options")]
+    #[clap(short = 'g', long, action, conflicts_with = "output_format")]
+    gggenes_output: bool,
 }
 
 impl UntangleOpts {
@@ -4472,6 +4489,7 @@ impl UntangleOpts {
             min_jaccard: self.min_jaccard,
             min_result_identity: self.min_result_identity,
             min_output_length: self.min_output_length,
+            max_self_coverage: self.max_self_coverage,
         };
         config.validate()?;
         Ok(config)
@@ -9208,7 +9226,7 @@ fn run() -> io::Result<()> {
                 ));
             }
             info!(
-                "Untangle: segmentation {}, -n {}{}, -j {}, --min-result-identity {}, --min-output-length {} bp, output {}",
+                "Untangle: segmentation {}, -n {}{}, -j {}, --min-result-identity {}, --min-output-length {} bp, --max-self-coverage {}{}, output {}",
                 match (&opts.cut_points_input, opts.window) {
                     (Some(path), _) => format!("from cut points file {path}"),
                     (None, Some(UntangleWindow::Fixed(w))) => format!("fixed windows of {w} bp, -m {} bp", opts.merge_dist),
@@ -9222,7 +9240,15 @@ fn run() -> io::Result<()> {
                     .min_result_identity
                     .map_or("none".to_string(), |v| v.to_string()),
                 config.min_output_length,
-                opts.output_format
+                config.max_self_coverage,
+                if config.max_self_coverage == 0.0 { " (off)" } else { "" },
+                if opts.gene_order {
+                    "gene order (-G)"
+                } else if opts.gggenes_output {
+                    "gggenes (-g)"
+                } else {
+                    opts.output_format.as_str()
+                }
             );
 
             let impg = initialize_index(
@@ -9297,12 +9323,21 @@ fn run() -> io::Result<()> {
                 info!("Wrote {n} cut points to {path}");
             }
             let mut out = BufWriter::new(io::stdout());
-            let rows = match opts.output_format.as_str() {
+            let format = if opts.gene_order {
+                "gene order"
+            } else if opts.gggenes_output {
+                "gggenes"
+            } else {
+                opts.output_format.as_str()
+            };
+            let rows = match format {
+                "gene order" => untangle::write_gene_order(&mut out, &result, seq_index)?,
+                "gggenes" => untangle::write_gggenes(&mut out, &result, seq_index)?,
                 "paf" => untangle::write_paf(&mut out, &result.segments, seq_index)?,
                 _ => untangle::write_bedpe(&mut out, &result.segments, seq_index)?,
             };
             out.flush()?;
-            info!("Wrote {rows} {} lines to stdout", opts.output_format);
+            info!("Wrote {rows} {format} lines to stdout");
         }
         Args::Stats {
             common,
