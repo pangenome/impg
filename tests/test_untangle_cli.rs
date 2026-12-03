@@ -1,0 +1,324 @@
+//! `impg untangle` end to end: segmentation, scoring, cut point files and
+//! output independent of the thread count.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(PathBuf::from(env!("CARGO_BIN_EXE_impg")))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run impg {args:?}: {e}"))
+}
+
+fn run_ok(dir: &Path, args: &[&str]) -> String {
+    let out = run(dir, args);
+    assert!(
+        out.status.success(),
+        "impg {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A, B and C of 10 kb. A[0,6k) = B[0,6k); A[6k,10k) = B[6k,10k) with 10
+/// mismatches; A[2k,8k) = C[2k,8k) on the reverse strand.
+fn write_small(dir: &Path) {
+    let paf = "\
+A\t10000\t0\t6000\t+\tB\t10000\t0\t6000\t6000\t6000\t60\tcg:Z:6000=
+A\t10000\t6000\t10000\t+\tB\t10000\t6000\t10000\t3990\t4000\t60\tcg:Z:2000=10X1990=
+A\t10000\t2000\t8000\t-\tC\t10000\t2000\t8000\t6000\t6000\t60\tcg:Z:6000=
+";
+    fs::write(dir.join("small.paf"), paf).unwrap();
+}
+
+fn rows(bedpe: &str) -> Vec<&str> {
+    let mut lines = bedpe.lines();
+    assert_eq!(
+        lines.next(),
+        Some(impg::commands::untangle::BEDPE_HEADER),
+        "BEDPE header"
+    );
+    lines.collect()
+}
+
+#[test]
+fn fixed_windows_score_every_target_interval() {
+    let tmp = TempDir::new().unwrap();
+    write_small(tmp.path());
+    let out = run_ok(
+        tmp.path(),
+        &[
+            "untangle",
+            "-a",
+            "small.paf",
+            "-q",
+            "A",
+            "-w",
+            "5k",
+            "-n",
+            "0",
+        ],
+    );
+    assert_eq!(
+        rows(&out),
+        [
+            "A\t0\t5000\tB\t0\t5000\t1.000000\t+\t1.000000\t1\t1.000000\t1.000000\t5000",
+            "A\t0\t5000\tC\t5000\t8000\t0.600000\t-\t1.000000\t2\t1.000000\t0.600000\t3000",
+            // two touching records on B form one interval: 4990 matches / (5000 + 5000 - 4990)
+            "A\t5000\t10000\tB\t5000\t10000\t0.996008\t+\t1.000000\t1\t0.998000\t1.000000\t4990",
+            "A\t5000\t10000\tC\t2000\t5000\t0.600000\t-\t1.000000\t2\t1.000000\t0.600000\t3000",
+        ]
+    );
+
+    // -n 1 keeps the best; -j 0.7 drops C
+    let best = run_ok(
+        tmp.path(),
+        &["untangle", "-a", "small.paf", "-q", "A", "-w", "5000"],
+    );
+    assert_eq!(rows(&best).len(), 2);
+    assert!(rows(&best)
+        .iter()
+        .all(|r| r.split('\t').nth(3) == Some("B")));
+    let j = run_ok(
+        tmp.path(),
+        &[
+            "untangle",
+            "-a",
+            "small.paf",
+            "-q",
+            "A",
+            "-w",
+            "5000",
+            "-n",
+            "0",
+            "-j",
+            "0.7",
+        ],
+    );
+    assert_eq!(rows(&j), rows(&best));
+    // -l 3500 drops the 3 kb projections on C and the 1 kb piece of the first B record in
+    // the second window, so B there is the second record alone: 3990 / (5000 + 4000 - 3990)
+    let l = run_ok(
+        tmp.path(),
+        &[
+            "untangle",
+            "-a",
+            "small.paf",
+            "-q",
+            "A",
+            "-w",
+            "5000",
+            "-n",
+            "0",
+            "-l",
+            "3500",
+        ],
+    );
+    assert_eq!(
+        rows(&l)[1],
+        "A\t5000\t10000\tB\t6000\t10000\t0.796407\t+\t1.000000\t1\t0.997500\t0.800000\t3990"
+    );
+    assert_eq!(rows(&l).len(), 2);
+
+    // PAF output: matches, longer span, tags
+    let paf = run_ok(
+        tmp.path(),
+        &[
+            "untangle",
+            "-a",
+            "small.paf",
+            "-q",
+            "A",
+            "-w",
+            "5000",
+            "-o",
+            "paf",
+        ],
+    );
+    assert_eq!(
+        paf.lines().next().unwrap(),
+        "A\t10000\t0\t5000\t+\tB\t10000\t0\t5000\t5000\t5000\t255\tid:f:100.000000\tjc:f:1.000000\tsc:f:1.000000\tnb:i:1\tcv:f:1.000000"
+    );
+}
+
+#[test]
+fn auto_cut_points_merge_and_round_trip() {
+    let tmp = TempDir::new().unwrap();
+    write_small(tmp.path());
+    let args = |extra: &[&'static str]| {
+        let mut a = vec!["untangle", "-a", "small.paf", "-q", "A", "-n", "0"];
+        a.extend_from_slice(extra);
+        a
+    };
+    // records on A start or end at 0, 2k, 6k, 8k, 10k
+    let out = run_ok(
+        tmp.path(),
+        &args(&["-w", "auto", "--cut-points-output", "cuts0.tsv"]),
+    );
+    let segments: Vec<(String, String)> = rows(&out)
+        .iter()
+        .map(|r| {
+            let f: Vec<&str> = r.split('\t').collect();
+            (f[1].to_string(), f[2].to_string())
+        })
+        .collect();
+    assert!(segments.contains(&("0".into(), "2000".into())));
+    assert!(segments.contains(&("8000".into(), "10000".into())));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cuts0.tsv")).unwrap(),
+        "#query.name\tposition\nA\t0\nA\t2000\nA\t6000\nA\t8000\nA\t10000\n"
+    );
+    // -m 2500: 2k is too close to 0, 8k too close to 6k
+    run_ok(
+        tmp.path(),
+        &args(&[
+            "-w",
+            "auto",
+            "-m",
+            "2500",
+            "--cut-points-output",
+            "cuts.tsv",
+        ]),
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cuts.tsv")).unwrap(),
+        "#query.name\tposition\nA\t0\nA\t6000\nA\t10000\n"
+    );
+    // only the records to the targets cut: with -r C, 6k is not a cut point
+    run_ok(
+        tmp.path(),
+        &args(&["-w", "auto", "-r", "C", "--cut-points-output", "cuts_c.tsv"]),
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cuts_c.tsv")).unwrap(),
+        "#query.name\tposition\nA\t0\nA\t2000\nA\t8000\nA\t10000\n"
+    );
+    // reading the cut points back gives the same segments
+    let auto = run_ok(tmp.path(), &args(&["-w", "auto", "-m", "2500"]));
+    let again = run_ok(tmp.path(), &args(&["--cut-points-input", "cuts.tsv"]));
+    assert_eq!(auto, again);
+    // ... also for one target at a time, as in the 2023 workflow
+    let one = run_ok(
+        tmp.path(),
+        &args(&["--cut-points-input", "cuts.tsv", "-r", "C"]),
+    );
+    assert!(rows(&one).iter().all(|r| r.split('\t').nth(3) == Some("C")));
+    assert_eq!(rows(&one).len(), 2);
+}
+
+#[test]
+fn errors_are_reported() {
+    let tmp = TempDir::new().unwrap();
+    write_small(tmp.path());
+    let out = run(
+        tmp.path(),
+        &["untangle", "-a", "small.paf", "-q", "Z", "-w", "5k"],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("query sequence 'Z' is not in the index"));
+
+    let out = run(tmp.path(), &["untangle", "-a", "small.paf", "-q", "A"]);
+    assert!(!out.status.success(), "a segmentation is required");
+
+    fs::write(tmp.path().join("cuts.tsv"), "B\t5000\n").unwrap();
+    let out = run(
+        tmp.path(),
+        &[
+            "untangle",
+            "-a",
+            "small.paf",
+            "--cut-points-input",
+            "cuts.tsv",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has no line for 2 of 3 query sequences"));
+
+    fs::write(tmp.path().join("cuts.tsv"), "A\t12000\n").unwrap();
+    let out = run(
+        tmp.path(),
+        &[
+            "untangle",
+            "-a",
+            "small.paf",
+            "-q",
+            "A",
+            "--cut-points-input",
+            "cuts.tsv",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("outside sequence 'A'"));
+
+    let out = run(
+        tmp.path(),
+        &["untangle", "-a", "small.paf", "-w", "5k", "-j", "1.5"],
+    );
+    assert!(!out.status.success());
+}
+
+/// 24 sequences of 40 kb with 300 pseudo-random records (=, X and I/D ops).
+fn write_random(dir: &Path) {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut paf = String::new();
+    for _ in 0..300 {
+        let (q, t) = (next(24), next(24));
+        if q == t {
+            continue;
+        }
+        let len = 2000 + next(12000) as u32;
+        let (qs, ts) = (
+            next(u64::from(40000 - len - 10)) as u32,
+            next(u64::from(40000 - len - 10)) as u32,
+        );
+        // both sides consume a + 5 + c + 3 + 3 = len bases
+        let a = len / 3;
+        let c = len - a - 5 - 3 - 3;
+        let cg = format!("{a}=5X3I{c}=3D3=");
+        let strand = if next(2) == 0 { '+' } else { '-' };
+        paf += &format!(
+            "s{q}\t40000\t{qs}\t{}\t{strand}\ts{t}\t40000\t{ts}\t{}\t{}\t{len}\t60\tcg:Z:{cg}\n",
+            qs + len,
+            ts + len,
+            len - 5
+        );
+    }
+    fs::write(dir.join("random.paf"), paf).unwrap();
+}
+
+#[test]
+fn output_does_not_depend_on_threads() {
+    let tmp = TempDir::new().unwrap();
+    write_random(tmp.path());
+    for (mode, extra) in [
+        ("w1k", vec!["-w", "1k", "-n", "0"]),
+        (
+            "auto",
+            vec!["-w", "auto", "-m", "500", "-n", "3", "-o", "paf"],
+        ),
+    ] {
+        let outs: Vec<String> = ["1", "8"]
+            .iter()
+            .map(|t| {
+                let mut a = vec!["untangle", "-a", "random.paf", "-t", t];
+                a.extend_from_slice(&extra);
+                run_ok(tmp.path(), &a)
+            })
+            .collect();
+        assert!(
+            outs[0].lines().count() > 100,
+            "{mode}: too few lines to test"
+        );
+        assert_eq!(outs[0], outs[1], "{mode}: -t 1 and -t 8 differ");
+    }
+}
