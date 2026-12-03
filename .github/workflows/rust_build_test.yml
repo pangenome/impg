@@ -2,60 +2,141 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, welcome-wfmash ]
   pull_request:
     branches: [ main ]
 
 env:
   CARGO_TERM_COLOR: always
+  PORTABLE: 1
 
 jobs:
   test:
-    name: Test
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        rust: [stable]
-    
+        # ubuntu-24.04-arm catches aarch64-linux bugs that no other runner sees.
+        # c_char is unsigned there and signed on x86-64 and on Apple ARM, so a
+        # cast to a concrete i8 compiles everywhere else and fails only here.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     steps:
-    - uses: actions/checkout@v3
-      with:
-        submodules: recursive
-    
-    - name: Install Rust
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: ${{ matrix.rust }}
-        override: true
-    
-    - name: Install dependencies (Ubuntu)
-      if: matrix.os == 'ubuntu-latest'
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y build-essential cmake zlib1g-dev
-    
-    # - name: Install dependencies (macOS)
-    #   if: matrix.os == 'macos-latest'
-    #   run: |
-    #     brew install cmake zlib gcc make zstd
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-    #       # Set up environment for GCC
-    #       echo "CC=/opt/homebrew/opt/gcc@13/bin/gcc-13" >> $GITHUB_ENV
-    #       echo "CXX=/opt/homebrew/opt/gcc@13/bin/g++-13" >> $GITHUB_ENV
-          
-    #       # Add GCC libraries to linker path
-    #       echo "LIBRARY_PATH=/opt/homebrew/opt/gcc@13/lib/gcc/13:/opt/homebrew/opt/gcc@13/lib:$LIBRARY_PATH" >> $GITHUB_ENV
-    #       echo "LD_LIBRARY_PATH=/opt/homebrew/opt/gcc@13/lib/gcc/13:/opt/homebrew/opt/gcc@13/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
-          
-    #       # Set RUSTFLAGS to include GCC runtime libraries
-    #       echo "RUSTFLAGS=-C link-arg=-L/opt/homebrew/opt/gcc@13/lib/gcc/13 -C link-arg=-lgcc_s.1 -C link-arg=-lgcc" >> $GITHUB_ENV
-          
-    #       # Use GNU make
-    #       echo "/opt/homebrew/opt/make/libexec/gnubin" >> $GITHUB_PATH
+      - name: Checkout submodules
+        run: |
+          git config --global --unset-all http.https://github.com/.extraheader || true
+          git submodule sync --recursive
+          git submodule update --init --recursive
 
-    - name: Build
-      run: cargo build --verbose
-    
-    - name: Run tests
-      run: cargo test --verbose
+      - name: Install dependencies
+        run: |
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y build-essential cmake zlib1g-dev libzstd-dev libbz2-dev liblzma-dev libcurl4-gnutls-dev libhts-dev libgsl-dev libjemalloc-dev
+          elif [[ "${{ runner.os }}" == "macOS" ]]; then
+            brew install zstd cmake xz gcc libomp htslib gsl jemalloc coreutils gnu-time
+            echo "CFLAGS=-I$(brew --prefix zstd)/include -I$(brew --prefix libomp)/include -I$(brew --prefix htslib)/include -I$(brew --prefix gsl)/include -I$(brew --prefix jemalloc)/include" >> $GITHUB_ENV
+            echo "LDFLAGS=-L$(brew --prefix zstd)/lib -L$(brew --prefix libomp)/lib -L$(brew --prefix htslib)/lib -L$(brew --prefix gsl)/lib -L$(brew --prefix jemalloc)/lib" >> $GITHUB_ENV
+            echo "CPPFLAGS=-I$(brew --prefix zstd)/include -I$(brew --prefix libomp)/include -I$(brew --prefix htslib)/include -I$(brew --prefix gsl)/include -I$(brew --prefix jemalloc)/include" >> $GITHUB_ENV
+            echo "CMAKE_PREFIX_PATH=$(brew --prefix htslib);$(brew --prefix gsl);$(brew --prefix jemalloc);$(brew --prefix libomp);$(brew --prefix zstd)" >> $GITHUB_ENV
+            echo "CMAKE_INCLUDE_PATH=$(brew --prefix htslib)/include:$(brew --prefix gsl)/include:$(brew --prefix jemalloc)/include:$(brew --prefix libomp)/include" >> $GITHUB_ENV
+            echo "CMAKE_LIBRARY_PATH=$(brew --prefix htslib)/lib:$(brew --prefix gsl)/lib:$(brew --prefix jemalloc)/lib:$(brew --prefix libomp)/lib" >> $GITHUB_ENV
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Companion binaries (wfmash, allwave, FastGA, ...) are compiled with
+      # CPU-specific optimizations (SIMD dispatch paths in WFA2-lib etc.)
+      # and live inside target/. Restoring them from a cache entry built on
+      # a runner with a different CPU makes them die with SIGILL at runtime
+      # (intermittent ubuntu-latest failures on smoke tests and lib tests).
+      # Scope the cache to the runner's CPU signature so a target/ built for
+      # one ISA class is never restored on another.
+      - name: Compute CPU signature for cache scoping
+        id: cpu_sig
+        run: |
+          if [[ "$(uname)" == "Linux" ]]; then
+            sig=$(grep -m1 '^flags' /proc/cpuinfo | md5sum | cut -d' ' -f1)
+          else
+            sig=$(sysctl -n machdep.cpu.brand_string | md5sum | cut -d' ' -f1)
+          fi
+          echo "sig=$sig" >> "$GITHUB_OUTPUT"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-rust-${{ steps.cpu_sig.outputs.sig }}
+          cache-bin: false
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Verify companion binaries
+        run: |
+          echo "Checking companion binaries in target/release/..."
+          for bin in gfaffix wfmash FastGA FAtoGDB GIXmake GIXrm ALNtoPAF PAFtoALN ONEview; do
+            if [ -f "target/release/$bin" ]; then
+              echo "  OK: $bin"
+            else
+              echo "  MISSING: $bin"
+            fi
+          done
+          # gfaffix and wfmash are required
+          test -f target/release/gfaffix || (echo "FAIL: gfaffix not found" && exit 1)
+          test -f target/release/wfmash || (echo "FAIL: wfmash not found" && exit 1)
+
+      - name: Smoke test gfaffix
+        run: |
+          printf "H\tVN:Z:1.0\nS\t1\tACGT\nS\t2\tACGT\nS\t3\tTTTT\nL\t1\t+\t3\t+\t0M\nL\t2\t+\t3\t+\t0M\n" > /tmp/test.gfa
+          target/release/gfaffix /tmp/test.gfa -o /tmp/out.gfa
+          grep -q "^S" /tmp/out.gfa && echo "gfaffix OK"
+
+      - name: Smoke test wfmash
+        run: |
+          gunzip -c tests/test_data/yeast.chrV.fa.gz > /tmp/yeast.chrV.fa
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            export LD_LIBRARY_PATH="target/release:$LD_LIBRARY_PATH"
+          else
+            export DYLD_LIBRARY_PATH="target/release:$DYLD_LIBRARY_PATH"
+          fi
+          target/release/wfmash /tmp/yeast.chrV.fa -X -s5000 > /tmp/wfmash.paf
+          test $(wc -l < /tmp/wfmash.paf) -gt 0 && echo "wfmash OK: $(wc -l < /tmp/wfmash.paf) alignments"
+
+      - name: Smoke test FastGA
+        if: runner.os == 'Linux'
+        run: |
+          target/release/FastGA /tmp/yeast.chrV.fa /tmp/yeast.chrV.fa > /tmp/fastga.paf
+          test $(wc -l < /tmp/fastga.paf) -gt 0 && echo "FastGA OK: $(wc -l < /tmp/fastga.paf) alignments"
+
+      - name: Test
+        run: |
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            export LD_LIBRARY_PATH="target/release:$LD_LIBRARY_PATH"
+          else
+            export DYLD_LIBRARY_PATH="target/release:$DYLD_LIBRARY_PATH"
+          fi
+          export TMPDIR="${{ runner.temp }}"
+          # Overflow checks, impg crate only
+          CFG=(--config 'profile.release.package.impg.overflow-checks=true')
+          # Examples have no tests to run
+          cargo test --release "${CFG[@]}" --lib --bins --tests -- --test-threads=1
+          cargo test --release "${CFG[@]}" --doc
+
+      - name: Check examples compile
+        run: cargo check --release --examples
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets
+
+      - name: Python tests
+        run: |
+          python3 tests/test_panel_route_driver.py
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            export LD_LIBRARY_PATH="target/release:$LD_LIBRARY_PATH"
+            arch=$([[ "$(uname -m)" == "aarch64" ]] && echo arm || echo x64)
+            curl -fsSL "https://github.com/refresh-bio/agc/releases/download/v3.2.1/agc-3.2_${arch}_linux.tar.gz" | tar -xz -C "${{ runner.temp }}"
+            python3 tests/junction_query_cli.py target/release/impg "${{ runner.temp }}/agc-3.2_${arch}_linux/agc" "${{ runner.temp }}/junction_query"
+          fi

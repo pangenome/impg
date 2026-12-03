@@ -16,20 +16,8 @@ use std::process::Command;
 use tempfile::TempDir;
 
 fn get_impg_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_impg") {
-        return PathBuf::from(path);
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let candidates = [
-        manifest_dir.join("target/release/impg"),
-        manifest_dir.join("target/debug/impg"),
-    ];
-    for path in &candidates {
-        if path.exists() {
-            return path.clone();
-        }
-    }
-    PathBuf::from("impg")
+    // The binary cargo built for this test run
+    PathBuf::from(env!("CARGO_BIN_EXE_impg"))
 }
 
 fn run_impg(work_dir: &PathBuf, args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -92,6 +80,8 @@ fn test_non_overlapping_regions_stay_separate() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -99,6 +89,8 @@ fn test_non_overlapping_regions_stay_separate() {
             "-r",
             "A:0-100",
             "-x",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -118,6 +110,8 @@ fn test_non_overlapping_regions_stay_separate() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -125,6 +119,8 @@ fn test_non_overlapping_regions_stay_separate() {
             "-r",
             "A:500-600",
             "-x",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -163,6 +159,8 @@ fn test_transitive_coordinate_accuracy() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -177,6 +175,17 @@ fn test_transitive_coordinate_accuracy() {
     .unwrap();
     assert!(output.status.success());
     let results = parse_query_output(&String::from_utf8_lossy(&output.stdout));
+
+    let seq_names: HashSet<_> = results
+        .iter()
+        .map(|(name, _, _, _)| name.as_str())
+        .collect();
+    for expected in ["A", "B", "C"] {
+        assert!(
+            seq_names.contains(expected),
+            "Should contain {expected}, got {seq_names:?}"
+        );
+    }
 
     // Check coordinate accuracy
     for (name, start, end, _) in &results {
@@ -229,12 +238,16 @@ fn test_bidirectional_symmetry() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
             "test.paf",
             "-r",
             "A:0-100",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -252,12 +265,16 @@ fn test_bidirectional_symmetry() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
             "test.paf",
             "-r",
             "B:200-300",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -292,6 +309,8 @@ fn test_reverse_strand_coordinates() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -351,6 +370,8 @@ fn test_distant_regions_no_collapse() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -360,6 +381,8 @@ fn test_distant_regions_no_collapse() {
             "-x",
             "-m",
             "3",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -387,6 +410,8 @@ fn test_distant_regions_no_collapse() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -396,6 +421,8 @@ fn test_distant_regions_no_collapse() {
             "-x",
             "-m",
             "3",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -442,6 +469,8 @@ fn test_indel_coordinate_accuracy() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -471,6 +500,8 @@ fn test_indel_coordinate_accuracy() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -519,12 +550,16 @@ fn test_multiple_alignments_stay_separate() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
             "test.paf",
             "-r",
             "A:0-100",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -553,9 +588,43 @@ fn test_multiple_alignments_stay_separate() {
     );
 }
 
-/// Test 8: Verify partition doesn't merge distant windows
+/// Read `partitions.bed` from the work directory as (name, start, end, partition).
+fn read_partitions_bed(work_dir: &PathBuf) -> Vec<(String, i32, i32, String)> {
+    let bed_path = work_dir.join("partitions.bed");
+    let content = std::fs::read_to_string(&bed_path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {}: {e}. Files in work dir: {:?}",
+            bed_path.display(),
+            std::fs::read_dir(work_dir)
+                .map(|d| d
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name())
+                    .collect::<Vec<_>>())
+                .unwrap_or_default()
+        )
+    });
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            assert_eq!(f.len(), 4, "partitions.bed row is not name/start/end/partition: {l}");
+            (
+                f[0].to_string(),
+                f[1].parse().unwrap(),
+                f[2].parse().unwrap(),
+                f[3].to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Test 8: Verify partition splits a long sequence into separate windows
 ///
-/// Create alignments that could potentially cause window merging, verify they stay separate
+/// Sequence A (10,000 bp) has two aligned regions: 0-1,000 against B and
+/// 5,000-6,000 against C. With `-w 2000` and no merging (`-d 0`), the windows
+/// of A must not collapse into a single partition, and every base of A must be
+/// assigned to exactly one partition.
 #[test]
 fn test_partition_window_separation() {
     let temp_dir = TempDir::new().unwrap();
@@ -567,11 +636,16 @@ fn test_partition_window_separation() {
         "A\t10000\t5000\t6000\t+\tC\t5000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=",
     ];
     create_paf_file(&work_dir, "test.paf", &alignments);
+    std::fs::write(work_dir.join("start.txt"), "A\n").unwrap();
 
     let output = run_impg(&work_dir, &["index", "-a", "test.paf", "-i", "test.impg"]).unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
-    // Run partition with a window that should create separate partitions
+    // Window of 2,000 bp over a 10,000 bp sequence, no merging of gathered ranges
     let output = run_impg(
         &work_dir,
         &[
@@ -581,27 +655,84 @@ fn test_partition_window_separation() {
             "-i",
             "test.impg",
             "-w",
-            "2000", // Window size
+            "2000",
+            "-d",
+            "0",
+            "--starting-sequences-file",
+            "start.txt",
             "-o",
             "bed",
-            "--reference-fai",
-            "A\t10000",
         ],
+    )
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "partition failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 
-    // Note: This test may need adjustment based on partition output format
-    // The key assertion is that windows don't get incorrectly merged
-    if let Ok(output) = output {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            // Count distinct windows - should have multiple, not one giant merged window
-            let lines: Vec<_> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    let rows = read_partitions_bed(&work_dir);
+    assert!(!rows.is_empty(), "partitions.bed is empty");
+
+    let a_rows: Vec<_> = rows.iter().filter(|r| r.0 == "A").collect();
+    assert!(!a_rows.is_empty(), "sequence A is not assigned to any partition");
+
+    // A must not be one single partition: the windows stay separate
+    let distinct: HashSet<&String> = a_rows.iter().map(|r| &r.3).collect();
+    assert!(
+        distinct.len() >= 2,
+        "sequence A of 10,000 bp with -w 2000 should span multiple partitions, got {} ({:?})",
+        distinct.len(),
+        a_rows.iter().map(|r| (r.1, r.2, &r.3)).collect::<Vec<_>>()
+    );
+
+    // Every base of A is owned exactly once
+    let mut covered = vec![0u32; 10_000];
+    for (_, start, end, _) in &a_rows {
+        for pos in *start..*end {
             assert!(
-                lines.len() >= 2,
-                "Partition should create multiple windows, not merge everything"
+                (0..10_000).contains(&pos),
+                "partition row for A is outside the sequence: {start}-{end}"
             );
+            covered[pos as usize] += 1;
         }
     }
+    let uncovered = covered.iter().filter(|c| **c == 0).count();
+    let double = covered.iter().filter(|c| **c > 1).count();
+    assert_eq!(uncovered, 0, "{uncovered} bases of A are in no partition");
+    assert_eq!(double, 0, "{double} bases of A are in more than one partition");
+}
+
+/// Window ends near i32::MAX must not wrap
+///
+/// A is 2,000,000,000 bp and -w is 1,500,000,000: `pos + window` reaches
+/// 3,000,000,000 on the second window. It used to wrap and cut A into windows
+/// of 205,032,704 bp. The tail is shorter than -w, so it joins the first window.
+#[test]
+fn test_partition_window_end_does_not_wrap() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path().to_path_buf();
+    create_paf_file(
+        &work_dir,
+        "big.paf",
+        &["A\t2000000000\t0\t1000\t+\tB\t5000\t0\t1000\t1000\t1000\t60\tcg:Z:1000="],
+    );
+    let output = run_impg(&work_dir, &["index", "-a", "big.paf", "-i", "big.impg"]).unwrap();
+    assert!(output.status.success(), "index failed: {}", String::from_utf8_lossy(&output.stderr));
+
+    let output = run_impg(
+        &work_dir,
+        &["partition", "-a", "big.paf", "-i", "big.impg", "-w", "1500000000", "-d", "0", "-o", "bed"],
+    )
+    .unwrap();
+    assert!(output.status.success(), "partition failed: {}", String::from_utf8_lossy(&output.stderr));
+
+    let a_rows: Vec<(i32, i32)> = read_partitions_bed(&work_dir)
+        .into_iter()
+        .filter(|r| r.0 == "A")
+        .map(|r| (r.1, r.2))
+        .collect();
+    assert_eq!(a_rows, vec![(0, 2_000_000_000)], "windows of A wrapped");
 }
 
 /// Test 9: Empty/no-result queries handled correctly
@@ -623,12 +754,16 @@ fn test_empty_query_region() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
             "test.paf",
             "-r",
             "A:500-600",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -664,6 +799,8 @@ fn test_transitive_depth_limit() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -673,6 +810,8 @@ fn test_transitive_depth_limit() {
             "-x",
             "-m",
             "1",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -693,6 +832,8 @@ fn test_transitive_depth_limit() {
         &work_dir,
         &[
             "query",
+            "-d",
+            "0",
             "-i",
             "test.impg",
             "-a",
@@ -702,6 +843,8 @@ fn test_transitive_depth_limit() {
             "-x",
             "-m",
             "2",
+            "--min-transitive-len",
+            "0",
         ],
     )
     .unwrap();
@@ -714,4 +857,152 @@ fn test_transitive_depth_limit() {
         .collect();
     assert!(seq_names.contains("C"), "Should contain C at depth 2");
     assert!(!seq_names.contains("D"), "Should NOT contain D (depth 3)");
+}
+
+/// Test: --min-distance-between-ranges must absorb boundary jitter, not discard
+/// novel transitive ranges (issue #238).
+///
+/// Setup: A -> C (block 1: C:0-1000), A -> B -> C (block 2 on C), and D aligned
+/// inside block 2, so D is reachable only if block 2 is expanded from.
+///
+/// A 4 bp alignment of E onto C:1000-1004 sits exactly in the space between the
+/// two blocks: it is found only when block 2's explored range is snapped onto
+/// the visited block-1 boundary (start 1005 -> 1000). With the snapping
+/// disabled (threshold 0) or with the old rejecting check, the explored range
+/// starts at 1005 and E is only touched at an endpoint, so E never appears.
+/// With a 15 bp gap the threshold must NOT absorb, so E stays absent there too.
+#[test]
+fn test_min_distance_between_ranges_snaps_instead_of_discarding() {
+    // (label, second-block start/end on C, D alignment start/end on C,
+    //  E expected with the default threshold)
+    let cases: [(&str, i32, i32, i32, i32, bool); 3] = [
+        ("gap-5bp", 1005, 2005, 1605, 1905, true),   // 5 bp gap: snapped
+        ("gap-15bp", 1015, 2015, 1615, 1915, false), // 15 bp gap: not absorbed
+        ("overlap-5bp", 995, 1995, 1595, 1895, true), // 5 bp overlap: snapped
+    ];
+
+    for (label, second_start, second_end, d_start, d_end, e_expected) in cases {
+        let temp_dir = TempDir::new().unwrap();
+        let work_dir = temp_dir.path().to_path_buf();
+
+        let alignments = [
+            "C\t3000\t0\t1000\t+\tA\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=".to_string(),
+            "B\t1000\t0\t1000\t+\tA\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=".to_string(),
+            format!("C\t3000\t{}\t{}\t+\tB\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=", second_start, second_end),
+            format!("D\t300\t0\t300\t+\tC\t3000\t{}\t{}\t300\t300\t60\tcg:Z:300=", d_start, d_end),
+            "E\t4\t0\t4\t+\tC\t3000\t1000\t1004\t4\t4\t60\tcg:Z:4=".to_string(),
+        ];
+        let paf_refs: Vec<&str> = alignments.iter().map(|s| s.as_str()).collect();
+        create_paf_file(&work_dir, "test.paf", &paf_refs);
+
+        let output = run_impg(&work_dir, &["index", "-a", "test.paf", "-i", "test.impg"]).unwrap();
+        assert!(output.status.success(), "Index failed ({})", label);
+
+        // Default min-distance-between-ranges (10).
+        let output = run_impg(
+            &work_dir,
+            &[
+                "query", "-d", "0", "-i", "test.impg", "-a", "test.paf",
+                "-r", "A:0-1000", "-x", "-m", "0", "-o", "bed",
+            ],
+        )
+        .unwrap();
+        assert!(output.status.success(), "Query failed ({})", label);
+        let results = parse_query_output(&String::from_utf8_lossy(&output.stdout));
+
+        assert!(
+            results.iter().any(|(name, _, _, _)| name == "D"),
+            "D must be reached with the default threshold ({})",
+            label
+        );
+        assert_eq!(
+            results.iter().any(|(name, s, _, _)| name == "E" && *s == 0),
+            e_expected,
+            "E:0-4 presence must reflect boundary snapping ({})",
+            label
+        );
+
+        if label == "gap-5bp" {
+            // The visited-set snapping must not alter reported coordinates:
+            // the two C blocks stay exactly as projected.
+            let c_rows: Vec<(i32, i32)> = results
+                .iter()
+                .filter(|(name, _, _, _)| name == "C")
+                .map(|(_, s, e, _)| (*s, *e))
+                .collect();
+            assert_eq!(
+                c_rows,
+                vec![(0, 1000), (1005, 2005)],
+                "C block coordinates must be exact (gap-5bp)"
+            );
+
+            let output = run_impg(
+                &work_dir,
+                &[
+                    "query", "-d", "0", "-i", "test.impg", "-a", "test.paf",
+                    "-r", "A:0-1000", "-x", "-m", "0", "-o", "bed",
+                    "--min-distance-between-ranges", "0",
+                ],
+            )
+            .unwrap();
+            assert!(output.status.success(), "Query with snap disabled failed");
+            let rows = parse_query_output(&String::from_utf8_lossy(&output.stdout));
+            assert!(rows.iter().any(|(name, _, _, _)| name == "D"));
+            assert!(!rows.iter().any(|(name, _, _, _)| name == "E"));
+        }
+    }
+}
+
+#[test]
+fn test_snap_considers_both_visited_neighbors() {
+    let mut visited = impg::impg::SortedRanges::new();
+    visited.insert((0, 100));
+    visited.insert((105, 200));
+
+    assert_eq!(
+        visited.insert_with_boundary_snap((102, 103), 10),
+        vec![(100, 105)]
+    );
+    assert_eq!(visited.ranges, vec![(0, 200)]);
+}
+
+/// The user-requested range must never be snapped: A:5-500 must stay A:5-500
+/// regardless of --min-distance-between-ranges (issue #238 review).
+#[test]
+fn test_requested_range_coordinates_stay_exact() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path().to_path_buf();
+
+    let alignments = [
+        "C\t3000\t0\t1000\t+\tA\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=",
+        "B\t1000\t0\t1000\t+\tA\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=",
+        "C\t3000\t1005\t2005\t+\tB\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000=",
+        "D\t300\t0\t300\t+\tC\t3000\t1605\t1905\t300\t300\t60\tcg:Z:300=",
+    ];
+    create_paf_file(&work_dir, "test.paf", &alignments);
+
+    let output = run_impg(&work_dir, &["index", "-a", "test.paf", "-i", "test.impg"]).unwrap();
+    assert!(output.status.success(), "Index failed");
+
+    let output = run_impg(
+        &work_dir,
+        &[
+            "query", "-d", "0", "-i", "test.impg", "-a", "test.paf",
+            "-r", "A:5-500", "-x", "-m", "0", "-o", "bed",
+        ],
+    )
+    .unwrap();
+    assert!(output.status.success(), "Query failed");
+    let results = parse_query_output(&String::from_utf8_lossy(&output.stdout));
+
+    let a_rows: Vec<(i32, i32)> = results
+        .iter()
+        .filter(|(name, _, _, _)| name == "A")
+        .map(|(_, s, e, _)| (*s, *e))
+        .collect();
+    assert!(
+        !a_rows.is_empty() && a_rows.iter().all(|&(s, e)| s == 5 && e == 500),
+        "A:5-500 must not be extended to A:0-500; got {:?}",
+        a_rows
+    );
 }

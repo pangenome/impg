@@ -3,3 +3,35 @@
 *~
 .vscode
 .DS_Store
+.workgraph
+paper
+data
+paper-nmeth
+demo-results
+.cargo
+.guix/bin
+# syng build scratch files (from FastGA .ktab/.1gdb/.bps/.gix and tmp tempdirs)
+# and seqwish temp dirs left in cwd after test runs
+.tmp*
+..tmp*
+/seqwish*
+.workgraph.1/
+.claude/
+perf.data
+perf.data.old
+# release tarballs from scripts/make-release-tarball.sh
+/impg-v*.tar.gz
+
+# the frontier build dir (the campaign's alternate CARGO_TARGET_DIR)
+/target-frontier
+# run artifacts in the repo root (logs, exit codes, pid files)
+/*.log
+/*.err
+/*.done
+/*.exit
+/*.nohup
+/pid*
+__pycache__/
+
+# local, machine-specific build environment (guix store paths); never commit
+build-env.sh

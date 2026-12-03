@@ -4,6 +4,7 @@
 
 use crate::alignment_record::{AlignmentRecord, Strand};
 use crate::seqidx::SequenceIndex;
+use lib_wfa2::affine_wavefront::Distance;
 use log::{debug, warn};
 use onecode::OneFile;
 use std::collections::{HashMap, HashSet};
@@ -123,11 +124,14 @@ impl OneAlnParser {
             strand: '+',
             differences: 0,
             tracepoints: Vec::new(),
-            trace_diffs: Vec::new(),
-            trace_spacing,
+            mode_data: TracepointModeData::Fastga {
+                diffs: Vec::new(),
+                trace_spacing,
+            },
         };
 
         // Read associated lines to get tracepoints and strand
+        let mut trace_diffs = Vec::new();
         loop {
             match file.read_line() {
                 'R' => alignment.strand = '-',
@@ -135,13 +139,28 @@ impl OneAlnParser {
                 'T' => {
                     alignment.tracepoints = file.int_list().map(|v| v.to_vec()).unwrap_or_default()
                 }
-                'X' => {
-                    alignment.trace_diffs = file.int_list().map(|v| v.to_vec()).unwrap_or_default()
-                }
-                'A' | 'a' | 'g' | '^' | '\0' => break,
+                'X' => trace_diffs = file.int_list().map(|v| v.to_vec()).unwrap_or_default(),
+                'A' | 'a' | 'g' | 'S' | '^' | '\0' => break,
                 _ => {}
             }
         }
+
+        // FastGA -N writes no X line. Without the per-segment diff counts every
+        // segment is realigned (as for TPA FastgaNoDiff); a pure-insertion
+        // segment gets 1 so it cannot read as the (0, 0) all-match sentinel.
+        if trace_diffs.is_empty() {
+            trace_diffs = alignment.tracepoints.iter().map(|&t| i64::from(t == 0)).collect();
+        } else if trace_diffs.len() != alignment.tracepoints.len() {
+            return Err(ParseErr::InvalidFormat(format!(
+                "alignment has {} tracepoints but {} diffs",
+                alignment.tracepoints.len(),
+                trace_diffs.len()
+            )));
+        }
+        alignment.mode_data = TracepointModeData::Fastga {
+            diffs: trace_diffs,
+            trace_spacing,
+        };
 
         Ok(alignment)
     }
@@ -645,11 +664,14 @@ impl OneAlnParser {
 
         if strand == Strand::Reverse {
             // Reverse complement: flip coordinates within contig
-            let contig_len = target_contig_len as usize;
-            let orig_start = target_contig_start;
-            let orig_end = target_contig_end;
-            target_contig_start = contig_len - orig_end;
-            target_contig_end = contig_len - orig_start;
+            let (flipped_start, flipped_end) = flip_reverse_target_coords(
+                target_contig_len,
+                target_contig_start,
+                target_contig_end,
+                target_contig_id,
+            )?;
+            target_contig_start = flipped_start;
+            target_contig_end = flipped_end;
         }
 
         let query_scaffold_start = usize::try_from(query_contig_offset + query_contig_start as i64)
@@ -760,6 +782,20 @@ impl OneAlnParser {
     }
 }
 
+/// Mode-specific tracepoint data
+#[derive(Debug)]
+pub enum TracepointModeData {
+    /// FASTGA: fixed query spacing, stores per-segment difference counts
+    Fastga { diffs: Vec<i64>, trace_spacing: i64 },
+    /// Standard: variable query deltas, max_complexity bounds per-segment diffs
+    Standard {
+        query_deltas: Vec<i64>,
+        complexity_metric: tracepoints::ComplexityMetric,
+        max_complexity: i64,
+        distance: Distance,
+    },
+}
+
 /// Represents a complete 1aln alignment with tracepoints for CIGAR reconstruction
 #[derive(Debug)]
 pub struct OneAlnAlignment {
@@ -777,8 +813,7 @@ pub struct OneAlnAlignment {
     pub strand: char,
     pub differences: i64,
     pub tracepoints: Vec<i64>,
-    pub trace_diffs: Vec<i64>,
-    pub trace_spacing: i64,
+    pub mode_data: TracepointModeData,
 }
 
 impl OneAlnAlignment {
@@ -870,5 +905,45 @@ impl OneAlnAlignment {
             ParseErr::InvalidFormat(format!("Target scaffold end outside i32 range: {}", end))
         })?;
         Ok((start_i32, end_i32))
+    }
+}
+
+fn flip_reverse_target_coords(
+    target_contig_len: i64,
+    orig_start: usize,
+    orig_end: usize,
+    target_contig_id: i64,
+) -> Result<(usize, usize), ParseErr> {
+    let contig_len = usize::try_from(target_contig_len).map_err(|_| {
+        ParseErr::InvalidFormat(format!(
+            "Negative target contig length {} for contig {}",
+            target_contig_len, target_contig_id
+        ))
+    })?;
+    let flipped_start = contig_len.checked_sub(orig_end).ok_or_else(|| {
+        ParseErr::InvalidFormat(format!(
+            "Reverse-strand target end {} exceeds contig {} length {}",
+            orig_end, target_contig_id, contig_len
+        ))
+    })?;
+    let flipped_end = contig_len.checked_sub(orig_start).ok_or_else(|| {
+        ParseErr::InvalidFormat(format!(
+            "Reverse-strand target start {} exceeds contig {} length {}",
+            orig_start, target_contig_id, contig_len
+        ))
+    })?;
+    Ok((flipped_start, flipped_end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_flip_reverse_target_coords_bounds() {
+        assert_eq!(flip_reverse_target_coords(100, 10, 40, 1).unwrap(), (60, 90));
+        assert!(flip_reverse_target_coords(-1, 10, 40, 1).is_err());
+        assert!(flip_reverse_target_coords(30, 10, 40, 1).is_err());
+        assert!(flip_reverse_target_coords(30, 35, 30, 1).is_err());
     }
 }

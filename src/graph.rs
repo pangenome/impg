@@ -3,29 +3,156 @@ use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
 use coitrees::Interval;
 use spoa_rs::{AlignmentEngine, AlignmentType as SpoaAlignmentType, Graph as SpoaGraph};
 use std::io::{self, BufWriter, Write};
-use std::sync::{Arc, Mutex, RwLock};
 
 // Gfasort imports for graph sorting
-use gfasort::gfa_parser::load_gfa;
-use gfasort::ygs::{ygs_sort, YgsParams};
+use gfasort::gfa_parser::load_gfa_from_str;
+use gfasort::ygs::{
+    groom_only, priority_topological_sort_only, sgd_sort_only, topological_sort_only, unchop_only,
+    ygs_sort, YgsParams,
+};
 
-// Seqwish imports for graph induction
-use bitvec::prelude::*;
-use seqwish::alignments::unpack_paf_alignments;
-use seqwish::compact::compact_nodes;
-use seqwish::gfa::emit_gfa;
-use seqwish::intervaltree::{AdaptiveTree, IntervalTree};
-use seqwish::links::{derive_links, RankSelectBitVector};
-use seqwish::seqindex::SeqIndex;
-use seqwish::transclosure::compute_transitive_closures;
-use sweepga::fastga_integration::FastGAIntegration;
-
+#[derive(Clone)]
 pub struct SequenceMetadata {
     pub name: String,
     pub start: i32,
     pub size: i32,
     pub strand: char,
     pub total_length: usize,
+    pub path_name_override: Option<String>,
+}
+
+impl SequenceMetadata {
+    /// Canonical GFA path name in forward-strand coordinates: `name:fwd_start-fwd_end`.
+    ///
+    /// For `+` strand this is `name:start-(start+size)`.
+    /// For `-` strand this converts from MAF-style RC-frame coordinates back to
+    /// forward-strand: `name:(total-start-size)-(total-start)`.
+    pub fn path_name(&self) -> String {
+        if let Some(path_name) = &self.path_name_override {
+            return path_name.clone();
+        }
+
+        let (fwd_start, fwd_end) = if self.strand == '+' {
+            (self.start, self.start + self.size)
+        } else {
+            (
+                (self.total_length as i32) - self.start - self.size,
+                (self.total_length as i32) - self.start,
+            )
+        };
+        format!("{}:{}-{}", self.name, fwd_start, fwd_end)
+    }
+
+    /// Name used in FASTA headers for alignment tools (sweepga/FastGA).
+    /// Includes strand to distinguish orientations: `name:start-end(strand)`.
+    /// Uses raw metadata coordinates (MAF-style for `-` strand).
+    pub fn alignment_name(&self) -> String {
+        format!(
+            "{}:{}-{}({})",
+            self.name,
+            self.start,
+            self.start + self.size,
+            self.strand
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalNRunClip {
+    pub min_run: usize,
+}
+
+fn is_n_base(base: u8) -> bool {
+    base == b'N' || base == b'n'
+}
+
+pub fn terminal_n_clip_span(seq: &[u8], min_run: usize) -> Option<(usize, usize)> {
+    if seq.is_empty() {
+        return None;
+    }
+    if min_run == 0 {
+        return Some((0, seq.len()));
+    }
+
+    let prefix = seq.iter().take_while(|&&base| is_n_base(base)).count();
+    let suffix = seq
+        .iter()
+        .rev()
+        .take_while(|&&base| is_n_base(base))
+        .count();
+    let start = if prefix >= min_run { prefix } else { 0 };
+    let end = if suffix >= min_run {
+        seq.len().saturating_sub(suffix)
+    } else {
+        seq.len()
+    };
+
+    (start < end).then_some((start, end))
+}
+
+pub fn clip_intervals_terminal_n_runs(
+    impg: &impl ImpgIndex,
+    results: &[Interval<u32>],
+    sequence_index: &UnifiedSequenceIndex,
+    clip: TerminalNRunClip,
+) -> std::io::Result<Vec<Interval<u32>>> {
+    use rayon::prelude::*;
+
+    let clipped: Vec<Option<Interval<u32>>> = results
+        .par_iter()
+        .map(|interval| -> std::io::Result<Option<Interval<u32>>> {
+            let seq_name = impg
+                .seq_index()
+                .get_name(interval.metadata)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Sequence name not found for ID {}", interval.metadata),
+                    )
+                })?;
+
+            let (start, end, is_reverse) = if interval.first <= interval.last {
+                (interval.first, interval.last, false)
+            } else {
+                (interval.last, interval.first, true)
+            };
+            if start >= end {
+                return Ok(None);
+            }
+
+            let seq_bytes = sequence_index.fetch_sequence(seq_name, start, end)?;
+            let Some((clip_start, clip_end)) = terminal_n_clip_span(&seq_bytes, clip.min_run)
+            else {
+                return Ok(None);
+            };
+            let left_clip = i32::try_from(clip_start).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "terminal N prefix clip exceeds i32 coordinate range",
+                )
+            })?;
+            let right_clip = i32::try_from(seq_bytes.len() - clip_end).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "terminal N suffix clip exceeds i32 coordinate range",
+                )
+            })?;
+            let clipped_start = start + left_clip;
+            let clipped_end = end - right_clip;
+            if clipped_start >= clipped_end {
+                return Ok(None);
+            }
+
+            let clipped_interval = if is_reverse {
+                Interval::new(clipped_end, clipped_start, interval.metadata)
+            } else {
+                Interval::new(clipped_start, clipped_end, interval.metadata)
+            };
+            Ok(Some(clipped_interval))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(clipped.into_iter().flatten().collect())
 }
 
 pub fn generate_gfa_from_intervals(
@@ -33,62 +160,36 @@ pub fn generate_gfa_from_intervals(
     results: &[Interval<u32>],
     sequence_index: &UnifiedSequenceIndex,
     scoring_params: (u8, u8, u8, u8, u8, u8),
-) -> String {
-    // Prepare POA graph and sequences
+) -> io::Result<String> {
     let (graph, sequence_metadata) =
-        prepare_poa_graph_and_sequences(impg, results, sequence_index, scoring_params).unwrap();
-
-    // Generate headers for GFA
-    let headers: Vec<String> = sequence_metadata
-        .iter()
-        .map(|meta| {
-            format!(
-                "{}:{}-{}",
-                meta.name,
-                if meta.strand == '+' {
-                    meta.start
-                } else {
-                    (meta.total_length as i32) - meta.start - meta.size
-                },
-                if meta.strand == '+' {
-                    meta.start + meta.size
-                } else {
-                    (meta.total_length as i32) - meta.start
-                }
-            )
-        })
-        .collect();
-
-    // Generate GFA directly from the graph
-    let gfa_output = graph.generate_gfa(&headers, false);
-
-    // Post-process GFA to handle strand information
-    post_process_gfa_for_strands(gfa_output, &sequence_metadata)
+        prepare_poa_graph_and_sequences(impg, results, sequence_index, scoring_params)?;
+    spoa_graph_to_unchoped_gfa(graph, &sequence_metadata)
 }
 
-fn post_process_gfa_for_strands(gfa: String, sequence_metadata: &[SequenceMetadata]) -> String {
+/// Convert an SPOA graph + metadata into an unchopped GFA string.
+///
+/// Pipeline: generate GFA → post-process strands → unchop.
+/// Callers apply gfaffix + sort via normalize_and_sort.
+pub(crate) fn spoa_graph_to_unchoped_gfa(
+    graph: SpoaGraph,
+    sequence_metadata: &[SequenceMetadata],
+) -> io::Result<String> {
+    let headers: Vec<String> = sequence_metadata
+        .iter()
+        .map(|meta| meta.path_name())
+        .collect();
+    let gfa_output = graph.generate_gfa(&headers, false);
+    let gfa_output = post_process_gfa_for_strands(gfa_output, sequence_metadata);
+    unchop_gfa(&gfa_output)
+}
+
+pub fn post_process_gfa_for_strands(gfa: String, sequence_metadata: &[SequenceMetadata]) -> String {
     let mut output = String::new();
 
     // Create a map of sequence names to their strand information
     let strand_map: std::collections::HashMap<String, char> = sequence_metadata
         .iter()
-        .map(|meta| {
-            let header = format!(
-                "{}:{}-{}",
-                meta.name,
-                if meta.strand == '+' {
-                    meta.start
-                } else {
-                    (meta.total_length as i32) - meta.start - meta.size
-                },
-                if meta.strand == '+' {
-                    meta.start + meta.size
-                } else {
-                    (meta.total_length as i32) - meta.start
-                }
-            );
-            (header, meta.strand)
-        })
+        .map(|meta| (meta.path_name(), meta.strand))
         .collect();
 
     // Process each line
@@ -114,7 +215,7 @@ fn post_process_gfa_for_strands(gfa: String, sequence_metadata: &[SequenceMetada
                                 } else if let Some(seg_stripped) = seg.strip_suffix('-') {
                                     format!("{seg_stripped}+")
                                 } else {
-                                    panic!("Missing segment orientation in path: {path_name}");
+                                    seg.to_string()
                                 }
                             })
                             .collect();
@@ -156,6 +257,39 @@ pub fn generate_maf_from_intervals(
     format_maf_from_msa(&msa, &sequence_metadata, None)
 }
 
+/// Find the first and last non-gap columns in an MSA, returning `(left, right)` where
+/// `right` is exclusive. If the MSA is empty or all-gap, returns `(0, msa_len)`.
+fn find_msa_trim_bounds(msa: &[String]) -> (usize, usize) {
+    let msa_len = msa.first().map(|s| s.len()).unwrap_or(0);
+    if msa_len == 0 {
+        return (0, 0);
+    }
+    let mut left = 0usize;
+    let mut right = msa_len;
+
+    'find_left: for i in 0..msa_len {
+        for s in msa {
+            if s.as_bytes()[i] != b'-' {
+                left = i;
+                break 'find_left;
+            }
+        }
+    }
+    'find_right: for i in (0..msa_len).rev() {
+        for s in msa {
+            if s.as_bytes()[i] != b'-' {
+                right = i + 1;
+                break 'find_right;
+            }
+        }
+    }
+    if right < left {
+        (0, msa_len)
+    } else {
+        (left, right)
+    }
+}
+
 fn format_maf_from_msa(
     msa: &[String],
     sequence_metadata: &[SequenceMetadata],
@@ -169,30 +303,7 @@ fn format_maf_from_msa(
         output.push_str(&format!("# {name}\n"));
     }
 
-    // Find trimming positions (remove all-gap columns at start and end)
-    let msa_len = msa.first().map(|s| s.len()).unwrap_or(0);
-    let mut start_trim = 0;
-    let mut end_trim = msa_len;
-
-    // Find first non-gap column
-    'outer: for pos in 0..msa_len {
-        for seq in msa {
-            if seq.chars().nth(pos).unwrap_or('-') != '-' {
-                start_trim = pos;
-                break 'outer;
-            }
-        }
-    }
-
-    // Find last non-gap column
-    'outer2: for pos in (0..msa_len).rev() {
-        for seq in msa {
-            if seq.chars().nth(pos).unwrap_or('-') != '-' {
-                end_trim = pos + 1;
-                break 'outer2;
-            }
-        }
-    }
+    let (start_trim, end_trim) = find_msa_trim_bounds(msa);
 
     // Write alignment block
     output.push('\n'); // blank line before block
@@ -249,32 +360,11 @@ fn format_fasta_alignment_from_msa(
 
     // Determine trimming window (remove all-gap columns at the ends)
     let aln_len = msa.first().map(|s| s.len()).unwrap_or(0);
-    let (mut left, mut right) = (0usize, aln_len);
-
-    if trim_all_gap && aln_len > 0 {
-        // first non-gap column
-        'left: for i in 0..aln_len {
-            for s in msa {
-                if s.as_bytes()[i] != b'-' {
-                    left = i;
-                    break 'left;
-                }
-            }
-        }
-        // last non-gap column (exclusive)
-        'right: for i in (0..aln_len).rev() {
-            for s in msa {
-                if s.as_bytes()[i] != b'-' {
-                    right = i + 1;
-                    break 'right;
-                }
-            }
-        }
-        if right < left {
-            left = 0;
-            right = aln_len;
-        }
-    }
+    let (left, right) = if trim_all_gap && aln_len > 0 {
+        find_msa_trim_bounds(msa)
+    } else {
+        (0, aln_len)
+    };
 
     // Emit aligned FASTA:
     // Header encodes original label + coordinates consistent with MAF logic:
@@ -319,106 +409,86 @@ fn format_fasta_alignment_from_msa(
     out
 }
 
+/// Build a new SPOA graph and alignment engine with the given scoring parameters.
+pub(crate) fn build_spoa_engine(
+    scoring_params: (u8, u8, u8, u8, u8, u8),
+) -> (SpoaGraph, AlignmentEngine) {
+    build_spoa_engine_with_alignment(scoring_params, SpoaAlignmentType::kSW)
+}
+
+/// Default POA scoring: engine graphs, render, similarity, smoothing
+pub const POA_SCORING_DEFAULT: (u8, u8, u8, u8, u8, u8) = (5, 4, 6, 2, 24, 1);
+
+/// The SPOA engine of every impg POA graph (impg graph -e poa and the
+/// interval gfa/maf/fasta-aln/similarity outputs): global, end to end.
+pub(crate) fn poa_spoa_engine(
+    scoring_params: (u8, u8, u8, u8, u8, u8),
+) -> (SpoaGraph, AlignmentEngine) {
+    build_global_spoa_engine(scoring_params)
+}
+
+/// Build a global/end-to-end SPOA graph and alignment engine.
+pub(crate) fn build_global_spoa_engine(
+    scoring_params: (u8, u8, u8, u8, u8, u8),
+) -> (SpoaGraph, AlignmentEngine) {
+    build_spoa_engine_with_alignment(scoring_params, SpoaAlignmentType::kNW)
+}
+
+fn build_spoa_engine_with_alignment(
+    scoring_params: (u8, u8, u8, u8, u8, u8),
+    alignment_type: SpoaAlignmentType,
+) -> (SpoaGraph, AlignmentEngine) {
+    let (match_score, mismatch, gap_open1, gap_extend1, gap_open2, gap_extend2) = scoring_params;
+    let graph = SpoaGraph::new();
+    let engine = AlignmentEngine::new_convex(
+        alignment_type,
+        match_score as i8,
+        -(mismatch as i8),
+        -(gap_open1 as i8),
+        -(gap_extend1 as i8),
+        -(gap_open2 as i8),
+        -(gap_extend2 as i8),
+    );
+    (graph, engine)
+}
+
+/// Add sequences to a SPOA graph via `engine`. Skips empty sequences.
+pub(crate) fn feed_sequences_to_graph(
+    engine: &mut AlignmentEngine,
+    graph: &mut SpoaGraph,
+    sequences: impl Iterator<Item = impl AsRef<str>>,
+) {
+    for seq in sequences {
+        let seq = seq.as_ref();
+        if seq.is_empty() {
+            continue;
+        }
+        let weights = vec![1u32; seq.len()];
+        let (_, alignment) = engine.align(seq, graph);
+        graph.add_alignment_with_weights(alignment, seq, &weights);
+    }
+}
+
 pub fn prepare_poa_graph_and_sequences(
     impg: &impl ImpgIndex,
     results: &[Interval<u32>],
     sequence_index: &UnifiedSequenceIndex,
     scoring_params: (u8, u8, u8, u8, u8, u8),
 ) -> io::Result<(SpoaGraph, Vec<SequenceMetadata>)> {
-    use rayon::prelude::*;
+    let mut processed_sequences = prepare_sequences(impg, results, sequence_index)?;
+    // SPOA benefits from longest-first feeding order
+    processed_sequences.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-    // Create scoring parameters for alignment
-    let (match_score, mismatch, gap_open1, gap_extend1, gap_open2, gap_extend2) = scoring_params;
+    let (mut graph, mut engine) = poa_spoa_engine(scoring_params);
 
-    // Parallelize sequence fetching and processing
-    let mut processed_sequences: Vec<(String, SequenceMetadata)> = results
-        .par_iter()
-        .map(|interval| -> io::Result<(String, SequenceMetadata)> {
-            let seq_name = impg
-                .seq_index()
-                .get_name(interval.metadata)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("Sequence name not found for ID {}", interval.metadata),
-                    )
-                })?;
-
-            // Get total sequence length
-            let total_length = impg
-                .seq_index()
-                .get_len_from_id(interval.metadata)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("Sequence length not found for ID {}", interval.metadata),
-                    )
-                })?;
-
-            // Determine actual start and end based on orientation
-            let (start, end, strand) = if interval.first <= interval.last {
-                (interval.first, interval.last, '+')
-            } else {
-                (interval.last, interval.first, '-')
-            };
-
-            // Fetch the sequence
-            let sequence = sequence_index.fetch_sequence(seq_name, start, end)?;
-
-            // If reverse strand, reverse complement the sequence
-            let sequence = if strand == '-' {
-                reverse_complement(&sequence)
-            } else {
-                sequence
-            };
-
-            let sequence_str = String::from_utf8_lossy(&sequence).to_string();
-            let seq_size = end - start;
-
-            // For MAF format, if strand is "-", start is relative to reverse-complemented sequence
-            let maf_start = if strand == '-' {
-                (total_length as i32) - end
-            } else {
-                start
-            };
-            let metadata = SequenceMetadata {
-                name: seq_name.to_string(),
-                start: maf_start,
-                size: seq_size,
-                strand,
-                total_length,
-            };
-
-            Ok((sequence_str, metadata))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // Sort sequences by length in descending order (longest first)
-    processed_sequences.par_sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-
-    // Create a SPOA graph
-    let mut graph = SpoaGraph::new();
-    // Create an alignment engine with affine gap penalties
-    let mut engine = AlignmentEngine::new_convex(
-        SpoaAlignmentType::kSW, // Local alignment (Smith-Waterman)
-        match_score as i8,      // match score (positive)
-        -(mismatch as i8),      // mismatch penalty (negative)
-        -(gap_open1 as i8),     // gap open penalty (negative)
-        -(gap_extend1 as i8),   // gap extend penalty (negative)
-        -(gap_open2 as i8),     // gap open penalty (negative)
-        -(gap_extend2 as i8),   // gap extend penalty (negative)
+    // Collect metadata and feed sequences to SPOA graph (SPOA is not thread-safe)
+    let sequence_metadata: Vec<SequenceMetadata> =
+        processed_sequences.iter().map(|(_, m)| m.clone()).collect();
+    feed_sequences_to_graph(
+        &mut engine,
+        &mut graph,
+        processed_sequences.iter().map(|(s, _)| s.as_str()),
     );
-
-    // Sequentially add sequences to SPOA graph (SPOA is not thread-safe)
-    let mut sequence_metadata = Vec::with_capacity(processed_sequences.len());
-    for (sequence_str, metadata) in processed_sequences {
-        sequence_metadata.push(metadata);
-
-        // Add to SPOA graph
-        let weights = vec![1u32; sequence_str.len()];
-        let (_, alignment) = engine.align(&sequence_str, &graph);
-        graph.add_alignment_with_weights(alignment, &sequence_str, &weights);
-    }
 
     Ok((graph, sequence_metadata))
 }
@@ -431,7 +501,7 @@ pub fn prepare_sequences(
     use rayon::prelude::*;
 
     // Fetch, strand-normalize, and annotate each interval
-    let mut pairs: Vec<(String, SequenceMetadata)> = results
+    let pairs: Vec<(String, SequenceMetadata)> = results
         .par_iter()
         .map(|interval| -> std::io::Result<(String, SequenceMetadata)> {
             // Resolve sequence name
@@ -490,16 +560,114 @@ pub fn prepare_sequences(
                 size: seq_size,
                 strand,
                 total_length,
+                path_name_override: None,
             };
 
             Ok((sequence_str, meta))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Keep longest-first ordering (matches SPOA feeding order)
-    pairs.par_sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-
     Ok(pairs)
+}
+
+/// Extract a multiple sequence alignment (MSA) from a GFA graph string.
+///
+/// Parses segment (S) and path (P) lines from the GFA. Uses the sorted segment
+/// order as the column order. For each path, outputs the segment sequence at
+/// positions the path visits, or a gap string of equal length where it doesn't.
+///
+/// Returns a vector of (path_name, msa_string) pairs, in the order paths appear
+/// in the GFA.
+pub fn gfa_to_msa(gfa: &str) -> Vec<(String, String)> {
+    use std::collections::HashMap;
+
+    // Parse segments: id -> sequence
+    let mut segments: HashMap<String, String> = HashMap::new();
+    // Ordered list of segment IDs (preserving GFA order for column layout)
+    let mut segment_order: Vec<String> = Vec::new();
+    // Parse paths: name -> vec of (segment_id, orientation)
+    let mut paths: Vec<(String, Vec<(String, char)>)> = Vec::new();
+
+    for line in gfa.lines() {
+        if line.starts_with("S\t") {
+            let fields: Vec<&str> = line.splitn(4, '\t').collect();
+            if fields.len() >= 3 {
+                let id = fields[1].to_string();
+                let seq = fields[2].to_string();
+                if !segments.contains_key(&id) {
+                    segment_order.push(id.clone());
+                }
+                segments.insert(id, seq);
+            }
+        } else if line.starts_with("P\t") {
+            let fields: Vec<&str> = line.splitn(4, '\t').collect();
+            if fields.len() >= 3 {
+                let path_name = fields[1].to_string();
+                let steps: Vec<(String, char)> = fields[2]
+                    .split(',')
+                    .map(|step| {
+                        if let Some(stripped) = step.strip_suffix('+') {
+                            (stripped.to_string(), '+')
+                        } else if let Some(stripped) = step.strip_suffix('-') {
+                            (stripped.to_string(), '-')
+                        } else {
+                            (step.to_string(), '+')
+                        }
+                    })
+                    .collect();
+                paths.push((path_name, steps));
+            }
+        }
+    }
+
+    if segments.is_empty() || paths.is_empty() {
+        return Vec::new();
+    }
+
+    // For each path, build a set of visited segments
+    // Then construct the MSA row
+    let mut result = Vec::with_capacity(paths.len());
+
+    for (path_name, steps) in &paths {
+        // Track which segments this path visits and in what order
+        let mut visited: HashMap<&str, char> = HashMap::new();
+        for (seg_id, orient) in steps {
+            visited.insert(seg_id.as_str(), *orient);
+        }
+
+        let mut msa_row = String::new();
+        for seg_id in &segment_order {
+            let seq = &segments[seg_id];
+            if let Some(&orient) = visited.get(seg_id.as_str()) {
+                if orient == '-' {
+                    // Reverse complement
+                    let rc: String = seq
+                        .bytes()
+                        .rev()
+                        .map(|b| match b {
+                            b'A' | b'a' => 'T',
+                            b'T' | b't' => 'A',
+                            b'C' | b'c' => 'G',
+                            b'G' | b'g' => 'C',
+                            _ => 'N',
+                        })
+                        .collect();
+                    msa_row.push_str(&rc);
+                } else {
+                    msa_row.push_str(seq);
+                }
+            } else {
+                // Gap: same length as segment
+                for _ in 0..seq.len() {
+                    msa_row.push('-');
+                }
+            }
+        }
+
+        result.push((path_name.clone(), msa_row));
+    }
+
+    result
 }
 
 /// Given a raw GFAv1.1 string and a `Write` target, convert it to GFAv1.0:
@@ -654,19 +822,77 @@ fn _convert_and_write_gfa<R: AsRef<str>, W: Write>(raw_gfa: R, writer: &mut W) -
     Ok(())
 }
 
-pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
-    let len = seq.len();
-    let mut result = Vec::with_capacity(len);
-    for &base in seq.iter().rev() {
-        result.push(match base {
-            b'A' | b'a' => b'T',
-            b'T' | b't' => b'A',
-            b'C' | b'c' => b'G',
-            b'G' | b'g' => b'C',
-            b'N' | b'n' => b'N',
-            _ => base,
-        });
+/// Write intervals as FASTA: `name:start-end`, plus `/rc` when a
+/// reverse interval is reverse-complemented; 80 bases per line.
+pub fn write_intervals_fasta(
+    out: &mut dyn Write,
+    impg: &impl ImpgIndex,
+    intervals: &[Interval<u32>],
+    sequence_index: &UnifiedSequenceIndex,
+    reverse_complement_reverse: bool,
+) -> io::Result<()> {
+    use rayon::prelude::*;
+    let records: Vec<(String, Vec<u8>)> = intervals
+        .par_iter()
+        .map(|iv| -> io::Result<(String, Vec<u8>)> {
+            let name = impg.seq_index().get_name(iv.metadata).unwrap();
+            let (start, end, reverse) = if iv.first <= iv.last {
+                (iv.first, iv.last, false)
+            } else {
+                (iv.last, iv.first, true)
+            };
+            let sequence = sequence_index.fetch_sequence(name, start, end)?;
+            Ok(if reverse && reverse_complement_reverse {
+                (
+                    format!("{name}:{start}-{end}/rc"),
+                    reverse_complement(&sequence),
+                )
+            } else {
+                (format!("{name}:{start}-{end}"), sequence)
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    for (header, sequence) in records {
+        crate::fasta::write_wrapped_fasta(out, &header, &sequence)?;
     }
+    Ok(())
+}
+
+/// Uppercase complement of each byte: the IUPAC codes complement to their
+/// pair (R = A/G to Y = C/T), S, W and N to themselves, U (RNA) to A; any
+/// other byte stays. The one complement of the crate.
+const COMPLEMENT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as u8;
+        i += 1;
+    }
+    let pairs = b"ATCGRYKMBVDHSSWWNN";
+    let mut p = 0;
+    while p < pairs.len() {
+        let (a, b) = (pairs[p], pairs[p + 1]);
+        table[a as usize] = b;
+        table[b as usize] = a;
+        table[a.to_ascii_lowercase() as usize] = b;
+        table[b.to_ascii_lowercase() as usize] = a;
+        p += 2;
+    }
+    table[b'U' as usize] = b'A';
+    table[b'u' as usize] = b'A';
+    table
+};
+
+/// Complement one base. R, Y, K, M, B, V, D and H used to stay unchanged, so
+/// the reverse complement of ACGTRYSWKM was MKWSYRACGT instead of KMWSRYACGT.
+#[inline]
+pub(crate) fn complement_base(base: u8) -> u8 {
+    COMPLEMENT[base as usize]
+}
+
+pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(seq.len());
+    result.extend(seq.iter().rev().map(|&base| complement_base(base)));
     result
 }
 
@@ -674,30 +900,135 @@ pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
 ///
 /// This is equivalent to running `gfasort -p Ygs` on the command line.
 /// It produces a well-ordered graph with nodes arranged to minimize path distances.
-pub fn sort_gfa(gfa_content: &str, num_threads: usize) -> io::Result<String> {
-    // Write GFA to temp file (gfasort's load_gfa requires a file path)
-    let temp_gfa = tempfile::Builder::new()
-        .suffix(".gfa")
-        .tempfile()
-        .map_err(|e| io::Error::other(format!("Failed to create temp GFA file: {}", e)))?;
+/// Compact consecutive nodes (unchop) without sorting.
+/// Reduces 1-bp SPOA nodes into longer segments early, shrinking the graph for downstream steps.
+pub(crate) fn unchop_gfa(gfa_content: &str) -> io::Result<String> {
+    let mut graph = load_gfa_from_str(gfa_content)
+        .map_err(|e| io::Error::other(format!("unchop: failed to load GFA: {}", e)))?;
 
-    std::fs::write(temp_gfa.path(), gfa_content)
-        .map_err(|e| io::Error::other(format!("Failed to write temp GFA: {}", e)))?;
-
-    // Load GFA into gfasort's graph structure
-    let mut graph = load_gfa(temp_gfa.path())
-        .map_err(|e| io::Error::other(format!("Failed to load GFA for sorting: {}", e)))?;
-
-    // Skip sorting for trivial graphs (0 or 1 node)
     if graph.nodes.iter().filter(|n| n.is_some()).count() <= 1 {
         return Ok(gfa_content.to_string());
     }
 
-    // Create Ygs parameters from the graph
-    let params = YgsParams::from_graph(&graph, 0, num_threads);
+    unchop_only(&mut graph, 0);
 
-    // Sort the graph using Ygs pipeline (path-guided SGD + grooming + topological sort)
-    ygs_sort(&mut graph, &params);
+    let mut output = Vec::new();
+    graph
+        .write_gfa(&mut output)
+        .map_err(|e| io::Error::other(format!("unchop: failed to write GFA: {}", e)))?;
+    String::from_utf8(output).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unchop: invalid UTF-8 in output: {}", e),
+        )
+    })
+}
+
+/// Apply gfaffix normalization then SGD sort.
+///
+/// Shared final step for all engines. Fails with an error if gfaffix is not
+/// found or exits non-zero — callers must ensure the binary is available.
+pub fn normalize_and_sort(gfa: String, num_threads: usize) -> io::Result<String> {
+    let normalized = run_gfaffix(&gfa, num_threads)?;
+    let normalized = normalize_self_loop_runs(normalized)?;
+    sort_gfa(&normalized, num_threads)
+}
+
+/// Collapse path-local repeat-unit self-loop runs while preserving path
+/// spellings exactly.
+pub fn normalize_self_loop_runs(gfa: String) -> io::Result<String> {
+    let result = crate::gfa_self_loops::normalize_repeat_self_loops(
+        &gfa,
+        &crate::gfa_self_loops::NormalizeSelfLoopsConfig::default(),
+    )?;
+    if result.stats.collapsed_runs > 0
+        || result.stats.input_direct_self_loop_edges != result.stats.output_direct_self_loop_edges
+        || result.stats.input_adjacent_same_step_path_steps
+            != result.stats.output_adjacent_same_step_path_steps
+    {
+        log::info!(
+            "self-loop normalization: direct self-loop edges {} -> {}, adjacent same-step repeats {} -> {}, collapsed {} run(s), created {} segment(s)",
+            result.stats.input_direct_self_loop_edges,
+            result.stats.output_direct_self_loop_edges,
+            result.stats.input_adjacent_same_step_path_steps,
+            result.stats.output_adjacent_same_step_path_steps,
+            result.stats.collapsed_runs,
+            result.stats.created_segments
+        );
+    }
+    Ok(result.gfa)
+}
+
+static DETERMINISTIC_SORT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Run the path SGD of every graph sort on one thread. Multi-threaded
+/// SGD is Hogwild-style, so its layout changes between runs.
+pub fn set_deterministic_sort(on: bool) {
+    DETERMINISTIC_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sort_gfa(gfa_content: &str, num_threads: usize) -> io::Result<String> {
+    sort_gfa_pipeline(gfa_content, "Ygs", num_threads)
+}
+
+pub fn sort_gfa_pipeline(
+    gfa_content: &str,
+    pipeline: &str,
+    num_threads: usize,
+) -> io::Result<String> {
+    let pipeline = pipeline.trim();
+    if pipeline.is_empty() {
+        return Ok(gfa_content.to_string());
+    }
+
+    // Load GFA directly from string (no temp file round-trip)
+    let mut graph = load_gfa_from_str(gfa_content)
+        .map_err(|e| io::Error::other(format!("Failed to load GFA for sorting: {}", e)))?;
+
+    // Skip sorting for trivial graphs (0 or 1 node)
+    let node_count = graph.nodes.iter().filter(|n| n.is_some()).count();
+    if node_count <= 1 {
+        return Ok(gfa_content.to_string());
+    }
+
+    for c in pipeline.chars() {
+        match c {
+            'Y' | 'g' | 's' | 'S' | 'u' => {}
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unsupported gfasort pipeline step '{other}' in '{pipeline}' (expected any of: Y, g, s, S, u)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Create Ygs parameters from the initial graph, matching the gfasort CLI.
+    let sgd_threads = if DETERMINISTIC_SORT.load(std::sync::atomic::Ordering::Relaxed) {
+        1
+    } else {
+        num_threads
+    };
+    let params = YgsParams::from_graph(&graph, 0, sgd_threads);
+    let sgd_params = params.path_sgd.clone();
+
+    if pipeline == "Ygs" {
+        ygs_sort(&mut graph, &params);
+    } else {
+        for c in pipeline.chars() {
+            match c {
+                'Y' => sgd_sort_only(&mut graph, sgd_params.clone(), 0),
+                'g' => groom_only(&mut graph, 0),
+                's' => topological_sort_only(&mut graph, 0),
+                'S' => priority_topological_sort_only(&mut graph, 0),
+                'u' => unchop_only(&mut graph, 0),
+                _ => unreachable!("gfasort pipeline was validated"),
+            }
+        }
+    }
 
     // Write sorted GFA to string
     let mut sorted_output = Vec::new();
@@ -713,203 +1044,280 @@ pub fn sort_gfa(gfa_content: &str, num_threads: usize) -> io::Result<String> {
     })
 }
 
-/// Configuration for seqwish-based GFA generation
-pub struct SeqwishConfig {
-    /// Number of threads for parallel processing
-    pub num_threads: usize,
-    /// K-mer frequency multiplier (frequency = num_sequences * multiplier)
-    pub frequency_multiplier: usize,
-    /// Minimum alignment length for FastGA
-    pub min_alignment_length: u64,
-    /// Optional temp directory for intermediate files
-    pub temp_dir: Option<String>,
+pub fn sort_gfa_yg(gfa_content: &str, num_threads: usize) -> io::Result<String> {
+    sort_gfa_pipeline(gfa_content, "Yg", num_threads)
 }
 
-impl Default for SeqwishConfig {
-    fn default() -> Self {
-        SeqwishConfig {
-            num_threads: 4,
-            frequency_multiplier: 10,
-            min_alignment_length: 100,
-            temp_dir: None,
-        }
+/// Private install directory next to the running executable:
+/// `<exe_dir>/../libexec/<exe_stem>/`.
+///
+/// Package managers use this to keep bundled binaries out of `bin/`, where
+/// they would overwrite the separately packaged versions.
+pub fn libexec_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe
+        .parent()?
+        .parent()?
+        .join("libexec")
+        .join(exe.file_stem()?);
+    if dir.is_dir() {
+        Some(dir)
+    } else {
+        None
     }
 }
 
-/// Generate GFA from intervals using sweepga+seqwish (variation graph induction)
+/// Run gfaffix graph normalization on a GFA string.
 ///
-/// This produces a proper variation graph where shared sequence is collapsed into
-/// single nodes, unlike POA which creates a partial order alignment graph.
-pub fn generate_gfa_seqwish_from_intervals(
+/// Searches for the `gfaffix` binary next to the current executable (so it
+/// works when both are built together in `target/release/`), then in
+/// `<exe_dir>/../libexec/<exe_stem>/` for packaged installs.
+/// The system PATH is intentionally NOT searched to avoid version mismatches.
+/// Returns an error if the binary is not found or fails.
+pub fn run_gfaffix(gfa_content: &str, _num_threads: usize) -> io::Result<String> {
+    use std::process::Command;
+
+    // Resolve binary: sibling of current exe (e.g. target/release/gfaffix),
+    // then the private install directory used by packagers.
+    // The system PATH is intentionally NOT searched to avoid version mismatches.
+    let gfaffix_bin = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("gfaffix"))
+        .filter(|p| p.exists())
+        .or_else(|| libexec_dir().map(|d| d.join("gfaffix")).filter(|p| p.exists()))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "gfaffix binary not found next to the impg executable, nor in \
+                 ../libexec/impg/. It should have been built as a workspace member. \
+                 Try rebuilding with `cargo build --release`.",
+            )
+        })?;
+
+    // Write input GFA to temp file
+    let input_file = tempfile::Builder::new()
+        .suffix(".gfa")
+        .tempfile()
+        .map_err(|e| io::Error::other(format!("gfaffix: failed to create temp input: {}", e)))?;
+    std::fs::write(input_file.path(), gfa_content.as_bytes())
+        .map_err(|e| io::Error::other(format!("gfaffix: failed to write temp input: {}", e)))?;
+
+    // Output GFA temp file
+    let output_file = tempfile::Builder::new()
+        .suffix(".gfa")
+        .tempfile()
+        .map_err(|e| io::Error::other(format!("gfaffix: failed to create temp output: {}", e)))?;
+
+    // Run gfaffix
+    let status = Command::new(&gfaffix_bin)
+        .arg(input_file.path())
+        .arg("-o")
+        .arg(output_file.path())
+        .status()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("gfaffix failed to start: {}", e),
+            )
+        })?;
+
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "gfaffix exited with non-zero status: {:?}",
+            status.code()
+        )));
+    }
+
+    std::fs::read_to_string(output_file.path())
+        .map_err(|e| io::Error::other(format!("gfaffix: failed to read output: {}", e)))
+}
+
+/// Generate a variation graph from intervals using sweepga+seqwish (graph induction
+/// via transitive closure). The resulting graph is raw (unsmoothed).
+///
+/// Delegates to `commands::graph::build_graph()` so that query and graph
+/// subcommands use exactly the same alignment, filtering, and graph-building
+/// pipeline.
+/// Write the sequences of `results` to a temp FASTA named by path name.
+/// None when there is nothing to write.
+pub fn intervals_to_temp_fasta(
     impg: &impl ImpgIndex,
     results: &[Interval<u32>],
     sequence_index: &UnifiedSequenceIndex,
-    config: &SeqwishConfig,
-) -> io::Result<String> {
-    // Temp directory is now controlled by the caller via TMPDIR environment variable
-    // or seqwish::tempfile::set_dir(). Default is system temp (/tmp).
-    // For better I/O performance, callers can set --temp-dir /dev/shm
-
-    if results.is_empty() {
-        return Ok(String::from("H\tVN:Z:1.0\n"));
-    }
-
-    // 1) Extract sequences from intervals
+) -> io::Result<Option<tempfile::NamedTempFile>> {
     let sequences = prepare_sequences(impg, results, sequence_index)?;
+    sequences_to_temp_fasta(&sequences)
+}
 
+/// Write already-prepared sequences to a temp FASTA named by path name.
+/// None when there is nothing to write.
+pub fn sequences_to_temp_fasta(
+    sequences: &[(String, SequenceMetadata)],
+) -> io::Result<Option<tempfile::NamedTempFile>> {
     if sequences.is_empty() {
-        return Ok(String::from("H\tVN:Z:1.0\n"));
+        return Ok(None);
     }
-
-    let num_sequences = sequences.len();
-    let kmer_frequency = num_sequences * config.frequency_multiplier;
-
-    // 2) Write sequences to a temp FASTA file
     let combined_fasta = tempfile::Builder::new()
         .suffix(".fa")
         .tempfile()
         .map_err(|e| io::Error::other(format!("Failed to create temp file: {}", e)))?;
-
     {
         let mut writer = BufWriter::new(&combined_fasta);
-        for (seq, meta) in &sequences {
-            // Use a unique name for each sequence that includes coordinates
-            let header = format!(
-                ">{}:{}-{}({})",
-                meta.name,
-                meta.start,
-                meta.start + meta.size,
-                meta.strand
-            );
-            writeln!(writer, "{}", header)?;
+        for (seq, meta) in sequences {
+            writeln!(writer, ">{}", meta.path_name())?;
             writeln!(writer, "{}", seq)?;
         }
         writer.flush()?;
     }
+    Ok(Some(combined_fasta))
+}
 
-    // 3) Run sweepga/FastGA alignment
-    let fastga = FastGAIntegration::new(
-        Some(kmer_frequency),
-        config.num_threads,
-        config.min_alignment_length,
-        config.temp_dir.clone(),
-    );
+/// Collect the metadata of prepared sequences, for strand post-processing.
+pub fn sequence_metadata(sequences: &[(String, SequenceMetadata)]) -> Vec<SequenceMetadata> {
+    sequences.iter().map(|(_, meta)| meta.clone()).collect()
+}
 
-    let paf_temp = fastga
-        .align_to_temp_paf(combined_fasta.path(), combined_fasta.path())
-        .map_err(|e| io::Error::other(format!("FastGA alignment failed: {}", e)))?;
+/// UTF-8 path of a temp file, for the FASTA-path graph builders.
+pub fn temp_path_string(file: &tempfile::NamedTempFile) -> io::Result<String> {
+    file.path()
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| io::Error::other("Temp FASTA path is not valid UTF-8"))
+}
 
-    // 4) Build seqwish sequence index
-    let mut seqidx = SeqIndex::new();
-    seqidx
-        .build_index(combined_fasta.path().to_str().unwrap())
-        .map_err(io::Error::other)?;
-    let seqidx = Arc::new(seqidx);
-
-    // 5) Index alignments into interval tree (in-memory for small datasets)
-    let _aln_iitree_idx = seqwish::tempfile::create("seqwish-", ".sqa")?;
-    let mut aln_iitree_obj = AdaptiveTree::new_memory()?;
-    aln_iitree_obj.open_writer()?;
-    let aln_iitree = Arc::new(Mutex::new(aln_iitree_obj));
-
-    unpack_paf_alignments(
-        paf_temp.path().to_str().unwrap(),
-        Arc::clone(&aln_iitree),
-        Arc::clone(&seqidx),
-        0,   // min_match_len
-        0.0, // sparse_factor
-        config.num_threads,
-    )?;
-
-    aln_iitree.lock().unwrap().index()?;
-
-    // Unwrap Mutex - alignment tree is read-only during graph construction
-    let aln_iitree_readonly = Arc::new(
-        Arc::try_unwrap(aln_iitree)
-            .map_err(|_| io::Error::other("Failed to unwrap alignment tree Arc"))?
-            .into_inner()
-            .unwrap(),
-    );
-
-    // 6) Compute transitive closures
-    let seq_v_file = seqwish::tempfile::create("seqwish-", ".sqs")?;
-    let _node_iitree_idx = seqwish::tempfile::create("seqwish-", ".sqn")?;
-    let _path_iitree_idx = seqwish::tempfile::create("seqwish-", ".sqp")?;
-
-    let mut node_iitree_obj = AdaptiveTree::new_memory()?;
-    node_iitree_obj.open_writer()?;
-    let node_iitree = Arc::new(RwLock::new(node_iitree_obj));
-
-    let mut path_iitree_obj = AdaptiveTree::new_memory()?;
-    path_iitree_obj.open_writer()?;
-    let path_iitree = Arc::new(RwLock::new(path_iitree_obj));
-
-    let graph_length = compute_transitive_closures(
-        Arc::clone(&seqidx),
-        Arc::clone(&aln_iitree_readonly),
-        seq_v_file.to_str().unwrap(),
-        Arc::clone(&node_iitree),
-        Arc::clone(&path_iitree),
-        0,         // repeat_max
-        0,         // min_repeat_dist
-        1_000_000, // transclose_batch
-        false,     // show_progress
-        config.num_threads,
-    )?;
-
-    // 7) Compact nodes
-    let mut seq_id_bv = BitVec::<u64, Lsb0>::repeat(false, graph_length + 1);
-
-    compact_nodes(
-        Arc::clone(&seqidx),
-        graph_length,
-        Arc::clone(&node_iitree),
-        Arc::clone(&path_iitree),
-        &mut seq_id_bv,
-        config.num_threads,
-    )?;
-
-    // Build rank/select structure
-    let seq_id_cbv =
-        RankSelectBitVector::from_bitvec(&seq_id_bv.iter().by_vals().collect::<Vec<bool>>());
-    drop(seq_id_bv);
-
-    // 8) Derive links between nodes
-    let link_set = derive_links(
-        Arc::clone(&seqidx),
-        Arc::clone(&node_iitree),
-        Arc::clone(&path_iitree),
-        &seq_id_cbv,
-        config.num_threads,
-    )?;
-
-    // 9) Emit GFA output to string
+pub fn generate_gfa_seqwish_from_intervals(
+    impg: &impl ImpgIndex,
+    results: &[Interval<u32>],
+    sequence_index: &UnifiedSequenceIndex,
+    config: &crate::commands::graph::GraphBuildConfig,
+) -> io::Result<String> {
+    let sequences = prepare_sequences(impg, results, sequence_index)?;
+    let Some(combined_fasta) = sequences_to_temp_fasta(&sequences)? else {
+        return Ok(String::from("H\tVN:Z:1.0\n"));
+    };
+    // Same pipeline as `graph --gfa-engine seqwish`
     let mut gfa_output = Vec::new();
-    {
-        let mut writer = BufWriter::new(&mut gfa_output);
-        emit_gfa(
-            &mut writer,
-            graph_length,
-            seq_v_file.to_str().unwrap(),
-            Arc::clone(&node_iitree),
-            Arc::clone(&path_iitree),
-            &seq_id_cbv,
-            Arc::clone(&seqidx),
-            link_set.links(),
-            config.num_threads,
-        )?;
-    }
-
-    let gfa_string = String::from_utf8(gfa_output).map_err(|e| {
+    crate::commands::graph::build_graph(
+        &[temp_path_string(&combined_fasta)?],
+        &mut gfa_output,
+        config,
+    )?;
+    let gfa = String::from_utf8(gfa_output).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Invalid UTF-8 in GFA: {}", e),
         )
     })?;
+    // `prepare_sequences` reverse-complements `-` intervals, so their steps must
+    // be emitted in reverse order with flipped orientations.
+    Ok(post_process_gfa_for_strands(
+        gfa,
+        &sequence_metadata(&sequences),
+    ))
+}
 
-    // Clean up seqwish temp files before returning
-    seqwish::tempfile::cleanup();
+#[cfg(test)]
+mod tests {
 
-    // Sort the GFA using gfasort's Ygs pipeline (path-guided SGD + grooming + topological sort)
-    sort_gfa(&gfa_string, config.num_threads)
+    #[test]
+    fn reverse_complement_maps_iupac_codes_to_their_pairs() {
+        assert_eq!(reverse_complement(b"ACGTRYSWKM"), b"KMWSRYACGT".to_vec());
+        assert_eq!(reverse_complement(b"BDHVN"), b"NBDHV".to_vec());
+        assert_eq!(reverse_complement(b"acgtry-"), b"-RYACGT".to_vec());
+        assert_eq!(reverse_complement(b"Uu"), b"AA".to_vec());
+    }
+
+    use super::*;
+
+    #[test]
+    fn test_gfa_to_msa_basic() {
+        let gfa = "\
+H\tVN:Z:1.0
+S\t1\tACGT
+S\t2\tTG
+S\t3\tAATT
+P\tseq1:0-10\t1+,2+,3+\t*
+P\tseq2:0-8\t1+,3+\t*
+";
+        let msa = gfa_to_msa(gfa);
+        assert_eq!(msa.len(), 2);
+        assert_eq!(msa[0].0, "seq1:0-10");
+        assert_eq!(msa[0].1, "ACGTTGAATT");
+        assert_eq!(msa[1].0, "seq2:0-8");
+        assert_eq!(msa[1].1, "ACGT--AATT");
+    }
+
+    #[test]
+    fn test_gfa_to_msa_empty() {
+        let gfa = "H\tVN:Z:1.0\n";
+        let msa = gfa_to_msa(gfa);
+        assert!(msa.is_empty());
+    }
+
+    #[test]
+    fn global_spoa_engine_penalizes_unaligned_ends() {
+        let scoring = (1, 4, 6, 2, 26, 1);
+        let first = "AAAACCCC";
+        let second = "CCCCGGGG";
+
+        let (mut local_graph, mut local_engine) = build_spoa_engine(scoring);
+        let (_, local_alignment) = local_engine.align(first, &local_graph);
+        local_graph.add_alignment(local_alignment, first);
+        let (local_score, _) = local_engine.align(second, &local_graph);
+
+        let (mut global_graph, mut global_engine) = build_global_spoa_engine(scoring);
+        let (_, global_alignment) = global_engine.align(first, &global_graph);
+        global_graph.add_alignment(global_alignment, first);
+        let (global_score, _) = global_engine.align(second, &global_graph);
+
+        assert!(
+            global_score < local_score,
+            "global alignment should penalize terminal sequence absent from the graph"
+        );
+    }
+
+    #[test]
+    fn terminal_n_clip_span_keeps_sequence_unchanged_without_policy() {
+        let seq = b"NNNNACGTNNNN";
+        assert_eq!(terminal_n_clip_span(seq, usize::MAX), Some((0, seq.len())));
+    }
+
+    #[test]
+    fn terminal_n_clip_span_clips_prefix_at_threshold() {
+        assert_eq!(terminal_n_clip_span(b"NNNACGT", 3), Some((3, 7)));
+    }
+
+    #[test]
+    fn terminal_n_clip_span_clips_suffix_at_threshold() {
+        assert_eq!(terminal_n_clip_span(b"ACGTNNN", 3), Some((0, 4)));
+    }
+
+    #[test]
+    fn terminal_n_clip_span_preserves_internal_n_run() {
+        assert_eq!(terminal_n_clip_span(b"ACNNNNGT", 3), Some((0, 8)));
+    }
+
+    #[test]
+    fn terminal_n_clip_span_preserves_short_terminal_runs() {
+        assert_eq!(terminal_n_clip_span(b"NNACGTNN", 3), Some((0, 8)));
+    }
+
+    #[test]
+    fn terminal_n_clip_span_clips_both_ends() {
+        assert_eq!(terminal_n_clip_span(b"NNNACGTNNNN", 3), Some((3, 7)));
+    }
+
+    #[test]
+    fn test_gfa_to_msa_reverse_orient_asymmetric() {
+        let gfa = "\
+H\tVN:Z:1.0
+S\t1\tACG
+P\tseq1:0-3\t1+\t*
+P\tseq2:0-3\t1-\t*
+";
+        let msa = gfa_to_msa(gfa);
+        assert_eq!(msa.len(), 2);
+        assert_eq!(msa[0].1, "ACG"); // forward
+        assert_eq!(msa[1].1, "CGT"); // reverse complement of ACG
+    }
 }

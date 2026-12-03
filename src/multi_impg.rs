@@ -5,19 +5,22 @@
 //! presenting a unified view while internally managing ID translation.
 
 use crate::forest_map::ForestMap;
-use crate::impg::{AdjustedInterval, CigarOp, Impg, QueryMetadata, SortedRanges};
-use crate::impg_index::{ImpgIndex, RawAlignmentInterval};
+use crate::impg::{
+    compact_sorted_ranges, compose_orientation, edge_key, make_self_interval, read_index_header,
+    AdjustedInterval, CigarOp, EdgeKey, Impg, QueryMetadata, QueueRangeItem, SortedRanges,
+};
+use crate::impg_index::{push_raw_alignments, ImpgIndex, RawAlignmentInterval};
 use crate::seqidx::SequenceIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::SubsetFilter;
-use coitrees::{BasicCOITree, Interval, IntervalTree};
+use coitrees::{BasicCOITree, Interval};
 use log::{debug, info, warn};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
@@ -99,8 +102,6 @@ struct IndexHeader {
     seq_index: SequenceIndex,
     /// Forest map from this file
     forest_map: ForestMap,
-    /// Whether this index is bidirectional (V2 format)
-    is_bidirectional: bool,
 }
 
 /// Multi-file IMPG index.
@@ -132,14 +133,8 @@ pub struct MultiImpg {
 
     /// Lazily-loaded sub-indices (only loaded when tree data is needed)
     sub_indices: RwLock<Vec<Option<Arc<Impg>>>>,
-
-    /// Whether all indices are bidirectional (V2 format)
-    /// True only if ALL sub-indices are V2 format
-    is_bidirectional: bool,
-
-    /// Whether tree caching is enabled for sub-indices.
-    /// Propagated to newly lazy-loaded sub-indices.
-    tree_cache_enabled: std::sync::atomic::AtomicBool,
+    /// Tree cache shared by all sub-indices
+    tree_cache: Arc<RwLock<crate::impg::TreeCache>>,
 }
 
 impl MultiImpg {
@@ -156,8 +151,9 @@ impl MultiImpg {
         // Load headers in parallel
         let headers: Vec<IndexHeader> = index_paths
             .par_iter()
-            .map(|path| {
-                Self::load_header(path).map_err(|e| {
+            .zip(alignment_files.par_iter())
+            .map(|(path, alignment_file)| {
+                Self::load_header(path, alignment_file).map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("Failed to load header from {:?}: {}", path, e),
@@ -170,19 +166,26 @@ impl MultiImpg {
         let mut unified_seq_index = SequenceIndex::new();
         let mut local_to_unified: Vec<Vec<u32>> = Vec::with_capacity(num_indices);
 
-        for header in &headers {
+        for (header, path) in headers.iter().zip(index_paths) {
             // Pre-allocate Vec with capacity for all local IDs
             let mut l2u = Vec::with_capacity(header.seq_index.len());
 
             for local_id in 0..header.seq_index.len() as u32 {
-                if let Some(name) = header.seq_index.get_name(local_id) {
-                    let len = header.seq_index.get_len_from_id(local_id);
-                    let unified_id = unified_seq_index.get_or_insert_id(name, len);
-                    l2u.push(unified_id);
-                } else {
-                    // Should not happen for valid indices, but handle gracefully
-                    l2u.push(u32::MAX);
-                }
+                let invalid = |msg: String| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{path:?}: {msg}"))
+                };
+                let name = header
+                    .seq_index
+                    .get_name(local_id)
+                    .ok_or_else(|| invalid(format!("no name for sequence id {local_id}")))?;
+                let len = header
+                    .seq_index
+                    .get_len_from_id(local_id)
+                    .ok_or_else(|| invalid(format!("sequence '{name}' has no length")))?;
+                let unified_id = unified_seq_index
+                    .get_or_insert_id_checked(name, len)
+                    .map_err(|e| invalid(format!("disagrees with an earlier index: {e}")))?;
+                l2u.push(unified_id);
             }
 
             local_to_unified.push(l2u);
@@ -208,21 +211,10 @@ impl MultiImpg {
             }
         }
 
-        // Check if all indices are bidirectional
-        let all_bidirectional = headers.iter().all(|h| h.is_bidirectional);
-        if !all_bidirectional {
-            let v1_count = headers.iter().filter(|h| !h.is_bidirectional).count();
-            warn!(
-                "{} of {} indices are V1 (unidirectional). Rebuild with default settings for full bidirectional support.",
-                v1_count, num_indices
-            );
-        }
-
         info!(
-            "Built unified index with {} sequences and {} targets (bidirectional: {})",
+            "Built unified index with {} sequences and {} targets",
             unified_seq_index.len(),
-            unified_forest_map.len(),
-            all_bidirectional
+            unified_forest_map.len()
         );
 
         Ok(Self {
@@ -233,8 +225,9 @@ impl MultiImpg {
             sequence_files: sequence_files.map(|s| s.to_vec()).unwrap_or_default(),
             local_to_unified,
             sub_indices: RwLock::new(vec![None; num_indices]),
-            is_bidirectional: all_bidirectional,
-            tree_cache_enabled: std::sync::atomic::AtomicBool::new(true),
+            tree_cache: Arc::new(RwLock::new(crate::impg::TreeCache::bounded(
+                crate::impg::default_tree_cache_bytes(),
+            ))),
         })
     }
 
@@ -243,13 +236,40 @@ impl MultiImpg {
     /// Auto-detects cache file as `{list_file}.multi_impg` and validates
     /// staleness before using. If cache is stale or missing, builds from
     /// scratch and saves a new cache.
+    fn resolve_cache_path(alignment_files: &[String], list_file: &Path) -> PathBuf {
+        let list_str = list_file.to_string_lossy();
+        if list_str.starts_with("/proc/") || list_str.starts_with("/dev/fd/") {
+            // Process substitution: derive deterministic cache path from alignment file paths
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            for f in alignment_files {
+                f.hash(&mut hasher);
+            }
+            let hash = hasher.finish();
+            let dir = alignment_files
+                .first()
+                .and_then(|f| Path::new(f).parent())
+                .unwrap_or(Path::new("."));
+            let cache_file = dir.join(format!("impg_cache_{:016x}.multi_impg", hash));
+            debug!(
+                "Alignment list is a process substitution ({}), using deterministic cache: {}",
+                list_str,
+                cache_file.display()
+            );
+            cache_file
+        } else {
+            list_file.with_extension("multi_impg")
+        }
+    }
+
     pub fn load_with_cache(
         index_paths: &[PathBuf],
         alignment_files: &[String],
         sequence_files: Option<&[String]>,
         list_file: &Path,
     ) -> std::io::Result<Self> {
-        let cache_path = list_file.with_extension("multi_impg");
+        let cache_path = Self::resolve_cache_path(alignment_files, list_file);
 
         // Try to load from cache
         if cache_path.exists() {
@@ -313,9 +333,6 @@ impl MultiImpg {
             forest_map.len()
         );
 
-        // Note: When loading from cache, we assume bidirectional=true since
-        // caches are only created for new-format indices. If users have
-        // V1 indices, the cache will be invalidated and rebuilt.
         Ok(Self {
             seq_index: cache.unified_seq_index,
             forest_map,
@@ -324,8 +341,9 @@ impl MultiImpg {
             sequence_files: sequence_files.map(|s| s.to_vec()).unwrap_or_default(),
             local_to_unified: cache.local_to_unified,
             sub_indices: RwLock::new(vec![None; num_indices]),
-            is_bidirectional: true,
-            tree_cache_enabled: std::sync::atomic::AtomicBool::new(true),
+            tree_cache: Arc::new(RwLock::new(crate::impg::TreeCache::bounded(
+                crate::impg::default_tree_cache_bytes(),
+            ))),
         })
     }
 
@@ -377,54 +395,25 @@ impl MultiImpg {
     }
 
     /// Load only the header (seq_index + forest_map) from a single index file.
-    fn load_header(path: &Path) -> std::io::Result<IndexHeader> {
-        const MAGIC_V1: &[u8] = b"IMPGIDX1";
-        const MAGIC_V2: &[u8] = b"IMPGIDX2";
-
+    fn load_header(path: &Path, alignment_file: &str) -> std::io::Result<IndexHeader> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-
-        // Read and verify magic bytes (support both V1 and V2)
-        let mut magic_buf = [0u8; 8];
-        reader.read_exact(&mut magic_buf)?;
-        if magic_buf != MAGIC_V1 && magic_buf != MAGIC_V2 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Invalid magic bytes in {:?}", path),
-            ));
-        }
-
-        // Read forest map offset
-        let mut offset_buf = [0u8; 8];
-        reader.read_exact(&mut offset_buf)?;
-        let forest_map_offset = u64::from_le_bytes(offset_buf);
-
-        // Read sequence index
-        let seq_index: SequenceIndex =
-            bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())
-                .map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Failed to load sequence index: {e}"),
-                    )
-                })?;
-
-        // Seek to forest map and read it
-        reader.seek(SeekFrom::Start(forest_map_offset))?;
-        let forest_map: ForestMap =
-            bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())
-                .map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Failed to load forest map: {e}"),
-                    )
-                })?;
-
-        let is_bidirectional = magic_buf == MAGIC_V2;
+        let header = read_index_header(
+            &mut reader,
+            std::slice::from_ref(&alignment_file.to_string()),
+            &path.to_string_lossy(),
+            false,
+        )?;
         Ok(IndexHeader {
-            seq_index,
-            forest_map,
-            is_bidirectional,
+            seq_index: header.seq_index,
+            forest_map: header.forest_map,
+        })
+    }
+
+    /// A loaded sub-index: a missing sub-index would drop homologs from the output.
+    fn sub_index(&self, index_idx: usize) -> Arc<Impg> {
+        self.get_sub_index(index_idx).unwrap_or_else(|e| {
+            panic!("Failed to load sub-index {:?}: {e}", self.index_paths[index_idx])
         })
     }
 
@@ -455,13 +444,12 @@ impl MultiImpg {
             path.to_string_lossy().to_string(),
             seq_files,
         )?;
+        // One cache for all sub-indices, not one budget per file
+        let mut impg = impg;
+        impg.share_tree_cache(Arc::clone(&self.tree_cache), index_idx as u32);
         let impg = Arc::new(impg);
 
-        // Propagate tree cache setting to the newly loaded sub-index
-        let cache_enabled = self.tree_cache_enabled.load(std::sync::atomic::Ordering::Relaxed);
-        impg.set_tree_cache_enabled(cache_enabled);
-
-        // Store in sub-index cache
+        // Store in cache
         {
             let mut indices = self.sub_indices.write().unwrap();
             indices[index_idx] = Some(Arc::clone(&impg));
@@ -526,20 +514,15 @@ impl MultiImpg {
             }
         };
 
-        // Query all relevant sub-indices in parallel
-        let results: Vec<Vec<AdjustedInterval>> = locations
+        // Query all relevant sub-indices in parallel: every overlapping entry,
+        // with its projection (None when it projects to nothing), its edge key
+        // in unified ids and its sub-index
+        let tagged: Vec<(Option<AdjustedInterval>, EdgeKey, usize, QueryMetadata, u32)> = locations
             .par_iter()
-            .filter_map(|loc| {
-                let impg = match self.get_sub_index(loc.index_idx) {
-                    Ok(i) => i,
-                    Err(e) => {
-                        warn!("Failed to load sub-index {}: {}", loc.index_idx, e);
-                        return None;
-                    }
-                };
-
-                // Query using local target ID
-                let local_results = impg.query(
+            .map(|loc| {
+                let mut tagged = Vec::new();
+                let l2u = &self.local_to_unified[loc.index_idx];
+                self.sub_index(loc.index_idx).query_each(
                     loc.local_target_id,
                     range_start,
                     range_end,
@@ -547,58 +530,67 @@ impl MultiImpg {
                     min_gap_compressed_identity,
                     sequence_index,
                     approximate_mode,
+                    |result, metadata| {
+                        let result = result.and_then(|r| self.translate_to_unified(r, loc.index_idx));
+                        let mut key = edge_key(metadata);
+                        key.0 = l2u[key.0 as usize];
+                        tagged.push((result, key, loc.index_idx, metadata.clone(), loc.local_target_id));
+                    },
                 );
-
-                // Translate results to unified IDs
-                let unified_results: Vec<AdjustedInterval> = local_results
-                    .into_iter()
-                    .filter_map(|r| self.translate_to_unified(r, loc.index_idx))
-                    .collect();
-
-                Some(unified_results)
+                tagged
             })
+            .flatten()
             .collect();
 
-        // Merge all results, but only include ONE self-interval
-        let mut final_results = Vec::new();
-        let mut seen_self = false;
-
-        for result_set in results {
-            for result in result_set {
-                // Check if this is a self-interval (query == target == input)
-                let is_self = result.0.metadata == unified_target_id
-                    && result.2.metadata == unified_target_id
-                    && result.0.first == range_start
-                    && result.0.last == range_end;
-
-                if is_self {
-                    if !seen_self {
-                        final_results.push(result);
-                        seen_self = true;
-                    }
-                    // Skip duplicate self-intervals
-                } else {
-                    final_results.push(result);
-                }
+        // An edge reached from two sub-indices (a reciprocal pair split across
+        // two files, or one record in two files): keep the entry with the
+        // lowest rank, as one index does when it builds its trees. The rank
+        // covers the entries that project to nothing too: choosing among the
+        // projections only found a homolog that one index does not.
+        let mut by_edge: FxHashMap<EdgeKey, Vec<usize>> = FxHashMap::default();
+        for (i, (_, key, _, _, _)) in tagged.iter().enumerate() {
+            by_edge.entry(*key).or_default().push(i);
+        }
+        let mut keep = vec![true; tagged.len()];
+        for entries in by_edge.values().filter(|entries| entries.len() > 1) {
+            let ranks: Vec<_> = entries
+                .iter()
+                .map(|&i| {
+                    let (_, _, index_idx, metadata, tree_id) = &tagged[i];
+                    self.sub_index(*index_idx)
+                        .collision_rank(metadata, *tree_id)
+                        .unwrap_or_else(|e| panic!("Failed to rank an alignment entry: {e}"))
+                })
+                .collect();
+            let best = (0..entries.len()).min_by(|&a, &b| ranks[a].cmp(&ranks[b])).unwrap();
+            for (j, &i) in entries.iter().enumerate() {
+                keep[i] = j == best;
             }
         }
-
-        // If we never saw a self-interval, add one
-        if !seen_self {
-            final_results.insert(
-                0,
-                self.make_self_interval(unified_target_id, range_start, range_end, store_cigar),
-            );
-        }
+        let mut final_results = vec![self.make_self_interval(
+            unified_target_id,
+            range_start,
+            range_end,
+            store_cigar,
+        )];
+        final_results.extend(
+            tagged
+                .into_iter()
+                .zip(keep)
+                .filter_map(|((result, _, _, _, _), keep)| result.filter(|_| keep)),
+        );
 
         // Sort results for deterministic ordering (excluding the self-interval which should stay first)
         // Sort by: query_id, query_start, query_end, target_start, target_end
         if final_results.len() > 1 {
             let self_interval = final_results.remove(0);
+            // The CIGAR breaks ties, so two records with the same endpoints
+            // print in the same order whatever the file order
             final_results.sort_by(|a, b| {
                 let a_key = (a.0.metadata, a.0.first, a.0.last, a.2.first, a.2.last);
                 let b_key = (b.0.metadata, b.0.first, b.0.last, b.2.first, b.2.last);
-                a_key.cmp(&b_key)
+                let ops = |c: &[CigarOp]| c.iter().map(|op| (op.len(), op.op())).collect::<Vec<_>>();
+                a_key.cmp(&b_key).then_with(|| ops(&a.1).cmp(&ops(&b.1)))
             });
             final_results.insert(0, self_interval);
         }
@@ -614,23 +606,7 @@ impl MultiImpg {
         range_end: i32,
         store_cigar: bool,
     ) -> AdjustedInterval {
-        (
-            Interval {
-                first: range_start,
-                last: range_end,
-                metadata: target_id,
-            },
-            if store_cigar {
-                vec![CigarOp::new(range_end - range_start, '=')]
-            } else {
-                Vec::new()
-            },
-            Interval {
-                first: range_start,
-                last: range_end,
-                metadata: target_id,
-            },
-        )
+        make_self_interval(target_id, range_start, range_end, store_cigar)
     }
 }
 
@@ -648,8 +624,8 @@ impl ImpgIndex for MultiImpg {
         min_gap_compressed_identity: Option<f64>,
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
-    ) -> Vec<AdjustedInterval> {
-        self.query_all_indices(
+    ) -> io::Result<Vec<AdjustedInterval>> {
+        Ok(self.query_all_indices(
             target_id,
             range_start,
             range_end,
@@ -657,7 +633,7 @@ impl ImpgIndex for MultiImpg {
             min_gap_compressed_identity,
             sequence_index,
             approximate_mode,
-        )
+        ))
     }
 
     fn query_with_cache(
@@ -669,7 +645,8 @@ impl ImpgIndex for MultiImpg {
         min_gap_compressed_identity: Option<f64>,
         sequence_index: Option<&UnifiedSequenceIndex>,
         _cigar_cache: &FxHashMap<(u32, u64), Vec<CigarOp>>,
-    ) -> Vec<AdjustedInterval> {
+        approximate_mode: bool,
+    ) -> io::Result<Vec<AdjustedInterval>> {
         // For MultiImpg, we don't use the shared cache since each sub-index
         // has its own file offsets. Just do a normal query.
         self.query(
@@ -679,7 +656,7 @@ impl ImpgIndex for MultiImpg {
             store_cigar,
             min_gap_compressed_identity,
             sequence_index,
-            false, // approximate_mode
+            approximate_mode,
         )
     }
 
@@ -711,9 +688,10 @@ impl ImpgIndex for MultiImpg {
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
         subset_filter: Option<&SubsetFilter>,
-    ) -> Vec<AdjustedInterval> {
+        compose_strand: bool,
+    ) -> io::Result<Vec<AdjustedInterval>> {
         // Transitive query implementation using DFS with deterministic ordering
-        self.transitive_query_impl(
+        Ok(self.transitive_query_impl(
             target_id,
             range_start,
             range_end,
@@ -727,8 +705,9 @@ impl ImpgIndex for MultiImpg {
             sequence_index,
             approximate_mode,
             subset_filter,
+            compose_strand,
             true, // use_dfs
-        )
+        ))
     }
 
     fn query_transitive_bfs(
@@ -746,9 +725,10 @@ impl ImpgIndex for MultiImpg {
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
         subset_filter: Option<&SubsetFilter>,
-    ) -> Vec<AdjustedInterval> {
+        compose_strand: bool,
+    ) -> io::Result<Vec<AdjustedInterval>> {
         // Transitive query implementation using BFS with deterministic ordering
-        self.transitive_query_impl(
+        Ok(self.transitive_query_impl(
             target_id,
             range_start,
             range_end,
@@ -762,8 +742,9 @@ impl ImpgIndex for MultiImpg {
             sequence_index,
             approximate_mode,
             subset_filter,
+            compose_strand,
             false, // use_dfs
-        )
+        ))
     }
 
     fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
@@ -799,171 +780,31 @@ impl ImpgIndex for MultiImpg {
         &self.sequence_files
     }
 
-    fn query_reverse_for_depth(&self, query_id: u32) -> Vec<(i32, i32, u32)> {
-        let mut results = Vec::new();
-
-        // Iterate through all target_ids in the forest map
-        for &target_id in self.forest_map.keys() {
-            // Skip if querying self
-            if target_id == query_id {
-                continue;
-            }
-
-            if let Some(tree) = self.get_or_load_tree(target_id) {
-                for interval in tree.iter() {
-                    if interval.metadata.query_id() == query_id {
-                        let query_start = interval.metadata.query_start();
-                        let query_end = interval.metadata.query_end();
-                        results.push((query_start, query_end, target_id));
-                    }
-                }
-            }
-        }
-
-        results
-    }
-
-    fn build_query_to_targets_map(&self) -> FxHashMap<u32, Vec<u32>> {
-        let mut query_to_targets: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-
-        for &target_id in self.forest_map.keys() {
-            if let Some(tree) = self.get_or_load_tree(target_id) {
-                let mut seen_queries: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
-                for interval in tree.iter() {
-                    let qid = interval.metadata.query_id();
-                    if qid != target_id && seen_queries.insert(qid) {
-                        query_to_targets.entry(qid).or_default().push(target_id);
-                    }
-                }
-            }
-        }
-
-        // Clear tree cache after building the map
-        self.clear_tree_cache();
-
-        query_to_targets
-    }
-
-    fn query_reverse_for_depth_with_map(
+    fn raw_alignments(
         &self,
-        query_id: u32,
-        query_to_targets: &FxHashMap<u32, Vec<u32>>,
-    ) -> Vec<(i32, i32, u32)> {
-        let mut results = Vec::new();
-
-        if let Some(target_ids) = query_to_targets.get(&query_id) {
-            for &target_id in target_ids {
-                if let Some(tree) = self.get_or_load_tree(target_id) {
-                    for interval in tree.iter() {
-                        if interval.metadata.query_id() == query_id {
-                            let query_start = interval.metadata.query_start();
-                            let query_end = interval.metadata.query_end();
-                            results.push((query_start, query_end, target_id));
-                        }
-                    }
-                }
-            }
-        }
-
-        results
-    }
-
-    fn clear_tree_cache(&self) {
-        // For MultiImpg, clear caches of all loaded sub-indices
-        let indices = self.sub_indices.read().unwrap();
-        for sub_index in indices.iter().flatten() {
-            sub_index.clear_tree_cache();
-        }
-    }
-
-    fn clear_sub_index_cache(&self) {
-        // Clear the sub-index cache to free memory
-        let mut indices = self.sub_indices.write().unwrap();
-        for slot in indices.iter_mut() {
-            *slot = None;
-        }
-    }
-
-    fn set_tree_cache_enabled(&self, enabled: bool) {
-        // Store at MultiImpg level so newly lazy-loaded sub-indices inherit the setting
-        self.tree_cache_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
-        // Also propagate to already-loaded sub-indices
-        let indices = self.sub_indices.read().unwrap();
-        for sub_index in indices.iter().flatten() {
-            sub_index.set_tree_cache_enabled(enabled);
-        }
-    }
-
-    fn is_bidirectional(&self) -> bool {
-        self.is_bidirectional
-    }
-
-    fn query_raw_intervals(&self, unified_target_id: u32) -> Vec<RawAlignmentInterval> {
-        let locations = match self.forest_map.get(&unified_target_id) {
-            Some(locs) => locs,
-            None => return Vec::new(),
-        };
-
-        let mut results = Vec::new();
-        for loc in locations {
-            let impg = match self.get_sub_index(loc.index_idx) {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
+        target_id: u32,
+        range: Option<(i32, i32)>,
+    ) -> io::Result<Vec<RawAlignmentInterval>> {
+        // Every sub-index holding a tree for this target contributes, with its
+        // local query ids translated to unified ones
+        let mut out = Vec::new();
+        for loc in self.forest_map.get(&target_id).into_iter().flatten() {
+            let impg = self.get_sub_index(loc.index_idx).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Failed to load sub-index {:?}: {e}",
+                        self.index_paths[loc.index_idx]
+                    ),
+                )
+            })?;
             if let Some(tree) = impg.get_or_load_tree(loc.local_target_id) {
                 let l2u = &self.local_to_unified[loc.index_idx];
-                for interval in tree.iter() {
-                    let m = &interval.metadata;
-                    let unified_query_id = match l2u.get(m.query_id() as usize) {
-                        Some(&id) if id != u32::MAX => id,
-                        _ => continue,
-                    };
-                    results.push(RawAlignmentInterval {
-                        target_start: interval.first,
-                        target_end: interval.last,
-                        query_id: unified_query_id,
-                        query_start: m.query_start(),
-                        query_end: m.query_end(),
-                        is_reverse: m.is_reverse_strand(),
-                    });
-                }
+                let unified = |id: u32| l2u.get(id as usize).copied().filter(|&u| u != u32::MAX);
+                push_raw_alignments(&tree, range, unified, &mut out);
             }
         }
-        results
-    }
-
-    fn query_raw_overlapping(&self, unified_target_id: u32, start: i32, end: i32) -> Vec<RawAlignmentInterval> {
-        let locations = match self.forest_map.get(&unified_target_id) {
-            Some(locs) => locs,
-            None => return Vec::new(),
-        };
-
-        let mut results = Vec::new();
-        for loc in locations {
-            let impg = match self.get_sub_index(loc.index_idx) {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-            if let Some(tree) = impg.get_or_load_tree(loc.local_target_id) {
-                let l2u = &self.local_to_unified[loc.index_idx];
-                tree.query(start, end, |interval| {
-                    let m = &interval.metadata;
-                    if let Some(&unified_query_id) = l2u.get(m.query_id() as usize) {
-                        if unified_query_id != u32::MAX {
-                            results.push(RawAlignmentInterval {
-                                target_start: interval.first,
-                                target_end: interval.last,
-                                query_id: unified_query_id,
-                                query_start: m.query_start(),
-                                query_end: m.query_end(),
-                                is_reverse: m.is_reverse_strand(),
-                            });
-                        }
-                    }
-                });
-            }
-        }
-        results
+        Ok(out)
     }
 }
 
@@ -987,6 +828,7 @@ impl MultiImpg {
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
         subset_filter: Option<&SubsetFilter>,
+        compose_strand: bool,
         use_dfs: bool,
     ) -> Vec<AdjustedInterval> {
         // Initialize visited ranges
@@ -995,21 +837,18 @@ impl MultiImpg {
         } else {
             (0..self.seq_index.len() as u32)
                 .into_par_iter()
-                .map(|id| {
-                    let len = self.seq_index.get_len_from_id(id).unwrap_or(0);
-                    (id, SortedRanges::new(len as i32, 0))
-                })
+                .map(|id| (id, SortedRanges::new()))
                 .collect()
         };
 
         // Filter input range
         let filtered_input_range = visited_ranges
             .entry(target_id)
-            .or_default()
+            .or_insert_with(SortedRanges::new)
             .insert((range_start, range_end));
 
         let mut results = Vec::new();
-        let mut stack: VecDeque<(u32, i32, i32, u16)> = VecDeque::new();
+        let mut stack: VecDeque<(u32, i32, i32, u16, bool)> = VecDeque::new();
 
         // Add filtered input ranges
         for (filtered_start, filtered_end) in filtered_input_range {
@@ -1021,12 +860,17 @@ impl MultiImpg {
             ));
 
             if (filtered_start - filtered_end).abs() >= min_transitive_len {
-                stack.push_back((target_id, filtered_start, filtered_end, 0));
+                stack.push_back((target_id, filtered_start, filtered_end, 0, false));
             }
         }
 
-        while let Some((current_target_id, current_start, current_end, current_depth)) = if use_dfs
-        {
+        while let Some((
+            current_target_id,
+            current_start,
+            current_end,
+            current_depth,
+            current_rev,
+        )) = if use_dfs {
             stack.pop_back() // DFS: pop from back (LIFO) - O(1)
         } else {
             stack.pop_front() // BFS: pop from front (FIFO) - O(1) with VecDeque
@@ -1055,7 +899,7 @@ impl MultiImpg {
             );
 
             // Process results - matches original Impg behavior
-            for result in step_results {
+            for mut result in step_results {
                 let query_id = result.0.metadata;
 
                 // Skip self-referential results
@@ -1083,6 +927,7 @@ impl MultiImpg {
                 };
 
                 let length = (result.0.last - result.0.first).abs();
+                let query_rev = compose_orientation(&mut result.0, current_rev, compose_strand);
 
                 // Add to results only if it passes min_output_length filter
                 let should_add_to_output = if let Some(min_len) = min_output_length {
@@ -1095,75 +940,34 @@ impl MultiImpg {
                 }
 
                 // Only add non-overlapping portions to the stack for further exploration
-                let ranges = visited_ranges.entry(query_id).or_insert_with(|| {
-                    let len = self.seq_index.get_len_from_id(query_id).unwrap_or(0);
-                    SortedRanges::new(len as i32, 0)
-                });
+                let ranges = visited_ranges
+                    .entry(query_id)
+                    .or_insert_with(SortedRanges::new);
 
-                let mut should_add = true;
+                let new_ranges = ranges.insert_with_boundary_snap(
+                    (adjusted_query_start, adjusted_query_end),
+                    min_distance_between_ranges,
+                );
 
-                // Check if the range is too close to any existing ranges
-                if min_distance_between_ranges > 0 {
-                    let (new_min, new_max) = (adjusted_query_start, adjusted_query_end);
-
-                    // Find insertion point in sorted ranges
-                    let idx = match ranges
-                        .ranges
-                        .binary_search_by_key(&new_min, |&(start, _)| start)
-                    {
-                        Ok(i) => i,
-                        Err(i) => i,
-                    };
-
-                    // Only need to check adjacent ranges due to sorting
-                    if idx > 0 {
-                        // Check previous range
-                        let (_, prev_end) = ranges.ranges[idx - 1];
-                        if (new_min - prev_end).abs() < min_distance_between_ranges {
-                            should_add = false;
-                        }
-                    }
-                    if idx < ranges.ranges.len() {
-                        // Check next range
-                        let (next_start, _) = ranges.ranges[idx];
-                        if (next_start - new_max).abs() < min_distance_between_ranges {
-                            should_add = false;
-                        }
-                    }
-                }
-
-                if should_add {
-                    let new_ranges = ranges.insert((adjusted_query_start, adjusted_query_end));
-
-                    // Add non-overlapping portions to stack
-                    for (new_start, new_end) in new_ranges {
-                        if (new_end - new_start).abs() >= min_transitive_len {
-                            stack.push_back((query_id, new_start, new_end, current_depth + 1));
-                        }
+                // Add non-overlapping portions to stack
+                for (new_start, new_end) in new_ranges {
+                    if (new_end - new_start).abs() >= min_transitive_len {
+                        stack.push_back((
+                            query_id,
+                            new_start,
+                            new_end,
+                            current_depth + 1,
+                            query_rev,
+                        ));
                     }
                 }
             }
 
             // Merge contiguous/overlapping ranges with same sequence_id (matches original)
             let slice = stack.make_contiguous();
-            slice.sort_by_key(|(id, start, _, _)| (*id, *start));
-
-            let mut write = 0;
-            for read in 1..slice.len() {
-                if slice[write].0 == slice[read].0 &&   // Same sequence_id
-                    slice[write].2 >= slice[read].1
-                // Overlapping or contiguous
-                {
-                    // Merge by extending end
-                    slice[write].2 = slice[write].2.max(slice[read].2);
-                } else {
-                    write += 1;
-                    slice.swap(write, read);
-                }
-            }
-            if !stack.is_empty() {
-                stack.truncate(write + 1);
-            }
+            slice.sort_by_key(QueueRangeItem::key_start);
+            let new_len = compact_sorted_ranges(slice);
+            stack.truncate(new_len);
         }
 
         results
@@ -1268,5 +1072,18 @@ impl MultiImpgCache {
         }
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_cache_path_empty_alignment_files_proc_path_no_panic() {
+        let path = MultiImpg::resolve_cache_path(&[], Path::new("/proc/self/fd/99"));
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("impg_cache_"));
+        assert!(name.ends_with(".multi_impg"));
     }
 }

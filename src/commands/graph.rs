@@ -4,20 +4,26 @@
 // by combining sweepga (for alignment) and seqwish (for graph induction).
 
 use log::info;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use bitvec::prelude::*;
 
+use sweepga::knn_graph::SparsificationStrategy;
+
 // Import gfasort for graph sorting
-use crate::graph::sort_gfa;
+use crate::graph::{sort_gfa, unchop_gfa, TerminalNRunClip};
 
 // Import from sweepga
-use sweepga::fastga_integration::FastGAIntegration;
-use sweepga::paf_filter::{FilterConfig, FilterMode, PafFilter, ScoringFunction};
+use sweepga::aligner::Aligner;
+use sweepga::library_api::{
+    apply_paf_filter, create_aligner_adaptive, filter_config_from_align_cfg, sweepga_align,
+    SweepgaAlignConfig,
+};
 
 // Import from seqwish
 use seqwish::alignments::unpack_paf_alignments;
@@ -28,7 +34,12 @@ use seqwish::links::{derive_links, RankSelectBitVector};
 use seqwish::seqindex::SeqIndex;
 use seqwish::transclosure::compute_transitive_closures;
 
-/// Configuration for graph building
+static SEQWISH_INDUCTION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+const SINGLE_PAF_TRANSCLOSURE_FALLBACK_MAX_TOTAL_BP: u64 = 10_000;
+
+/// Configuration for graph building.
+#[derive(Clone)]
 pub struct GraphBuildConfig {
     /// Number of threads for parallel processing
     pub num_threads: usize,
@@ -36,26 +47,31 @@ pub struct GraphBuildConfig {
     pub frequency_multiplier: usize,
     /// Explicit frequency override (if set, overrides multiplier)
     pub frequency: Option<usize>,
-    /// Minimum alignment length for FastGA
-    pub min_alignment_length: u64,
+    /// Minimum alignment length passed to the aligner
+    pub min_aln_length: u64,
     /// Maximum repeat count for transitive closure
     pub repeat_max: u64,
     /// Minimum repeat distance for transitive closure
     pub min_repeat_dist: u64,
     /// Minimum match length filter for alignments
     pub min_match_len: u64,
+    /// Allow local replacement induction to lower `min_match_len` to observed
+    /// traversal/CIGAR evidence before calling seqwish.
+    pub adaptive_min_match_len: bool,
     /// Sparse factor for input matches
     pub sparse_factor: f32,
     /// Batch size for transitive closure computation
     pub transclose_batch: u64,
-    /// Whether to use in-memory interval trees
-    pub use_in_memory: bool,
+    /// Use disk-backed interval trees (slower but lower memory).
+    pub disk_backed: bool,
     /// Show progress during graph building
     pub show_progress: bool,
     /// Directory for temporary files
     pub temp_dir: Option<String>,
     /// Input PAF file (skip alignment if provided)
     pub input_paf: Option<String>,
+    /// Aligner backend: "wfmash" or "fastga"
+    pub aligner: String,
 
     // Sweepga filtering options
     /// Disable all filtering (default: filtering enabled)
@@ -74,8 +90,20 @@ pub struct GraphBuildConfig {
     pub min_identity: f64,
     /// Maximum scaffold deviation distance (0 = no limit)
     pub scaffold_dist: u64,
-    /// Minimum mapping length to include in filtering
-    pub min_mapping_length: u64,
+    /// Minimum mapping length for post-alignment filtering
+    pub min_map_length: u64,
+    /// Optional directory to save intermediate files (FASTA, raw PAF, filtered PAF).
+    pub debug_dir: Option<String>,
+    /// Unified sparsification strategy (pair selection + mapping density).
+    pub sparsify: SparsificationStrategy,
+    /// Mash distance parameters for sparsification sketching.
+    pub mash_params: sweepga::knn_graph::MashParams,
+    /// Batch alignment: max resource usage per batch (e.g., "2G", "500M")
+    pub batch_bytes: Option<String>,
+    /// wfmash mapping percent identity (e.g. "90", "ani50-2"). `None` lets wfmash auto-estimate.
+    pub map_pct_identity: Option<String>,
+    /// Clip terminal N-runs at or above this threshold before query GFA graph construction.
+    pub terminal_n_clip: Option<TerminalNRunClip>,
 }
 
 impl Default for GraphBuildConfig {
@@ -84,109 +112,35 @@ impl Default for GraphBuildConfig {
             num_threads: 4,
             frequency_multiplier: 10,
             frequency: None,
-            min_alignment_length: 100,
+            min_aln_length: 0,
             repeat_max: 0,
             min_repeat_dist: 0,
-            min_match_len: 0,
+            min_match_len: 23,
+            adaptive_min_match_len: false,
             sparse_factor: 0.0,
-            transclose_batch: 1_000_000,
-            use_in_memory: true,
+            transclose_batch: 10_000_000,
+            disk_backed: false,
             show_progress: true,
             temp_dir: None,
             input_paf: None,
+            aligner: "wfmash".to_string(),
             // Filtering options
             no_filter: false,
-            num_mappings: "1:1".to_string(),
-            scaffold_jump: 50_000,              // 50kb default scaffold gap
-            scaffold_mass: 10_000,              // 10kb minimum scaffold length
-            scaffold_filter: "1:1".to_string(), // 1:1 scaffold filtering (now fixed in sweepga 608547a)
+            num_mappings: "many:many".to_string(),
+            scaffold_jump: 50_000, // 50kb default scaffold gap
+            scaffold_mass: 10_000, // 10kb minimum scaffold length
+            scaffold_filter: "many:many".to_string(),
             overlap: 0.95,
             min_identity: 0.0,
-            scaffold_dist: 0,      // No deviation limit by default
-            min_mapping_length: 0, // No minimum mapping length by default
+            scaffold_dist: 0,  // No deviation limit by default
+            min_map_length: 0, // No minimum mapping length by default
+            debug_dir: None,
+            sparsify: SparsificationStrategy::None,
+            mash_params: sweepga::knn_graph::MashParams::default(),
+            batch_bytes: None,
+            map_pct_identity: Some("90".to_string()),
+            terminal_n_clip: None,
         }
-    }
-}
-
-/// Count sequences and genomes in FASTA files
-/// Returns (num_sequences, num_genomes)
-/// For PanSN-spec names like SAMPLE#HAPLOTYPE#CONTIG, genomes are unique SAMPLE#HAPLOTYPE prefixes
-fn count_sequences_and_genomes_in_fasta(fasta_paths: &[String]) -> io::Result<(usize, usize)> {
-    use std::collections::HashSet;
-    let mut seq_count = 0;
-    let mut genome_prefixes: HashSet<String> = HashSet::new();
-
-    for path in fasta_paths {
-        let file = File::open(path)?;
-        // Use niffler to auto-detect compression
-        let (reader, _format) = niffler::get_reader(Box::new(file)).map_err(|e| {
-            io::Error::other(format!("Failed to open reader for '{}': {}", path, e))
-        })?;
-        let reader = BufReader::new(reader);
-
-        for line in reader.lines() {
-            let line: String = line?;
-            if line.starts_with('>') {
-                seq_count += 1;
-                // Extract genome prefix: everything before the last # for PanSN names
-                // For ">SAMPLE#HAPLOTYPE#CONTIG", prefix is "SAMPLE#HAPLOTYPE"
-                let name = line[1..].split_whitespace().next().unwrap_or("");
-                let parts: Vec<&str> = name.split('#').collect();
-                let prefix = if parts.len() >= 2 {
-                    // PanSN format: use SAMPLE#HAPLOTYPE (first two parts)
-                    format!("{}#{}", parts[0], parts[1])
-                } else {
-                    // Not PanSN: use whole name as prefix
-                    name.to_string()
-                };
-                genome_prefixes.insert(prefix);
-            }
-        }
-    }
-
-    let genome_count = genome_prefixes.len().max(1); // At least 1 genome
-    Ok((seq_count, genome_count))
-}
-
-/// Parse filter mode string (e.g., "1:1", "many:many", "5:3") into FilterMode and limits
-fn parse_filter_mode(s: &str) -> (FilterMode, Option<usize>, Option<usize>) {
-    let s_lower = s.to_lowercase();
-    if s_lower == "many:many" || s_lower == "n:n" {
-        return (FilterMode::ManyToMany, None, None);
-    }
-
-    // Parse M:N format
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 2 {
-        // Default to 1:1 if invalid format
-        return (FilterMode::OneToOne, Some(1), Some(1));
-    }
-
-    let query_max = if parts[0] == "many" || parts[0] == "n" {
-        None
-    } else {
-        parts[0].parse().ok()
-    };
-
-    let target_max = if parts[1] == "many" || parts[1] == "n" {
-        None
-    } else {
-        parts[1].parse().ok()
-    };
-
-    // FilterMode determines the filtering strategy:
-    // - OneToOne: enforces strict 1:1 mapping
-    // - OneToMany: 1:N (one per query, N per target)
-    // - ManyToMany: N:N (no strict filtering, uses overlap-based plane sweep)
-    // The actual limits are controlled by max_per_query/max_per_target
-    match (query_max, target_max) {
-        (Some(1), Some(1)) => (FilterMode::OneToOne, Some(1), Some(1)),
-        (Some(1), _) => (FilterMode::OneToMany, Some(1), target_max),
-        (_, Some(1)) => (FilterMode::OneToMany, query_max, Some(1)),
-        (Some(q), Some(t)) => (FilterMode::ManyToMany, Some(q), Some(t)),
-        (Some(q), None) => (FilterMode::ManyToMany, Some(q), None),
-        (None, Some(t)) => (FilterMode::ManyToMany, None, Some(t)),
-        (None, None) => (FilterMode::ManyToMany, None, None),
     }
 }
 
@@ -204,207 +158,38 @@ pub fn build_graph<W: Write>(
     output: &mut W,
     config: &GraphBuildConfig,
 ) -> io::Result<usize> {
+    // 1, 2, 3) Run the shared count → combine → align → filter prelude.
+    let aln_result = align_sequences(fasta_files, config)?;
+    induce_graph_from_alignment(aln_result, output, config)
+}
+
+/// Post-alignment half of [`build_graph`]: takes a combined FASTA and a
+/// filtered PAF (wrapped in `AlignmentResult`) and runs seqwish transitive
+/// closure + compaction + link derivation + GFA emission + unchop.
+///
+/// Factored out so alternative alignment backends (e.g., the syng-native
+/// pair-BiWFA driver) can produce an `AlignmentResult` without calling
+/// wfmash/fastGA and still reuse the same seqwish induction path.
+pub fn induce_graph_from_alignment<W: Write>(
+    aln_result: AlignmentResult,
+    output: &mut W,
+    config: &GraphBuildConfig,
+) -> io::Result<usize> {
+    // The seqwish crate uses process-global temporary-file bookkeeping and
+    // cleanup. Keep concurrent in-process inductions from deleting each
+    // other's temp files while still allowing each induction to use threads.
+    let _seqwish_guard = SEQWISH_INDUCTION_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| io::Error::other("seqwish induction lock poisoned"))?;
+
+    let combined_fasta = aln_result.combined_fasta;
+    let filtered_paf = aln_result.filtered_paf;
+
+    // Continue with seqwish graph induction. `start_time` here measures
+    // only the post-alignment phase; alignment-phase timestamps come from
+    // `align_sequences`'s own internal clock.
     let start_time = Instant::now();
-
-    // Validate inputs
-    if fasta_files.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "No FASTA files provided",
-        ));
-    }
-
-    for path in fasta_files {
-        if !Path::new(path).exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("FASTA file not found: {}", path),
-            ));
-        }
-    }
-
-    // Set up temp directory for all temp file operations (seqwish, sweepga, tempfile crate)
-    // Uses system default (/tmp) unless --temp-dir is specified
-    // For better I/O performance on systems with RAM-backed tmpfs, use --temp-dir /dev/shm
-    if let Some(ref temp_dir) = config.temp_dir {
-        // Set TMPDIR environment variable so Rust's tempfile crate uses it
-        std::env::set_var("TMPDIR", temp_dir);
-        // Also configure seqwish's internal temp file handling
-        seqwish::tempfile::set_dir(temp_dir);
-        if config.show_progress {
-            info!("[graph::temp] Using temp directory: {}", temp_dir);
-        }
-    }
-
-    // 1) Count sequences and genomes, determine k-mer frequency
-    if config.show_progress {
-        info!(
-            "[graph::count] {:.3}s Counting sequences in {} FASTA file(s)",
-            start_time.elapsed().as_secs_f64(),
-            fasta_files.len()
-        );
-    }
-
-    let (num_sequences, num_genomes) = count_sequences_and_genomes_in_fasta(fasta_files)?;
-    // Use num_genomes (not num_sequences) for frequency - matches sweepga behavior
-    let kmer_frequency = config
-        .frequency
-        .unwrap_or(num_genomes * config.frequency_multiplier);
-
-    if config.show_progress {
-        info!(
-            "[graph::count] {:.3}s Found {} sequences in {} genomes, using k-mer frequency {}",
-            start_time.elapsed().as_secs_f64(),
-            num_sequences,
-            num_genomes,
-            kmer_frequency
-        );
-    }
-
-    // 2) Create combined FASTA for alignment
-    // sweepga's FastGA needs a single combined FASTA file for all-vs-all alignment
-    // FastGA requires .fa extension to recognize the file format
-    let combined_fasta = tempfile::Builder::new().suffix(".fa").tempfile()?;
-    {
-        let mut writer = BufWriter::new(&combined_fasta);
-        for path in fasta_files {
-            let file = File::open(path)?;
-            // Use niffler to auto-detect compression
-            let (reader, _format) = niffler::get_reader(Box::new(file)).map_err(|e| {
-                io::Error::other(format!("Failed to open reader for '{}': {}", path, e))
-            })?;
-            let reader = BufReader::new(reader);
-            for line in reader.lines() {
-                let line: String = line?;
-                writeln!(writer, "{}", line)?;
-            }
-        }
-        writer.flush()?;
-    }
-
-    if config.show_progress {
-        info!(
-            "[graph::combine] {:.3}s Combined FASTA files for alignment",
-            start_time.elapsed().as_secs_f64()
-        );
-    }
-
-    // 3) Get PAF alignments - either from input file or run FastGA
-    let paf_temp: tempfile::NamedTempFile = if let Some(ref input_paf) = config.input_paf {
-        // Use provided PAF file - copy to temp file to match expected type
-        if config.show_progress {
-            info!(
-                "[graph::align] {:.3}s Using provided PAF file: {}",
-                start_time.elapsed().as_secs_f64(),
-                input_paf
-            );
-        }
-        let paf_temp = tempfile::Builder::new().suffix(".paf").tempfile()?;
-        std::fs::copy(input_paf, paf_temp.path())?;
-        paf_temp
-    } else {
-        // Run sweepga/FastGA alignment
-        if config.show_progress {
-            info!(
-                "[graph::align] {:.3}s Running FastGA alignment with -f {}",
-                start_time.elapsed().as_secs_f64(),
-                kmer_frequency
-            );
-        }
-
-        let fastga = FastGAIntegration::new(
-            Some(kmer_frequency),
-            config.num_threads,
-            config.min_alignment_length,
-            config.temp_dir.clone(),
-        );
-
-        // Run all-vs-all alignment (query = target = combined FASTA)
-        let paf_temp = fastga
-            .align_to_temp_paf(combined_fasta.path(), combined_fasta.path())
-            .map_err(|e| io::Error::other(format!("FastGA alignment failed: {}", e)))?;
-
-        if config.show_progress {
-            info!(
-                "[graph::align] {:.3}s Alignment complete",
-                start_time.elapsed().as_secs_f64()
-            );
-        }
-        paf_temp
-    };
-
-    // 3.5) Apply sweepga filtering to alignments (unless --no-filter)
-    let filtered_paf = if config.no_filter {
-        if config.show_progress {
-            info!(
-                "[graph::filter] {:.3}s Filtering disabled (--no-filter)",
-                start_time.elapsed().as_secs_f64()
-            );
-        }
-        paf_temp
-    } else {
-        if config.show_progress {
-            info!(
-                "[graph::filter] {:.3}s Filtering alignments with sweepga (n={}, scaffold_jump={}, scaffold_mass={}, scaffold_filter={})",
-                start_time.elapsed().as_secs_f64(),
-                config.num_mappings,
-                config.scaffold_jump,
-                config.scaffold_mass,
-                config.scaffold_filter
-            );
-        }
-
-        // Parse filter modes
-        let (mapping_mode, mapping_per_query, mapping_per_target) =
-            parse_filter_mode(&config.num_mappings);
-        let (scaffold_mode, scaffold_per_query, scaffold_per_target) =
-            parse_filter_mode(&config.scaffold_filter);
-
-        // Create filter configuration
-        let filter_config = FilterConfig {
-            chain_gap: 0,
-            min_block_length: config.min_mapping_length,
-            mapping_filter_mode: mapping_mode,
-            mapping_max_per_query: mapping_per_query,
-            mapping_max_per_target: mapping_per_target,
-            plane_sweep_secondaries: 0,
-            scaffold_filter_mode: scaffold_mode,
-            scaffold_max_per_query: scaffold_per_query,
-            scaffold_max_per_target: scaffold_per_target,
-            overlap_threshold: config.overlap,
-            sparsity: 1.0,
-            no_merge: true,
-            scaffold_gap: config.scaffold_jump,
-            min_scaffold_length: config.scaffold_mass,
-            scaffold_overlap_threshold: 0.5,
-            scaffold_max_deviation: config.scaffold_dist,
-            prefix_delimiter: '#',
-            skip_prefix: false,
-            scoring_function: ScoringFunction::LogLengthIdentity,
-            min_identity: config.min_identity,
-            min_scaffold_identity: config.min_identity,
-        };
-
-        // Create filtered PAF temp file
-        let filtered_paf_file = tempfile::Builder::new()
-            .suffix(".filtered.paf")
-            .tempfile()?;
-
-        // Apply filtering
-        let filter = PafFilter::new(filter_config).with_keep_self(false);
-        filter
-            .filter_paf(paf_temp.path(), filtered_paf_file.path())
-            .map_err(|e| io::Error::other(format!("Filtering failed: {}", e)))?;
-
-        if config.show_progress {
-            info!(
-                "[graph::filter] {:.3}s Filtering complete",
-                start_time.elapsed().as_secs_f64()
-            );
-        }
-
-        filtered_paf_file
-    };
 
     // 4) Build sequence index for seqwish
     if config.show_progress {
@@ -428,6 +213,19 @@ pub fn build_graph<W: Write>(
         );
     }
 
+    let filtered_paf_records = count_paf_records(filtered_paf.path())?;
+    if filtered_paf_records == 0 {
+        if config.show_progress {
+            info!(
+                "[graph::transclosure] {:.3}s Empty filtered PAF; emitting source-sequence GFA without seqwish transitive closure",
+                start_time.elapsed().as_secs_f64()
+            );
+        }
+        let node_count = emit_source_sequence_gfa(&seqidx, output)?;
+        seqwish::tempfile::cleanup();
+        return Ok(node_count);
+    }
+
     // 5) Index alignments into interval tree
     if config.show_progress {
         info!(
@@ -437,7 +235,7 @@ pub fn build_graph<W: Write>(
     }
 
     let aln_iitree_idx = seqwish::tempfile::create("seqwish-", ".sqa")?;
-    let mut aln_iitree_obj = if config.use_in_memory {
+    let mut aln_iitree_obj = if !config.disk_backed {
         AdaptiveTree::new_memory()?
     } else {
         AdaptiveTree::new_disk(&aln_iitree_idx)?
@@ -471,6 +269,20 @@ pub fn build_graph<W: Write>(
             .unwrap(),
     );
 
+    if should_skip_tiny_single_paf_transclosure(&seqidx, filtered_paf_records) {
+        if config.show_progress {
+            info!(
+                "[graph::transclosure] {:.3}s Single-row tiny PAF ({} seqs, {} bp); emitting source-sequence GFA without seqwish transitive closure",
+                start_time.elapsed().as_secs_f64(),
+                seqidx.n_seqs(),
+                seqidx.seq_length()
+            );
+        }
+        let node_count = emit_source_sequence_gfa(&seqidx, output)?;
+        seqwish::tempfile::cleanup();
+        return Ok(node_count);
+    }
+
     // 6) Compute transitive closures
     if config.show_progress {
         info!(
@@ -483,7 +295,7 @@ pub fn build_graph<W: Write>(
     let node_iitree_idx = seqwish::tempfile::create("seqwish-", ".sqn")?;
     let path_iitree_idx = seqwish::tempfile::create("seqwish-", ".sqp")?;
 
-    let mut node_iitree_obj = if config.use_in_memory {
+    let mut node_iitree_obj = if !config.disk_backed {
         AdaptiveTree::new_memory()?
     } else {
         AdaptiveTree::new_disk(&node_iitree_idx)?
@@ -491,7 +303,7 @@ pub fn build_graph<W: Write>(
     node_iitree_obj.open_writer()?;
     let node_iitree = Arc::new(RwLock::new(node_iitree_obj));
 
-    let mut path_iitree_obj = if config.use_in_memory {
+    let mut path_iitree_obj = if !config.disk_backed {
         AdaptiveTree::new_memory()?
     } else {
         AdaptiveTree::new_disk(&path_iitree_idx)?
@@ -616,10 +428,10 @@ pub fn build_graph<W: Write>(
         );
     }
 
-    let sorted_gfa = sort_gfa(&gfa_string, config.num_threads)?;
+    let unchopped_gfa = unchop_gfa(&gfa_string)?;
 
-    // Write sorted GFA to output
-    output.write_all(sorted_gfa.as_bytes())?;
+    // Write unchopped GFA to output (caller applies gfaffix+sort via normalize_and_sort)
+    output.write_all(unchopped_gfa.as_bytes())?;
 
     if config.show_progress {
         info!(
@@ -635,92 +447,1043 @@ pub fn build_graph<W: Write>(
     Ok(node_count)
 }
 
-/// Run the graph building command
-pub fn run_graph_build(
-    fasta_files: Vec<String>,
-    fasta_list: Option<String>,
-    output: &str,
-    config: GraphBuildConfig,
-) -> io::Result<()> {
-    // Resolve FASTA files
-    let fasta_files = resolve_fasta_files(fasta_files, fasta_list)?;
+fn count_paf_records(path: &Path) -> io::Result<usize> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut records = 0usize;
 
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        records += 1;
+    }
+
+    Ok(records)
+}
+
+fn should_skip_tiny_single_paf_transclosure(seqidx: &SeqIndex, paf_records: usize) -> bool {
+    paf_records == 1
+        && seqidx.n_seqs() == 2
+        && seqidx.seq_length() <= SINGLE_PAF_TRANSCLOSURE_FALLBACK_MAX_TOTAL_BP
+}
+
+fn emit_source_sequence_gfa<W: Write>(seqidx: &SeqIndex, output: &mut W) -> io::Result<usize> {
+    writeln!(output, "H\tVN:Z:1.0")?;
+
+    for seq_id in 1..=seqidx.n_seqs() {
+        write!(output, "S\t{seq_id}\t")?;
+        let seq_start = seqidx.nth_seq_offset(seq_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("seqwish sequence index is missing offset for sequence {seq_id}"),
+            )
+        })?;
+        let seq_len = seqidx.nth_seq_length(seq_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("seqwish sequence index is missing length for sequence {seq_id}"),
+            )
+        })?;
+        for pos in seq_start..seq_start + seq_len {
+            let base = seqidx.at(pos).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("seqwish sequence index is missing base at offset {pos}"),
+                )
+            })?;
+            write!(output, "{base}")?;
+        }
+        writeln!(output)?;
+    }
+
+    for seq_id in 1..=seqidx.n_seqs() {
+        let seq_name = seqidx
+            .nth_name(seq_id)
+            .unwrap_or_else(|| format!("seq{seq_id}"));
+        writeln!(output, "P\t{seq_name}\t{seq_id}+\t*")?;
+    }
+
+    Ok(seqidx.n_seqs())
+}
+
+/// Run the graph building command
+pub fn run_graph_build(fasta_files: &[String], config: &GraphBuildConfig) -> io::Result<String> {
     if fasta_files.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "No FASTA files specified. Use --fasta-files or --fasta-list",
+            "No sequence files specified. Use --sequence-files or --sequence-list",
         ));
     }
 
     info!("Building graph from {} FASTA file(s)", fasta_files.len());
 
-    // Build graph with output
-    if output == "-" {
-        let stdout = io::stdout();
-        let mut out = BufWriter::with_capacity(1024 * 1024, stdout.lock());
-        build_graph(&fasta_files, &mut out, &config)?;
-    } else {
-        let mut out = BufWriter::with_capacity(1024 * 1024, File::create(output)?);
-        build_graph(&fasta_files, &mut out, &config)?;
+    // Build graph, then normalize (gfaffix) and sort
+    let mut gfa_buf: Vec<u8> = Vec::new();
+    build_graph(fasta_files, &mut gfa_buf, config)?;
+    let gfa = String::from_utf8(gfa_buf)
+        .map_err(|e| io::Error::other(format!("seqwish GFA is not valid UTF-8: {}", e)))?;
+    crate::graph::normalize_and_sort(gfa, config.num_threads)
+}
+
+/// Build a POA graph from FASTA sequences.
+///
+/// Reads all sequences, runs single-pass SPOA, emits GFA, then sorts.
+pub fn run_graph_build_poa(
+    fasta_files: &[String],
+    scoring_params: (u8, u8, u8, u8, u8, u8),
+    config: &GraphBuildConfig,
+) -> io::Result<String> {
+    if fasta_files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No sequence files specified. Use --sequence-files or --sequence-list",
+        ));
     }
 
+    info!(
+        "Building graph from {} FASTA file(s) using poa engine",
+        fasta_files.len()
+    );
+
+    let sequences = read_fasta_sequences(fasta_files)?;
+
+    info!("Loaded {} sequences from FASTA files", sequences.len());
+
+    if sequences.is_empty() {
+        return Ok("H\tVN:Z:1.0\n".to_string());
+    }
+
+    let unchopped = build_poa_unchopped_gfa(&sequences, scoring_params)?;
+    crate::graph::normalize_and_sort(unchopped, config.num_threads)
+}
+
+fn build_poa_unchopped_gfa(
+    sequences: &[(String, crate::graph::SequenceMetadata)],
+    scoring_params: (u8, u8, u8, u8, u8, u8),
+) -> io::Result<String> {
+    let (mut graph, mut engine) = crate::graph::poa_spoa_engine(scoring_params);
+    let metadata: Vec<crate::graph::SequenceMetadata> =
+        sequences.iter().map(|(_, m)| m.clone()).collect();
+    crate::graph::feed_sequences_to_graph(
+        &mut engine,
+        &mut graph,
+        sequences.iter().map(|(s, _)| s.as_str()),
+    );
+
+    crate::graph::spoa_graph_to_unchoped_gfa(graph, &metadata)
+}
+
+/// Build a pangenome graph from FASTA files with the PGGB pipeline:
+/// sweepga + seqwish + smoothxg-style smoothing + gfaffix + sort.
+/// Path names are the FASTA record names.
+pub fn run_graph_build_pggb(
+    fasta_files: &[String],
+    config: &GraphBuildConfig,
+    target_poa_lengths: &[usize],
+    max_node_length: usize,
+    poa_padding_fraction: f64,
+) -> io::Result<String> {
+    if fasta_files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No sequence files specified. Use --sequence-files or --sequence-list",
+        ));
+    }
+    info!(
+        "[pggb] Building graph from {} FASTA file(s)",
+        fasta_files.len()
+    );
+    let (_num_sequences, num_genomes) = crate::commands::count_sequences_and_genomes(fasta_files)?;
+    let gfa = pggb_from_fasta(
+        fasta_files,
+        num_genomes.max(1),
+        config,
+        target_poa_lengths,
+        max_node_length,
+        poa_padding_fraction,
+        true,
+    )?;
+    restore_direct_fasta_path_names(&gfa, fasta_files)
+}
+
+/// The PGGB pipeline shared by `impg graph` and the interval engines:
+/// seqwish induction, 1D sort, smoothing, then gfaffix + sort when
+/// `normalize` (partitioned builds normalize once after lacing).
+pub fn pggb_from_fasta(
+    fasta_files: &[String],
+    n_haps: usize,
+    config: &GraphBuildConfig,
+    target_poa_lengths: &[usize],
+    max_node_length: usize,
+    poa_padding_fraction: f64,
+    normalize: bool,
+) -> io::Result<String> {
+    let start_time = Instant::now();
+    let mut gfa_buffer: Vec<u8> = Vec::new();
+    build_graph(fasta_files, &mut gfa_buffer, config)?;
+    let raw_gfa = String::from_utf8(gfa_buffer)
+        .map_err(|e| io::Error::other(format!("seqwish GFA is not valid UTF-8: {}", e)))?;
+
+    // seqwish emits L lines in thread-dependent order and Ygs is
+    // parse-order-sensitive: sort lines first for a stable layout
+    let raw_gfa = {
+        let mut lines: Vec<&str> = raw_gfa.lines().collect();
+        lines.sort_unstable();
+        lines.join("\n") + "\n"
+    };
+    // 1D layout, required by smoothxg block decomposition
+    let raw_gfa = sort_gfa(&raw_gfa, config.num_threads)?;
+    info!(
+        "[pggb] {:.3}s Seqwish done, smoothing (n_haps={}, target_poa_lengths={:?})",
+        start_time.elapsed().as_secs_f64(),
+        n_haps,
+        target_poa_lengths
+    );
+
+    let smooth_config = crate::smooth::SmoothConfig {
+        target_poa_lengths: target_poa_lengths.to_vec(),
+        max_node_length,
+        poa_padding_fraction,
+        num_threads: config.num_threads,
+        temp_dir: config.temp_dir.clone(),
+        pre_sorted: true,
+        ..crate::smooth::SmoothConfig::new(n_haps)
+    };
+    let smoothed = crate::smooth::smooth_gfa(&raw_gfa, &smooth_config)?;
+    info!(
+        "[pggb] {:.3}s Smoothing done",
+        start_time.elapsed().as_secs_f64()
+    );
+    if normalize {
+        crate::graph::normalize_and_sort(smoothed, config.num_threads)
+    } else {
+        Ok(smoothed)
+    }
+}
+
+fn restore_direct_fasta_path_names(gfa: &str, fasta_files: &[String]) -> io::Result<String> {
+    let mut expected_by_name: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut names_by_sequence: HashMap<Vec<u8>, Vec<String>> = HashMap::new();
+    let mut exact_full_range_name: HashMap<String, String> = HashMap::new();
+
+    for fasta_path in fasta_files {
+        for (name, mut sequence) in read_sequences_from_fasta(Path::new(fasta_path))? {
+            // seqwish uppercases, so soft-masked input must match uppercased
+            sequence.make_ascii_uppercase();
+            // The name smoothing gives this path, so the rule must match
+            let (key, start) = crate::smooth::parse_path_coords(&name);
+            exact_full_range_name
+                .entry(format!("{key}:{start}-{}", start + sequence.len()))
+                .or_insert_with(|| name.clone());
+            names_by_sequence
+                .entry(sequence.clone())
+                .or_default()
+                .push(name.clone());
+            expected_by_name.insert(name, sequence);
+        }
+    }
+
+    if expected_by_name.is_empty() {
+        return Ok(gfa.to_string());
+    }
+
+    let path_sequences = gfa_path_sequences(gfa)?;
+    let mut used_names = HashSet::new();
+    let mut rename: HashMap<String, String> = HashMap::new();
+
+    for (observed_name, observed_sequence) in path_sequences {
+        if expected_by_name
+            .get(&observed_name)
+            .is_some_and(|expected| expected == &observed_sequence)
+        {
+            used_names.insert(observed_name);
+            continue;
+        }
+
+        if let Some(original_name) = exact_full_range_name.get(&observed_name) {
+            if !used_names.contains(original_name)
+                && expected_by_name
+                    .get(original_name)
+                    .is_some_and(|expected| expected == &observed_sequence)
+            {
+                used_names.insert(original_name.clone());
+                rename.insert(observed_name, original_name.clone());
+                continue;
+            }
+        }
+
+        if let Some(candidates) = names_by_sequence.get(&observed_sequence) {
+            let available: Vec<&String> = candidates
+                .iter()
+                .filter(|name| !used_names.contains(*name))
+                .collect();
+            if available.len() == 1 {
+                let original_name = (*available[0]).clone();
+                used_names.insert(original_name.clone());
+                rename.insert(observed_name, original_name);
+            }
+        }
+    }
+
+    if rename.is_empty() {
+        return Ok(gfa.to_string());
+    }
+
+    let mut rewritten = String::with_capacity(gfa.len());
+    for line in gfa.lines() {
+        if let Some(rest) = line.strip_prefix("P\t") {
+            let mut parts = rest.splitn(3, '\t');
+            if let (Some(name), Some(steps), Some(overlaps)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                let replacement = rename.get(name).map(String::as_str).unwrap_or(name);
+                rewritten.push_str("P\t");
+                rewritten.push_str(replacement);
+                rewritten.push('\t');
+                rewritten.push_str(steps);
+                rewritten.push('\t');
+                rewritten.push_str(overlaps);
+                rewritten.push('\n');
+                continue;
+            }
+        }
+        rewritten.push_str(line);
+        rewritten.push('\n');
+    }
+    if !gfa.ends_with('\n') {
+        rewritten.pop();
+    }
+    Ok(rewritten)
+}
+
+fn gfa_path_sequences(gfa: &str) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let mut segments: HashMap<&str, &[u8]> = HashMap::new();
+    let mut paths = Vec::new();
+
+    for line in gfa.lines() {
+        let mut fields = line.split('\t');
+        match fields.next() {
+            Some("S") => {
+                if let (Some(id), Some(sequence)) = (fields.next(), fields.next()) {
+                    segments.insert(id, sequence.as_bytes());
+                }
+            }
+            Some("P") => {
+                let Some(name) = fields.next() else {
+                    continue;
+                };
+                let Some(steps) = fields.next() else {
+                    continue;
+                };
+                let mut sequence = Vec::new();
+                if steps != "*" {
+                    for step in steps.split(',').filter(|step| !step.is_empty()) {
+                        let (id, reverse) = if let Some(id) = step.strip_suffix('-') {
+                            (id, true)
+                        } else if let Some(id) = step.strip_suffix('+') {
+                            (id, false)
+                        } else {
+                            (step, false)
+                        };
+                        let Some(segment) = segments.get(id) else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("GFA path '{name}' references missing segment '{id}'"),
+                            ));
+                        };
+                        if reverse {
+                            sequence.extend(crate::graph::reverse_complement(segment));
+                        } else {
+                            sequence.extend_from_slice(segment);
+                        }
+                    }
+                }
+                paths.push((name.to_string(), sequence));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(paths)
+}
+
+/// Write every sequence of AGC archives to a temp FASTA in `temp_dir`.
+/// A sequence is named by its contig, or `contig@sample` when the
+/// contig name occurs in more than one sample.
+pub fn agc_to_temp_fasta(agc_files: &[String], temp_dir: &str) -> io::Result<tempfile::NamedTempFile> {
+    if let Some(other) = agc_files.iter().find(|f| !f.ends_with(".agc")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot mix AGC and FASTA input ('{other}')"),
+        ));
+    }
+    let index = crate::agc_index::AgcIndex::build_from_files(agc_files)?;
+    let fasta = tempfile::Builder::new()
+        .prefix("impg-graph-agc")
+        .suffix(".fa")
+        .tempfile_in(temp_dir)?;
+    let mut writer = BufWriter::new(fasta.as_file());
+    let (mut count, mut bp) = (0usize, 0usize);
+    for name in index.sequence_names() {
+        let len = index.get_sequence_length(&name)?;
+        let seq = index.fetch_sequence(&name, 0, len as i32)?;
+        writeln!(writer, ">{name}")?;
+        writer.write_all(&seq)?;
+        writer.write_all(b"\n")?;
+        count += 1;
+        bp += seq.len();
+    }
+    writer.flush()?;
+    drop(writer);
+    info!(
+        "Extracted {count} sequences ({bp} bp) from {} AGC file(s) to {}",
+        agc_files.len(),
+        fasta.path().display()
+    );
+    Ok(fasta)
+}
+
+/// Read sequences from a FASTA file path into `(name, sequence_bytes)` pairs.
+/// Used by the pair selection path in `build_graph()`.
+fn read_sequences_from_fasta(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let mut sequences = Vec::new();
+    crate::fasta::for_each_record(path, |name, seq| {
+        if !name.is_empty() {
+            sequences.push((name, seq));
+        }
+        Ok(())
+    })?;
+    // Sort by name for reproducibility (downstream pair selection assumes sorted order).
+    sequences.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(sequences)
+}
+
+/// Read sequences from FASTA files into (sequence, metadata) pairs.
+fn read_fasta_sequences(
+    fasta_paths: &[String],
+) -> io::Result<Vec<(String, crate::graph::SequenceMetadata)>> {
+    let mut sequences = Vec::new();
+
+    for path in fasta_paths {
+        crate::fasta::for_each_record(Path::new(path), |name, seq| {
+            if !name.is_empty() && !seq.is_empty() {
+                let seq = String::from_utf8(seq).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{path}: {e}"))
+                })?;
+                let seq_len = seq.len();
+                sequences.push((seq, metadata_from_fasta_header(&name, seq_len)));
+            }
+            Ok(())
+        })?;
+    }
+
+    // Sort by length descending
+    sequences.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    Ok(sequences)
+}
+
+/// Result of `align_sequences()`: holds temp files that must stay alive until consumed.
+pub struct AlignmentResult {
+    pub combined_fasta: tempfile::NamedTempFile,
+    pub filtered_paf: tempfile::NamedTempFile,
+    pub num_sequences: usize,
+    pub num_genomes: usize,
+}
+
+/// Apply the shared SweepGA PAF filter to alignments produced by any backend.
+///
+/// This keeps external-aligner PAF, syng-native PAF, and bubble-local
+/// replacement PAF on the same plane-sweep/scaffold-filter path before
+/// seqwish induction.
+pub fn filter_generated_paf(
+    paf_temp: tempfile::NamedTempFile,
+    avg_seq_len: u64,
+    config: &GraphBuildConfig,
+) -> io::Result<tempfile::NamedTempFile> {
+    let start_time = Instant::now();
+    if config.no_filter {
+        if config.show_progress {
+            info!(
+                "[graph::filter] {:.3}s Filtering disabled (--no-filter)",
+                start_time.elapsed().as_secs_f64()
+            );
+        }
+        return Ok(paf_temp);
+    }
+
+    // Derive the FilterConfig via sweepga's helper so the short-sequence
+    // scaffold-clamping logic stays in one place.
+    let align_cfg = SweepgaAlignConfig {
+        num_threads: config.num_threads,
+        num_mappings: config.num_mappings.clone(),
+        scaffold_jump: config.scaffold_jump,
+        scaffold_mass: config.scaffold_mass,
+        scaffold_filter: config.scaffold_filter.clone(),
+        overlap: config.overlap,
+        min_identity: config.min_identity,
+        scaffold_dist: config.scaffold_dist,
+        min_map_length: config.min_map_length,
+        ..SweepgaAlignConfig::default()
+    };
+    let filter_cfg = filter_config_from_align_cfg(&align_cfg, avg_seq_len);
+
+    if config.show_progress {
+        info!(
+            "[graph::filter] {:.3}s Filtering alignments with sweepga (n={}, scaffold_filter={})",
+            start_time.elapsed().as_secs_f64(),
+            config.num_mappings,
+            config.scaffold_filter
+        );
+    }
+
+    let filtered_paf_file = apply_paf_filter(paf_temp, filter_cfg)
+        .map_err(|e| io::Error::other(format!("Filtering failed: {}", e)))?;
+
+    if config.show_progress {
+        info!(
+            "[graph::filter] {:.3}s Filtering complete",
+            start_time.elapsed().as_secs_f64()
+        );
+    }
+
+    Ok(filtered_paf_file)
+}
+
+fn graph_wfmash_raw_num_mappings(
+    config: &GraphBuildConfig,
+    sequence_count: usize,
+) -> Option<usize> {
+    config.aligner.eq_ignore_ascii_case("wfmash").then(|| {
+        super::wfmash_num_mappings(&config.num_mappings, config.no_filter, sequence_count)
+    })
+}
+
+/// Run the alignment + filtering stages of the graph pipeline, returning
+/// the combined FASTA and filtered PAF as temp files.
+pub fn align_sequences(
+    fasta_files: &[String],
+    config: &GraphBuildConfig,
+) -> io::Result<AlignmentResult> {
+    let start_time = Instant::now();
+
+    // Validate inputs
+    if fasta_files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No sequence files provided",
+        ));
+    }
+
+    for path in fasta_files {
+        if !Path::new(path).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("FASTA file not found: {}", path),
+            ));
+        }
+    }
+
+    // 1) Count sequences and genomes
+    if config.show_progress {
+        info!(
+            "[graph::count] {:.3}s Counting sequences in {} FASTA file(s)",
+            start_time.elapsed().as_secs_f64(),
+            fasta_files.len()
+        );
+    }
+
+    let (num_sequences, num_genomes) = crate::commands::count_sequences_and_genomes(fasta_files)?;
+    // Delegate to sweepga's resolver
+    let fasta_paths: Vec<&Path> = fasta_files.iter().map(Path::new).collect();
+    let kmer_frequency = match config.frequency {
+        Some(f) => f,
+        None => sweepga::pansn::resolve_fastga_frequency(
+            None,
+            config.frequency_multiplier,
+            &fasta_paths,
+        )
+        .map_err(|e| io::Error::other(format!("Failed to resolve FastGA frequency: {e}")))?
+        .max(super::MIN_FASTGA_FREQUENCY),
+    };
+
+    if config.show_progress {
+        info!(
+            "[graph::count] {:.3}s Found {} sequences in {} genomes, using k-mer frequency {}",
+            start_time.elapsed().as_secs_f64(),
+            num_sequences,
+            num_genomes,
+            kmer_frequency
+        );
+    }
+
+    // 2) Create combined FASTA
+    let combined_fasta = tempfile::Builder::new().suffix(".fa").tempfile()?;
+    let mut total_bases: u64 = 0;
+    {
+        let mut writer = BufWriter::new(&combined_fasta);
+        for path in fasta_files {
+            for line in crate::fasta::open_reader(Path::new(path))?.lines() {
+                let line: String = line?;
+                if !line.starts_with('>') {
+                    total_bases += line.trim().len() as u64;
+                }
+                writeln!(writer, "{}", line)?;
+            }
+        }
+        writer.flush()?;
+    }
+
+    let avg_seq_len = if num_sequences > 0 {
+        total_bases / num_sequences as u64
+    } else {
+        0
+    };
+
+    if config.show_progress {
+        info!(
+            "[graph::combine] {:.3}s Combined FASTA files for alignment (avg seq len: {} bp)",
+            start_time.elapsed().as_secs_f64(),
+            avg_seq_len
+        );
+    }
+
+    // Debug: save combined FASTA
+    let debug_sequences = if config.debug_dir.is_some() {
+        read_sequences_from_fasta(combined_fasta.path()).ok()
+    } else {
+        None
+    };
+    if let Some(ref debug_dir) = config.debug_dir {
+        let dst = format!("{}/combined.fa", debug_dir);
+        std::fs::copy(combined_fasta.path(), &dst)?;
+        if let Some(seqs) = &debug_sequences {
+            crate::syng_graph::write_path_spelling_debug(Path::new(debug_dir), seqs)?;
+        }
+        info!("[graph::debug] Saved combined FASTA to {}", dst);
+    }
+
+    // Create FASTA index (.fai) — required by wfmash
+    if config.aligner == "wfmash" {
+        crate::faidx::open_reader(combined_fasta.path())
+            .map_err(|e| io::Error::other(format!("Failed to create FASTA index: {e}")))?;
+    }
+
+    // 3) Get PAF alignments
+    let paf_temp: tempfile::NamedTempFile = if let Some(ref input_paf) = config.input_paf {
+        if config.show_progress {
+            info!(
+                "[graph::align] {:.3}s Using provided PAF file: {}",
+                start_time.elapsed().as_secs_f64(),
+                input_paf
+            );
+        }
+        let paf_temp = tempfile::Builder::new().suffix(".paf").tempfile()?;
+        std::fs::copy(input_paf, paf_temp.path())?;
+        paf_temp
+    } else {
+        if config.show_progress {
+            info!(
+                "[graph::align] {:.3}s Running {} alignment (f={})",
+                start_time.elapsed().as_secs_f64(),
+                config.aligner,
+                kmer_frequency
+            );
+            if !matches!(config.sparsify, SparsificationStrategy::None) {
+                info!(
+                    "[graph::align] {:.3}s Sparsification: {}",
+                    start_time.elapsed().as_secs_f64(),
+                    config.sparsify.description()
+                );
+            }
+        }
+
+        let paf_temp = match &config.sparsify {
+            SparsificationStrategy::None | SparsificationStrategy::WfmashDensity(_) => {
+                let segment_length = None;
+                let wfmash_density =
+                    sweepga::orchestrator::resolve_wfmash_density(&config.sparsify, num_genomes);
+                let wfmash_num_mappings = graph_wfmash_raw_num_mappings(config, num_sequences);
+
+                if config.show_progress {
+                    if let Some(f) = wfmash_density {
+                        info!(
+                            "[graph::align] {:.3}s Wfmash mapping density: keeping {:.1}% of mappings ({} genomes)",
+                            start_time.elapsed().as_secs_f64(), f * 100.0, num_genomes
+                        );
+                    }
+                    if let Some(n) = wfmash_num_mappings {
+                        info!(
+                            "[graph::align] {:.3}s Wfmash raw mapping multiplicity: -n{}",
+                            start_time.elapsed().as_secs_f64(),
+                            n
+                        );
+                    }
+                }
+
+                // Build the per-call aligner only on the non-batched branch;
+                // the batched path constructs its own `BatchAligner` internally.
+                let result = match config.batch_bytes.as_deref() {
+                    None => {
+                        let aligner: Box<dyn Aligner> = create_aligner_adaptive(
+                            &config.aligner,
+                            kmer_frequency,
+                            config.num_threads,
+                            config.min_aln_length,
+                            config.map_pct_identity.clone(),
+                            config.temp_dir.clone(),
+                            segment_length,
+                            Some(avg_seq_len),
+                            wfmash_density,
+                            wfmash_num_mappings,
+                            None,
+                        )
+                        .map_err(|e| io::Error::other(format!("Failed to create aligner: {e}")))?;
+                        sweepga::align_self_paf_direct(aligner.as_ref(), combined_fasta.path())
+                    }
+                    Some(batch_bytes) => sweepga::align_self_paf_batched(
+                        combined_fasta.path(),
+                        &config.aligner,
+                        kmer_frequency,
+                        config.num_threads,
+                        config.min_aln_length,
+                        config.map_pct_identity.clone(),
+                        config.temp_dir.clone(),
+                        wfmash_density,
+                        None, // pairs_file: unsparsified path
+                        batch_bytes,
+                        !config.show_progress,
+                    ),
+                };
+                result.map_err(|e| {
+                    io::Error::other(format!("{} alignment failed: {}", config.aligner, e))
+                })?
+            }
+            _ => {
+                let sequences = read_sequences_from_fasta(combined_fasta.path())?;
+                let named_seqs: Vec<(String, &[u8])> = sequences
+                    .iter()
+                    .map(|(n, s)| (n.clone(), s.as_slice()))
+                    .collect();
+                let align_config = SweepgaAlignConfig {
+                    num_threads: config.num_threads,
+                    kmer_frequency,
+                    min_aln_length: config.min_aln_length,
+                    no_filter: true,
+                    sparsify: config.sparsify.clone(),
+                    mash_params: config.mash_params.clone(),
+                    aligner: config.aligner.clone(),
+                    temp_dir: config.temp_dir.clone(),
+                    map_pct_identity: config.map_pct_identity.clone(),
+                    batch_bytes: config.batch_bytes.clone(),
+                    ..SweepgaAlignConfig::default()
+                };
+                sweepga_align(&named_seqs, &align_config)
+                    .map_err(|e| io::Error::other(format!("sweepga alignment failed: {e}")))?
+            }
+        };
+
+        if config.show_progress {
+            info!(
+                "[graph::align] {:.3}s Alignment complete",
+                start_time.elapsed().as_secs_f64()
+            );
+        }
+        paf_temp
+    };
+
+    // Debug: save raw PAF
+    if let Some(ref debug_dir) = config.debug_dir {
+        let dst = format!("{}/raw.paf", debug_dir);
+        std::fs::copy(paf_temp.path(), &dst)?;
+        if let Some(seqs) = &debug_sequences {
+            crate::syng_graph::write_paf_stage_debug(
+                Path::new(debug_dir),
+                "raw",
+                seqs,
+                paf_temp.path(),
+            )?;
+        }
+        info!("[graph::debug] Saved raw PAF to {}", dst);
+    }
+
+    // 3.5) Apply filtering
+    let filtered_paf = filter_generated_paf(paf_temp, avg_seq_len, config)?;
+
+    // Debug: save filtered PAF
+    if let Some(ref debug_dir) = config.debug_dir {
+        let dst = format!("{}/filtered.paf", debug_dir);
+        std::fs::copy(filtered_paf.path(), &dst)?;
+        let final_dst = format!("{}/final.paf", debug_dir);
+        std::fs::copy(filtered_paf.path(), &final_dst)?;
+        if let Some(seqs) = &debug_sequences {
+            let debug_path = Path::new(debug_dir);
+            crate::syng_graph::write_paf_stage_debug(
+                debug_path,
+                "filtered",
+                seqs,
+                filtered_paf.path(),
+            )?;
+            crate::syng_graph::write_paf_stage_debug(
+                debug_path,
+                "final",
+                seqs,
+                filtered_paf.path(),
+            )?;
+        }
+        info!("[graph::debug] Saved filtered PAF to {}", dst);
+    }
+
+    Ok(AlignmentResult {
+        combined_fasta,
+        filtered_paf,
+        num_sequences,
+        num_genomes,
+    })
+}
+
+/// Build a pangenome graph using the partitioned GFA pipeline:
+/// align → build IMPG index → partition → per-partition engine → lace → gfaffix.
+pub fn run_graph_build_partitioned(
+    fasta_files: Vec<String>,
+    output: &str,
+    config: &GraphBuildConfig,
+    engine_opts: &crate::EngineOpts,
+    scoring_params: Option<(u8, u8, u8, u8, u8, u8)>,
+    partition_size: usize,
+    merge_distance: i32,
+) -> io::Result<()> {
+    use crate::alignment_record::AlignmentRecord;
+    use crate::impg::Impg;
+    use crate::seqidx::SequenceIndex;
+    use crate::sequence_index::UnifiedSequenceIndex;
+    use std::num::NonZeroUsize;
+
+    info!(
+        "[partitioned-graph] Building partitioned graph from {} FASTA file(s) with partition size {}",
+        fasta_files.len(),
+        partition_size
+    );
+
+    // 1. Align sequences
+    let aln_result = align_sequences(&fasta_files, config)?;
+
+    // 2. Parse filtered PAF into alignment records and build IMPG index
+    info!("[partitioned-graph] Building IMPG index from filtered PAF");
+    let paf_path = aln_result.filtered_paf.path().to_str().unwrap().to_string();
+    let paf_file = File::open(&paf_path)?;
+    let mut seq_index = SequenceIndex::new();
+    let records = crate::paf::parse_paf_file(
+        &paf_path,
+        paf_file,
+        NonZeroUsize::new(config.num_threads).unwrap(),
+        &mut seq_index,
+    )?;
+
+    let records_with_file: Vec<(Vec<AlignmentRecord>, String)> = vec![(records, paf_path.clone())];
+    let impg = Impg::from_multi_alignment_records(&records_with_file, seq_index, None, true)?;
+
+    // 3. Build UnifiedSequenceIndex from the combined FASTA
+    let combined_fasta_path = aln_result
+        .combined_fasta
+        .path()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let sequence_index = UnifiedSequenceIndex::from_files(&[combined_fasta_path])?;
+
+    // 4-5. Partition and build graphs, as `impg partition -o gfa`
+    let out_dir = tempfile::Builder::new()
+        .prefix("partitioned-graph")
+        .tempdir_in(config.temp_dir.as_deref().unwrap_or("."))?;
+    crate::commands::partition::partition_alignments(
+        &impg,
+        partition_size,
+        None,
+        "longest",
+        merge_distance,
+        None,
+        3000, // min_missing_size, `impg partition` default
+        3000, // min_boundary_distance, `impg partition` default
+        false,
+        2,   // max_depth
+        101, // min_transitive_len
+        10,  // min_distance_between_ranges
+        "gfa",
+        out_dir.path().to_str(),
+        Some(&sequence_index),
+        scoring_params,
+        false,
+        false,
+        false,
+        false,
+        engine_opts,
+        true, // rehome singleton slivers
+    )?;
+    let partitions_gfa = out_dir.path().join("partitions.gfa");
+    let final_gfa = if partitions_gfa.exists() {
+        std::fs::read_to_string(&partitions_gfa)?
+    } else {
+        info!("[partitioned-graph] No partitions found");
+        "H\tVN:Z:1.0\n".to_string()
+    };
+
+    // 6. Write output
+    crate::commands::write_text_to_path_or_stdout(output, &final_gfa, false)?;
+
+    info!("[partitioned-graph] Done");
     Ok(())
 }
 
-/// Resolve FASTA files from either direct list or file list
-fn resolve_fasta_files(
-    fasta_files: Vec<String>,
-    fasta_list: Option<String>,
-) -> io::Result<Vec<String>> {
-    match (fasta_files.is_empty(), fasta_list) {
-        (false, None) => {
-            // Validate all files exist
-            for file in &fasta_files {
-                if !Path::new(file).exists() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("FASTA file '{}' not found", file),
-                    ));
+/// Parse a FASTA header into SequenceMetadata.
+///
+/// Direct FASTA graph builds must preserve the input record name exactly in the
+/// emitted GFA `P` line. We still parse a trailing `name:start-end` suffix when
+/// present so ancillary metadata remains useful, but `path_name()` returns the
+/// original FASTA record name via `path_name_override`.
+fn metadata_from_fasta_header(header: &str, seq_len: usize) -> crate::graph::SequenceMetadata {
+    let path_name_override = Some(header.to_string());
+
+    // Try to parse trailing :start-end
+    if let Some(last_colon) = header.rfind(':') {
+        let (key, range_str) = header.split_at(last_colon);
+        let range_str = &range_str[1..]; // skip ':'
+        if let Some((start_str, end_str)) = range_str.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_str.parse::<i32>(), end_str.parse::<i32>()) {
+                if end > start {
+                    return crate::graph::SequenceMetadata {
+                        name: key.to_string(),
+                        start,
+                        size: seq_len as i32,
+                        strand: '+',
+                        total_length: (start + seq_len as i32) as usize,
+                        path_name_override,
+                    };
                 }
             }
-            Ok(fasta_files)
         }
-        (true, Some(list_file)) => {
-            let file = File::open(&list_file)?;
-            let reader = std::io::BufReader::new(file);
-            let mut files = Vec::new();
+    }
+    // Fallback: treat whole header as name
+    crate::graph::SequenceMetadata {
+        name: header.to_string(),
+        start: 0,
+        size: seq_len as i32,
+        strand: '+',
+        total_length: seq_len,
+        path_name_override,
+    }
+}
 
-            use std::io::BufRead;
-            for line in reader.lines() {
-                let line = line?;
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    if !Path::new(trimmed).exists() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("FASTA file '{}' not found", trimmed),
-                        ));
-                    }
-                    files.push(trimmed.to_string());
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            if files.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("No valid FASTA files found in list file: {}", list_file),
-                ));
-            }
+    #[test]
+    fn poa_graphs_use_global_spoa_alignment() {
+        let scoring = (1, 4, 6, 2, 26, 1);
+        let first = "AAAACCCC";
+        let second = "CCCCGGGG";
 
-            Ok(files)
-        }
-        (true, None) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Either --fasta-files or --fasta-list must be provided",
-        )),
-        (false, Some(_)) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Cannot specify both --fasta-files and --fasta-list",
-        )),
+        let (mut poa_graph, mut poa_engine) = crate::graph::poa_spoa_engine(scoring);
+        let (_, poa_alignment) = poa_engine.align(first, &poa_graph);
+        poa_graph.add_alignment(poa_alignment, first);
+        let (poa_score, _) = poa_engine.align(second, &poa_graph);
+
+        let (mut local_graph, mut local_engine) = crate::graph::build_spoa_engine(scoring);
+        let (_, local_alignment) = local_engine.align(first, &local_graph);
+        local_graph.add_alignment(local_alignment, first);
+        let (local_score, _) = local_engine.align(second, &local_graph);
+
+        let (mut global_graph, mut global_engine) = crate::graph::build_global_spoa_engine(scoring);
+        let (_, global_alignment) = global_engine.align(first, &global_graph);
+        global_graph.add_alignment(global_alignment, first);
+        let (global_score, _) = global_engine.align(second, &global_graph);
+
+        assert_eq!(poa_score, global_score);
+        assert_ne!(
+            poa_score, local_score,
+            "test fixture should distinguish global and local SPOA alignment scores"
+        );
+    }
+
+    #[test]
+    fn wfmash_raw_mapping_multiplicity_matches_local_filter_mode() {
+        let mut config = GraphBuildConfig {
+            aligner: "wfmash".to_string(),
+            no_filter: true,
+            num_mappings: "1:1".to_string(),
+            ..GraphBuildConfig::default()
+        };
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(45));
+
+        config.no_filter = false;
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(1));
+
+        config.num_mappings = "many:many".to_string();
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(45));
+
+        config.num_mappings = "3:7".to_string();
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(7));
+
+        config.aligner = "fastga".to_string();
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), None);
+    }
+
+    #[test]
+    fn restores_direct_fasta_coordinate_like_path_names_after_pggb_smoothing() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let fasta_path = dir.path().join("input.fa");
+        std::fs::write(
+            &fasta_path,
+            ">ref#0#fixture:1-27\nACGTACGTACGTCGATTACAGATTACA\n",
+        )
+        .expect("write FASTA");
+
+        let gfa = "\
+H\tVN:Z:1.0
+S\t1\tACGTACGTACGTCGATTACAGATTACA
+P\tref#0#fixture:1-28\t1+\t*
+";
+        let restored = restore_direct_fasta_path_names(
+            gfa,
+            &[fasta_path
+                .to_str()
+                .expect("temp FASTA path is UTF-8")
+                .to_string()],
+        )
+        .expect("restore path names");
+
+        assert!(restored.contains("P\tref#0#fixture:1-27\t1+\t*"));
+        assert!(!restored.contains("ref#0#fixture:1-28"));
+    }
+
+    /// impg render names paths "key:start-end(+)"; two of them with the
+    /// same sequence kept the smoothing name "key:start-end".
+    #[test]
+    fn restores_suffixed_and_plain_names_with_shared_sequences() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let fasta_path = dir.path().join("input.fa");
+        let seq = "ACGTACGTACGTCGATTACAGATTACA";
+        std::fs::write(
+            &fasta_path,
+            format!(">a#1#c:5-32(+)\n{seq}\n>b#1#c:9-36(+)\n{seq}\n>p1\n{seq}\n>p2\n{seq}\n"),
+        )
+        .expect("write FASTA");
+        let gfa = format!(
+            "H\tVN:Z:1.0\nS\t1\t{seq}\nP\ta#1#c:5-32\t1+\t*\nP\tb#1#c:9-36\t1+\t*\nP\tp1:0-27\t1+\t*\nP\tp2:0-27\t1+\t*\n"
+        );
+        let restored = restore_direct_fasta_path_names(
+            &gfa,
+            &[fasta_path.to_str().expect("temp FASTA path is UTF-8").to_string()],
+        )
+        .expect("restore path names");
+        let names: Vec<&str> = restored
+            .lines()
+            .filter_map(|l| l.strip_prefix("P\t")?.split('\t').next())
+            .collect();
+        assert_eq!(names, ["a#1#c:5-32(+)", "b#1#c:9-36(+)", "p1", "p2"]);
     }
 }

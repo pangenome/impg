@@ -2,7 +2,7 @@ use crate::impg::AdjustedInterval;
 use crate::impg_index::ImpgIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::{apply_subset_filter, SubsetFilter};
-use clap::ValueEnum;
+
 use coitrees::{COITree, Interval, IntervalTree};
 use log::{debug, info, warn};
 use rayon::prelude::*;
@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
+use sweepga::pansn::PanSnLevel;
 
 /// Blacklist data structure: sequence name -> interval tree of blacklisted ranges
 pub type Blacklist = FxHashMap<String, COITree<(), u32>>;
@@ -21,8 +22,8 @@ pub struct RefineConfig<'a> {
     pub span_bp: i32,
     /// Maximum per-side expansion; <=1 interpreted as fraction of the locus, >1 as absolute bp.
     pub max_extension: f64,
-    /// Aggregation mode used when counting boundary support.
-    pub support_mode: SupportMode,
+    /// Aggregation level used when counting boundary support (PanSN).
+    pub support_level: PanSnLevel,
     pub extension_step: i32,
     pub merge_distance: i32,
     pub min_identity: Option<f64>,
@@ -58,43 +59,13 @@ pub struct SupportEntity {
     pub end: i32,
 }
 
-/// How to aggregate PanSN identifiers when counting support.
-#[derive(Clone, Copy, Debug)]
-pub enum SupportMode {
-    Sequence,
-    Sample,
-    Haplotype,
-}
-
-/// CLI-level PanSN aggregation mode (sample/haplotype).
-#[derive(Copy, Clone, Debug, ValueEnum)]
-pub enum RefineSupportArg {
-    Sample,
-    Haplotype,
-}
-
-fn support_mode_label(mode: SupportMode) -> &'static str {
-    match mode {
-        SupportMode::Sequence => "sequences",
-        SupportMode::Sample => "samples",
-        SupportMode::Haplotype => "haplotypes",
-    }
-}
-
-impl From<RefineSupportArg> for SupportMode {
-    fn from(value: RefineSupportArg) -> Self {
-        match value {
-            RefineSupportArg::Sample => SupportMode::Sample,
-            RefineSupportArg::Haplotype => SupportMode::Haplotype,
-        }
-    }
-}
-
 struct SampleInterval {
     query_start: i32,
     query_end: i32,
     target_start: i32,
     target_end: i32,
+    /// Target ranges of the alignments merged into this interval
+    target_pieces: Vec<(i32, i32)>,
 }
 
 /// Candidate solution capturing a concrete left/right expansion and its support.
@@ -108,28 +79,52 @@ struct CandidateResult {
     support_entities: Vec<SupportEntity>,
 }
 
+fn validate_refine_config(config: &RefineConfig<'_>) -> io::Result<()> {
+    if config.extension_step <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "extension_step must be positive, got {}",
+                config.extension_step
+            ),
+        ));
+    }
+    if !config.max_extension.is_finite() || config.max_extension < 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "max_extension must be finite and non-negative, got {}",
+                config.max_extension
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Run the refinement procedure on the provided ranges
 pub fn run_refine(
     impg: &impl ImpgIndex,
     ranges: &[(String, (i32, i32), String)],
     config: RefineConfig<'_>,
 ) -> io::Result<Vec<RefineRecord>> {
+    validate_refine_config(&config)?;
+
     info!(
-        "Refining {} range(s) with support aggregated by {} (span_bp={}, max_extension={}, extension_step={})",
+        "Refining {} range(s) with support aggregated by {:?} (span_bp={}, max_extension={}, extension_step={})",
         ranges.len(),
-        support_mode_label(config.support_mode),
+        config.support_level,
         config.span_bp,
         config.max_extension,
         config.extension_step
     );
 
     if matches!(
-        config.support_mode,
-        SupportMode::Sample | SupportMode::Haplotype
+        config.support_level,
+        PanSnLevel::Sample | PanSnLevel::Haplotype
     ) {
         info!(
-            "Early termination enabled for {} aggregation",
-            support_mode_label(config.support_mode)
+            "Early termination enabled for {:?} aggregation",
+            config.support_level
         );
     }
 
@@ -217,24 +212,23 @@ fn refine_single_range(
 
     // Compute max possible entities once for pansn-mode
     let max_entities = if matches!(
-        config.support_mode,
-        SupportMode::Sample | SupportMode::Haplotype
+        config.support_level,
+        PanSnLevel::Sample | PanSnLevel::Haplotype
     ) {
-        let max = compute_max_entities(impg, target_id, config.support_mode, config.subset_filter);
+        let max = compute_max_entities(impg, target_id, config.support_level, config.subset_filter);
         debug!(
-            "Maximum possible {} for target {}: {}",
-            support_mode_label(config.support_mode),
-            chrom,
-            max
+            "Maximum possible {:?} for target {}: {}",
+            config.support_level, chrom, max
         );
         Some(max)
     } else {
         None
     };
 
-    // Pre-populate CIGAR cache for max interval (if not using transitive queries)
+    // Pre-populate CIGAR cache for max interval (if not using transitive queries).
+    // Approximate mode never reads a CIGAR, so the cache stays empty.
     let mut cigar_cache: FxHashMap<(u32, u64), Vec<crate::impg::CigarOp>> = FxHashMap::default();
-    if !config.use_transitive_bfs && !config.use_transitive_dfs {
+    if !config.use_transitive_bfs && !config.use_transitive_dfs && !config.approximate_mode {
         let max_start = orig_start.saturating_sub(max_extension_bp).max(0);
         let max_end = orig_end.saturating_add(max_extension_bp).min(seq_len);
         debug!(
@@ -268,7 +262,7 @@ fn refine_single_range(
         orig_end
     );
 
-    let evaluate = |left: i32, right: i32| -> Option<CandidateResult> {
+    let evaluate = |left: i32, right: i32| -> io::Result<Option<CandidateResult>> {
         evaluate_candidate(
             impg,
             target_id,
@@ -284,6 +278,14 @@ fn refine_single_range(
             &cigar_cache,
         )
     };
+    let reduce_candidates =
+        |candidates: Vec<io::Result<CandidateResult>>| -> io::Result<Option<CandidateResult>> {
+            let mut best = None;
+            for candidate in candidates {
+                best = update_best_candidate(best, candidate?);
+            }
+            Ok(best)
+        };
 
     // Helper to check if candidate has reached maximum support
     let check_max = |candidate: &Option<CandidateResult>| -> bool {
@@ -297,7 +299,7 @@ fn refine_single_range(
     let mut best_candidate: Option<CandidateResult> = None;
 
     // Evaluate baseline (0,0) first
-    let baseline_candidate = evaluate(0, 0);
+    let baseline_candidate = evaluate(0, 0)?;
     let original_support_count = baseline_candidate
         .as_ref()
         .map(|c| c.support_count)
@@ -319,12 +321,17 @@ fn refine_single_range(
         );
     } else {
         // Search for minimal left extension, excluding 0 (already evaluated as baseline)
-        if let Some(candidate) = flanks
-            .par_iter()
-            .filter(|&&left| left > 0)
-            .filter_map(|&left| evaluate(left, 0))
-            .reduce_with(better_candidate)
-        {
+        if let Some(candidate) = reduce_candidates(
+            flanks
+                .par_iter()
+                .filter(|&&left| left > 0)
+                .filter_map(|&left| match evaluate(left, 0) {
+                    Ok(Some(candidate)) => Some(Ok(candidate)),
+                    Ok(None) => None,
+                    Err(err) => Some(Err(err)),
+                })
+                .collect(),
+        )? {
             best_candidate = update_best_candidate(best_candidate, candidate);
         }
 
@@ -345,11 +352,17 @@ fn refine_single_range(
                 .unwrap_or(0);
 
             // Next, keep the chosen left flank fixed and look for the best right expansion.
-            if let Some(candidate) = flanks
-                .par_iter()
-                .filter_map(|&right| evaluate(left_fixed, right))
-                .reduce_with(better_candidate)
-            {
+            if let Some(candidate) = reduce_candidates(
+                flanks
+                    .par_iter()
+                    .filter(|&&right| right != 0)
+                    .filter_map(|&right| match evaluate(left_fixed, right) {
+                        Ok(Some(candidate)) => Some(Ok(candidate)),
+                        Ok(None) => None,
+                        Err(err) => Some(Err(err)),
+                    })
+                    .collect(),
+            )? {
                 best_candidate = update_best_candidate(best_candidate, candidate);
             }
 
@@ -370,11 +383,17 @@ fn refine_single_range(
                     .unwrap_or(0);
 
                 // Finally, re-optimise the left flank while holding the right flank steady to capture asymmetric trade-offs.
-                if let Some(candidate) = flanks
-                    .par_iter()
-                    .filter_map(|&left| evaluate(left, right_fixed))
-                    .reduce_with(better_candidate)
-                {
+                if let Some(candidate) = reduce_candidates(
+                    flanks
+                        .par_iter()
+                        .filter(|&&left| left != left_fixed)
+                        .filter_map(|&left| match evaluate(left, right_fixed) {
+                            Ok(Some(candidate)) => Some(Ok(candidate)),
+                            Ok(None) => None,
+                            Err(err) => Some(Err(err)),
+                        })
+                        .collect(),
+                )? {
                     best_candidate = update_best_candidate(best_candidate, candidate);
                 }
             }
@@ -392,13 +411,13 @@ fn refine_single_range(
     };
 
     debug!(
-        "Selected flanks left={}bp right={}bp for region {}:{}-{} (supporting {}: {} -> {})",
+        "Selected flanks left={}bp right={}bp for region {}:{}-{} (supporting {:?}: {} -> {})",
         best_candidate.left_extension,
         best_candidate.right_extension,
         chrom,
         best_candidate.start,
         best_candidate.end,
-        support_mode_label(config.support_mode),
+        config.support_level,
         original_support_count,
         best_candidate.support_count
     );
@@ -432,7 +451,7 @@ fn evaluate_candidate(
     sequence_index: Option<&UnifiedSequenceIndex>,
     max_entities: Option<usize>,
     cigar_cache: &FxHashMap<(u32, u64), Vec<crate::impg::CigarOp>>,
-) -> Option<CandidateResult> {
+) -> io::Result<Option<CandidateResult>> {
     let tentative_start = orig_start.saturating_sub(left_flank);
     let tentative_end = orig_end.saturating_add(right_flank);
 
@@ -444,7 +463,7 @@ fn evaluate_candidate(
             "Skipping non-positive range {}:{}-{} after applying flanks L{} R{}",
             chrom, start, end, left_flank, right_flank
         );
-        return None;
+        return Ok(None);
     }
 
     let mut overlaps = Vec::new();
@@ -456,13 +475,13 @@ fn evaluate_candidate(
         sequence_index,
         &mut overlaps,
         cigar_cache,
-    );
+    )?;
 
     apply_subset_filter(impg, target_id, &mut overlaps, config.subset_filter);
 
     let stats = compute_supporting_stats(
         impg,
-        config.support_mode,
+        config.support_level,
         target_id,
         &overlaps,
         start,
@@ -485,7 +504,7 @@ fn evaluate_candidate(
         support_entities: stats.survivors,
     };
 
-    Some(candidate)
+    Ok(Some(candidate))
 }
 
 fn query_overlaps(
@@ -496,7 +515,7 @@ fn query_overlaps(
     sequence_index: Option<&UnifiedSequenceIndex>,
     buffer: &mut Vec<AdjustedInterval>,
     cigar_cache: &FxHashMap<(u32, u64), Vec<crate::impg::CigarOp>>,
-) {
+) -> io::Result<()> {
     buffer.clear();
 
     let mut results = if config.use_transitive_bfs {
@@ -514,7 +533,8 @@ fn query_overlaps(
             sequence_index,
             config.approximate_mode,
             config.subset_filter,
-        )
+            false, // Refine counts spans: strand does not matter
+        )?
     } else if config.use_transitive_dfs {
         impg.query_transitive_dfs(
             target_id,
@@ -530,9 +550,10 @@ fn query_overlaps(
             sequence_index,
             config.approximate_mode,
             config.subset_filter,
-        )
+            false, // Refine counts spans: strand does not matter
+        )?
     } else {
-        let mut res = impg.query_with_cache(
+        impg.query_with_cache(
             target_id,
             range.0,
             range.1,
@@ -540,26 +561,12 @@ fn query_overlaps(
             config.min_identity,
             sequence_index,
             cigar_cache,
-        );
-
-        // Apply subset filter for non-transitive queries (transitive queries filter during exploration)
-        if let Some(filter) = config.subset_filter {
-            crate::subset_filter::apply_subset_filter(impg, target_id, &mut res, Some(filter));
-        }
-
-        res
+            config.approximate_mode,
+        )?
     };
 
     buffer.append(&mut results);
-}
-
-/// Return whichever candidate ranks higher according to `compare_candidates`.
-fn better_candidate(a: CandidateResult, b: CandidateResult) -> CandidateResult {
-    if compare_candidates(&a, &b) == Ordering::Greater {
-        a
-    } else {
-        b
-    }
+    Ok(())
 }
 
 /// Maintain the best-so-far candidate when combining sequential passes.
@@ -609,7 +616,7 @@ struct SupportStats {
 fn compute_max_entities(
     impg: &impl ImpgIndex,
     target_id: u32,
-    mode: SupportMode,
+    level: PanSnLevel,
     subset_filter: Option<&SubsetFilter>,
 ) -> usize {
     let mut unique_entities = FxHashSet::default();
@@ -618,7 +625,7 @@ fn compute_max_entities(
     let target_key = impg
         .seq_index()
         .get_name(target_id)
-        .and_then(|name| pansn_key(name, mode));
+        .and_then(|name| sweepga::pansn::extract_pansn_key(name, level));
 
     // Get or load the interval tree for this target (handles lazy loading)
     if let Some(tree) = impg.get_or_load_tree(target_id) {
@@ -636,7 +643,7 @@ fn compute_max_entities(
                     }
                 }
 
-                if let Some(key) = pansn_key(name, mode) {
+                if let Some(key) = sweepga::pansn::extract_pansn_key(name, level) {
                     // Exclude the target's entity key
                     if Some(&key) != target_key.as_ref() {
                         unique_entities.insert(key);
@@ -651,7 +658,7 @@ fn compute_max_entities(
 
 fn compute_supporting_stats(
     impg: &impl ImpgIndex,
-    mode: SupportMode,
+    level: PanSnLevel,
     target_id: u32,
     overlaps: &[AdjustedInterval],
     region_start: i32,
@@ -663,7 +670,7 @@ fn compute_supporting_stats(
 ) -> SupportStats {
     let (aggregated, survivors) = compute_support_sets(
         impg,
-        mode,
+        level,
         target_id,
         overlaps,
         region_start,
@@ -682,7 +689,7 @@ fn compute_supporting_stats(
 
 fn compute_support_sets(
     impg: &impl ImpgIndex,
-    mode: SupportMode,
+    level: PanSnLevel,
     target_id: u32,
     overlaps: &[AdjustedInterval],
     region_start: i32,
@@ -695,7 +702,7 @@ fn compute_support_sets(
     let mut aggregated = FxHashSet::default();
     let mut sequence_ranges: FxHashMap<String, (i32, i32)> = FxHashMap::default();
 
-    if overlaps.len() <= 1 {
+    if overlaps.is_empty() {
         return (aggregated, Vec::new());
     }
 
@@ -719,26 +726,18 @@ fn compute_support_sets(
                 query_end: q_end,
                 target_start: t_start,
                 target_end: t_end,
+                target_pieces: vec![(t_start, t_end)],
             });
     }
 
     let effective_span = (region_end - region_start).max(0).min(span_bp.max(0));
-    let left_threshold = region_start + effective_span;
-    let right_threshold = region_end - effective_span;
 
     for (sample_id, intervals) in per_sample {
         let merged = merge_intervals(intervals, merge_distance);
 
         let mut query_range: Option<(i32, i32)> = None;
         for interval in &merged {
-            if covers_boundaries(
-                interval.target_start,
-                interval.target_end,
-                region_start,
-                region_end,
-                left_threshold,
-                right_threshold,
-            ) {
+            if covers_boundaries(interval, region_start, region_end, effective_span) {
                 let q_start = interval.query_start.min(interval.query_end);
                 let q_end = interval.query_start.max(interval.query_end);
                 query_range = Some(match query_range {
@@ -771,7 +770,7 @@ fn compute_support_sets(
                 .or_insert((q_start, q_end));
             entry.0 = entry.0.min(q_start);
             entry.1 = entry.1.max(q_end);
-            if let Some(key) = pansn_key(name, mode) {
+            if let Some(key) = sweepga::pansn::extract_pansn_key(name, level) {
                 aggregated.insert(key);
                 // Early termination: if we've reached the maximum possible entities, stop
                 if let Some(max) = max_possible {
@@ -800,18 +799,54 @@ fn compute_support_sets(
     (aggregated, survivors)
 }
 
+/// True if the merged interval spans the region and its alignments cover
+/// at least `span` target bases inside each boundary window.
 fn covers_boundaries(
-    interval_start: i32,
-    interval_end: i32,
+    interval: &SampleInterval,
     region_start: i32,
     region_end: i32,
-    left_threshold: i32,
-    right_threshold: i32,
+    span: i32,
 ) -> bool {
-    interval_start <= region_start
-        && interval_end >= region_end
-        && interval_end >= left_threshold
-        && interval_start <= right_threshold
+    if interval.target_start > region_start || interval.target_end < region_end {
+        return false;
+    }
+    if span <= 0 {
+        return true;
+    }
+    covered_bases(&interval.target_pieces, region_start, region_start + span) >= span
+        && covered_bases(&interval.target_pieces, region_end - span, region_end) >= span
+}
+
+/// Bases of `[start, end)` covered by the union of `pieces`.
+fn covered_bases(pieces: &[(i32, i32)], start: i32, end: i32) -> i32 {
+    if end <= start || pieces.is_empty() {
+        return 0;
+    }
+    if pieces.len() == 1 {
+        let (s, e) = pieces[0];
+        return (e.min(end) - s.max(start)).max(0);
+    }
+    let mut clipped: Vec<_> = pieces
+        .iter()
+        .filter_map(|&(s, e)| {
+            let cs = s.max(start);
+            let ce = e.min(end);
+            (cs < ce).then_some((cs, ce))
+        })
+        .collect();
+    if clipped.is_empty() {
+        return 0;
+    }
+    clipped.sort_unstable();
+    let mut covered_to = start;
+    clipped
+        .into_iter()
+        .map(|(s, e)| {
+            let n = (e - s.max(covered_to)).max(0);
+            covered_to = covered_to.max(e);
+            n
+        })
+        .sum()
 }
 
 fn merge_intervals(mut intervals: Vec<SampleInterval>, merge_distance: i32) -> Vec<SampleInterval> {
@@ -839,6 +874,7 @@ fn merge_intervals(mut intervals: Vec<SampleInterval>, merge_distance: i32) -> V
             current.query_end = current.query_end.max(next.query_end);
             current.target_start = current.target_start.min(next.target_start);
             current.target_end = current.target_end.max(next.target_end);
+            current.target_pieces.extend(next.target_pieces);
         } else {
             merged.push(current);
             current = next;
@@ -853,28 +889,25 @@ fn should_merge(a: &SampleInterval, b: &SampleInterval, merge_distance: i32) -> 
     if merge_distance < 0 {
         return false;
     }
+    // Endpoint adjacency; abs_diff cannot overflow
     let distance = merge_distance as u32;
-    let query_adjacent = a
-        .query_end
-        .abs_diff(b.query_start)
-        .min(a.query_start.abs_diff(b.query_end))
-        <= distance;
-    let target_adjacent = a
-        .target_end
-        .abs_diff(b.target_start)
-        .min(a.target_start.abs_diff(b.target_end))
-        <= distance;
-    query_adjacent || target_adjacent
+    let adjacent = |a0: i32, a1: i32, b0: i32, b1: i32| {
+        a1.abs_diff(b0).min(a0.abs_diff(b1)) <= distance
+    };
+    adjacent(a.query_start, a.query_end, b.query_start, b.query_end)
+        || adjacent(a.target_start, a.target_end, b.target_start, b.target_end)
 }
 
 fn build_flanks(max_extension: i32, step: i32) -> Vec<i32> {
+    if max_extension <= 0 {
+        return vec![0];
+    }
+    if step <= 0 {
+        return vec![0, max_extension];
+    }
+
     let mut flanks = Vec::new();
     let mut current = 0;
-
-    if max_extension == 0 {
-        flanks.push(0);
-        return flanks;
-    }
 
     while current <= max_extension {
         flanks.push(current);
@@ -892,33 +925,6 @@ fn build_flanks(max_extension: i32, step: i32) -> Vec<i32> {
     flanks.dedup();
     flanks
 }
-fn pansn_key(name: &str, mode: SupportMode) -> Option<String> {
-    match mode {
-        SupportMode::Sequence => Some(name.to_string()),
-        SupportMode::Sample => {
-            let base = name.split(':').next().unwrap_or(name);
-            let sample = base.split('#').next().unwrap_or(base).trim();
-            if sample.is_empty() {
-                None
-            } else {
-                Some(sample.to_string())
-            }
-        }
-        SupportMode::Haplotype => {
-            let base = name.split(':').next().unwrap_or(name);
-            let mut parts = base.split('#');
-            let sample = parts.next().unwrap_or("").trim();
-            if sample.is_empty() {
-                return None;
-            }
-            match parts.next() {
-                Some(hap) if !hap.is_empty() => Some(format!("{sample}#{hap}")),
-                _ => Some(sample.to_string()),
-            }
-        }
-    }
-}
-
 /// Parse a BED file to build a blacklist of ranges.
 /// Returns a HashMap where keys are sequence names and values are interval trees.
 pub fn parse_blacklist_bed(path: &str) -> io::Result<Blacklist> {
@@ -990,4 +996,83 @@ pub fn parse_blacklist_bed(path: &str) -> io::Result<Blacklist> {
     }
 
     Ok(blacklist)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_bp_counts_aligned_bases_at_each_edge() {
+        let piece = |s, e| SampleInterval {
+            query_start: s,
+            query_end: e,
+            target_start: s,
+            target_end: e,
+            target_pieces: vec![(s, e)],
+        };
+        // 10 bp at the left edge, a 50 kb gap, then the rest
+        let mut merged =
+            merge_intervals(vec![piece(1_000, 1_010), piece(51_010, 100_000)], 200_000);
+        assert_eq!(merged.len(), 1);
+        let b = merged.pop().unwrap();
+        assert!(covers_boundaries(&b, 1_000, 100_000, 10));
+        assert!(!covers_boundaries(&b, 1_000, 100_000, 1_000));
+        assert!(!covers_boundaries(&b, 900, 100_000, 0));
+        assert_eq!(
+            covered_bases(&[(0, 600), (500, 1_200), (1_500, 9_000)], 0, 2_000),
+            1_700
+        );
+    }
+
+    #[test]
+    fn should_merge_needs_endpoints_within_distance() {
+        let interval = |s, e| SampleInterval {
+            query_start: s,
+            query_end: e,
+            target_start: 10_000 + s,
+            target_end: 10_000 + e,
+            target_pieces: vec![(10_000 + s, 10_000 + e)],
+        };
+        // Adjacent endpoints merge, in both orders
+        assert!(should_merge(&interval(0, 1_000), &interval(1_100, 2_000), 100));
+        assert!(should_merge(&interval(1_100, 2_000), &interval(0, 1_000), 100));
+        assert!(!should_merge(&interval(0, 1_000), &interval(1_200, 2_000), 100));
+        // Overlap with far endpoints does not merge
+        assert!(!should_merge(&interval(0, 10_000), &interval(5_000, 15_000), 100));
+        // Extreme coordinates do not overflow
+        assert!(!should_merge(&interval(i32::MIN + 20_000, 0), &interval(i32::MAX - 20_000, i32::MAX - 10_001), 100));
+        assert!(!should_merge(&interval(0, 1_000), &interval(1_000, 2_000), -1));
+    }
+
+    #[test]
+    fn validate_refine_config_and_build_flanks_reject_invalid_steps() {
+        assert_eq!(build_flanks(100, 0), vec![0, 100]);
+        let mut config = RefineConfig {
+            span_bp: 100,
+            max_extension: 0.5,
+            support_level: PanSnLevel::Sample,
+            extension_step: 0,
+            merge_distance: 1000,
+            min_identity: None,
+            use_transitive_bfs: false,
+            use_transitive_dfs: false,
+            max_transitive_depth: 0,
+            min_transitive_len: 0,
+            min_distance_between_ranges: 0,
+            subset_filter: None,
+            blacklist: None,
+            approximate_mode: false,
+        };
+        assert_eq!(
+            validate_refine_config(&config).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        config.extension_step = 100;
+        config.max_extension = f64::NAN;
+        assert_eq!(
+            validate_refine_config(&config).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }

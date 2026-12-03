@@ -5,17 +5,18 @@
 //! the same interface to query commands, making the multi-index logic invisible
 //! to callers.
 
+use crate::alignment_record::Strand;
 use crate::impg::{AdjustedInterval, CigarOp, Impg, QueryMetadata, SortedRanges};
 use crate::multi_impg::MultiImpg;
 use crate::seqidx::SequenceIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::SubsetFilter;
-use coitrees::BasicCOITree;
+use coitrees::{BasicCOITree, IntervalTree};
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
-/// Raw alignment interval without CIGAR projection, for fast depth computation.
-/// Contains only the coordinate metadata stored in the interval tree nodes.
+/// One alignment entry of an interval tree, with the coordinates stored in the
+/// index: no CIGAR is read and nothing is projected.
 #[derive(Debug, Clone)]
 pub struct RawAlignmentInterval {
     pub target_start: i32,
@@ -24,6 +25,35 @@ pub struct RawAlignmentInterval {
     pub query_start: i32,
     pub query_end: i32,
     pub is_reverse: bool,
+}
+
+/// Append the entries of `tree` that overlap `range` (all entries with `None`)
+/// to `out`, translating query ids with `map_query_id`. Entries it maps to
+/// `None` are left out.
+pub(crate) fn push_raw_alignments(
+    tree: &BasicCOITree<QueryMetadata, u32>,
+    range: Option<(i32, i32)>,
+    map_query_id: impl Fn(u32) -> Option<u32>,
+    out: &mut Vec<RawAlignmentInterval>,
+) {
+    let mut push = |first: i32, last: i32, metadata: &QueryMetadata| {
+        if let Some(query_id) = map_query_id(metadata.query_id()) {
+            out.push(RawAlignmentInterval {
+                target_start: first,
+                target_end: last,
+                query_id,
+                query_start: metadata.query_start(),
+                query_end: metadata.query_end(),
+                is_reverse: metadata.strand() == Strand::Reverse,
+            });
+        }
+    };
+    match range {
+        Some((start, end)) => tree.query(start, end, |iv| push(iv.first, iv.last, &iv.metadata)),
+        None => tree
+            .iter()
+            .for_each(|iv| push(iv.first, iv.last, iv.metadata)),
+    }
 }
 
 /// Trait for IMPG index operations.
@@ -44,9 +74,13 @@ pub trait ImpgIndex: Send + Sync {
         min_gap_compressed_identity: Option<f64>,
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
-    ) -> Vec<AdjustedInterval>;
+    ) -> io::Result<Vec<AdjustedInterval>>;
 
     /// Query with pre-populated CIGAR cache for efficiency.
+    /// Query a range, reusing cached CIGARs. With `approximate_mode` the
+    /// projection interpolates from the segment boundaries instead, and no
+    /// CIGAR or sequence is read.
+    #[allow(clippy::too_many_arguments)]
     fn query_with_cache(
         &self,
         target_id: u32,
@@ -56,7 +90,8 @@ pub trait ImpgIndex: Send + Sync {
         min_gap_compressed_identity: Option<f64>,
         sequence_index: Option<&UnifiedSequenceIndex>,
         cigar_cache: &FxHashMap<(u32, u64), Vec<CigarOp>>,
-    ) -> Vec<AdjustedInterval>;
+        approximate_mode: bool,
+    ) -> io::Result<Vec<AdjustedInterval>>;
 
     /// Populate CIGAR cache for a region.
     fn populate_cigar_cache(
@@ -85,7 +120,8 @@ pub trait ImpgIndex: Send + Sync {
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
         subset_filter: Option<&SubsetFilter>,
-    ) -> Vec<AdjustedInterval>;
+        compose_strand: bool,
+    ) -> io::Result<Vec<AdjustedInterval>>;
 
     /// Transitive query using breadth-first search.
     fn query_transitive_bfs(
@@ -103,7 +139,8 @@ pub trait ImpgIndex: Send + Sync {
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
         subset_filter: Option<&SubsetFilter>,
-    ) -> Vec<AdjustedInterval>;
+        compose_strand: bool,
+    ) -> io::Result<Vec<AdjustedInterval>>;
 
     /// Get or load an interval tree for a target sequence.
     fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>>;
@@ -114,6 +151,17 @@ pub trait ImpgIndex: Send + Sync {
     /// Remove a cached tree from memory (for memory management).
     fn remove_cached_tree(&self, target_id: u32);
 
+    /// Whether `remove_cached_tree(target_id)` can be undone by loading the
+    /// tree again.
+    ///
+    /// A caller that walks every tree twice (`impg stats` does) may only evict
+    /// a tree it can get back. An index held in memory cannot: it has no file
+    /// to read the tree from.
+    fn can_reload_tree(&self, target_id: u32) -> bool {
+        let _ = target_id;
+        true
+    }
+
     /// Get number of targets with trees.
     fn num_targets(&self) -> usize {
         self.target_ids().len()
@@ -122,47 +170,29 @@ pub trait ImpgIndex: Send + Sync {
     /// Get the sequence files (FASTA/AGC) associated with this index.
     fn sequence_files(&self) -> &[String];
 
-    /// Query alignments where the specified sequence is the QUERY (reverse direction).
-    /// Returns: Vec of (query_start, query_end, target_id) tuples
-    fn query_reverse_for_depth(&self, query_id: u32) -> Vec<(i32, i32, u32)>;
-
-    /// Build a lightweight reverse index: query_id -> [target_ids that have alignments with this query]
-    fn build_query_to_targets_map(&self) -> FxHashMap<u32, Vec<u32>>;
-
-    /// Query reverse alignments using a pre-built query_to_targets map.
-    fn query_reverse_for_depth_with_map(
+    /// Alignment entries stored for `target_id` that overlap `range` (all of
+    /// them with `None`), with their indexed coordinates and query ids in this
+    /// index's sequence ids. Reads no CIGAR, so it is much cheaper than `query`.
+    fn raw_alignments(
         &self,
-        query_id: u32,
-        query_to_targets: &FxHashMap<u32, Vec<u32>>,
-    ) -> Vec<(i32, i32, u32)>;
+        target_id: u32,
+        range: Option<(i32, i32)>,
+    ) -> io::Result<Vec<RawAlignmentInterval>> {
+        let mut out = Vec::new();
+        if let Some(tree) = self.get_or_load_tree(target_id) {
+            push_raw_alignments(&tree, range, Some, &mut out);
+        }
+        Ok(out)
+    }
 
-    /// Clear tree cache to free memory.
-    fn clear_tree_cache(&self);
-
-    /// Clear sub-index cache (MultiImpg only) to free memory.
-    /// For single Impg, this is a no-op.
-    /// Useful for depth computation with many alignment files to bound peak memory.
-    fn clear_sub_index_cache(&self);
-
-    /// Enable or disable tree caching.
-    /// When disabled, trees loaded from disk are not stored in the cache,
-    /// bounding peak memory for transitive queries.
-    fn set_tree_cache_enabled(&self, enabled: bool);
-
-    /// Check if this index was built with bidirectional mode.
-    /// Bidirectional indices contain both A→B and B→A entries for each alignment,
-    /// eliminating the need for a separate reverse index in depth calculations.
-    fn is_bidirectional(&self) -> bool;
-
-    /// Iterate all alignment intervals for a target sequence, returning raw coordinates
-    /// without CIGAR projection. Much faster than query() for bulk operations like depth.
-    /// For MultiImpg, this merges results from all sub-indices that contain the target.
-    fn query_raw_intervals(&self, target_id: u32) -> Vec<RawAlignmentInterval>;
-
-    /// Query only alignment intervals that overlap a specific range [start, end) on a target sequence.
-    /// Returns raw coordinates without CIGAR projection, using coitrees range query for O(n+k) performance.
-    /// Much more efficient than query_raw_intervals() when only a subset of intervals is needed (e.g., BFS).
-    fn query_raw_overlapping(&self, target_id: u32, start: i32, end: i32) -> Vec<RawAlignmentInterval>;
+    /// Access the underlying `SyngIndex` if this implementation is
+    /// backed by syng (`SyngImpgWrapper`). Used by the syng-native
+    /// graph engine to re-query anchor chains for anchor-seeded
+    /// gap-only BiWFA. Default returns `None` so alignment-backed
+    /// implementations don't need to implement this.
+    fn syng_index_ref(&self) -> Option<&crate::syng::SyngIndex> {
+        None
+    }
 }
 
 /// Enum wrapper that can hold either a single `Impg` or a `MultiImpg`.
@@ -212,9 +242,9 @@ impl ImpgIndex for ImpgWrapper {
         min_gap_compressed_identity: Option<f64>,
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
-    ) -> Vec<AdjustedInterval> {
+    ) -> io::Result<Vec<AdjustedInterval>> {
         match self {
-            ImpgWrapper::Single(impg) => impg.query(
+            ImpgWrapper::Single(impg) => Ok(impg.query(
                 target_id,
                 range_start,
                 range_end,
@@ -222,8 +252,9 @@ impl ImpgIndex for ImpgWrapper {
                 min_gap_compressed_identity,
                 sequence_index,
                 approximate_mode,
-            ),
-            ImpgWrapper::Multi(multi) => multi.query(
+            )),
+            ImpgWrapper::Multi(multi) => ImpgIndex::query(
+                multi,
                 target_id,
                 range_start,
                 range_end,
@@ -244,9 +275,10 @@ impl ImpgIndex for ImpgWrapper {
         min_gap_compressed_identity: Option<f64>,
         sequence_index: Option<&UnifiedSequenceIndex>,
         cigar_cache: &FxHashMap<(u32, u64), Vec<CigarOp>>,
-    ) -> Vec<AdjustedInterval> {
+        approximate_mode: bool,
+    ) -> io::Result<Vec<AdjustedInterval>> {
         match self {
-            ImpgWrapper::Single(impg) => impg.query_with_cache(
+            ImpgWrapper::Single(impg) => Ok(impg.query_with_cache(
                 target_id,
                 range_start,
                 range_end,
@@ -254,8 +286,10 @@ impl ImpgIndex for ImpgWrapper {
                 min_gap_compressed_identity,
                 sequence_index,
                 cigar_cache,
-            ),
-            ImpgWrapper::Multi(multi) => multi.query_with_cache(
+                approximate_mode,
+            )),
+            ImpgWrapper::Multi(multi) => ImpgIndex::query_with_cache(
+                multi,
                 target_id,
                 range_start,
                 range_end,
@@ -263,6 +297,7 @@ impl ImpgIndex for ImpgWrapper {
                 min_gap_compressed_identity,
                 sequence_index,
                 cigar_cache,
+                approximate_mode,
             ),
         }
     }
@@ -311,9 +346,10 @@ impl ImpgIndex for ImpgWrapper {
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
         subset_filter: Option<&SubsetFilter>,
-    ) -> Vec<AdjustedInterval> {
+        compose_strand: bool,
+    ) -> io::Result<Vec<AdjustedInterval>> {
         match self {
-            ImpgWrapper::Single(impg) => impg.query_transitive_dfs(
+            ImpgWrapper::Single(impg) => Ok(impg.query_transitive_dfs(
                 target_id,
                 range_start,
                 range_end,
@@ -327,8 +363,10 @@ impl ImpgIndex for ImpgWrapper {
                 sequence_index,
                 approximate_mode,
                 subset_filter,
-            ),
-            ImpgWrapper::Multi(multi) => multi.query_transitive_dfs(
+                compose_strand,
+            )),
+            ImpgWrapper::Multi(multi) => ImpgIndex::query_transitive_dfs(
+                multi,
                 target_id,
                 range_start,
                 range_end,
@@ -342,6 +380,7 @@ impl ImpgIndex for ImpgWrapper {
                 sequence_index,
                 approximate_mode,
                 subset_filter,
+                compose_strand,
             ),
         }
     }
@@ -361,9 +400,10 @@ impl ImpgIndex for ImpgWrapper {
         sequence_index: Option<&UnifiedSequenceIndex>,
         approximate_mode: bool,
         subset_filter: Option<&SubsetFilter>,
-    ) -> Vec<AdjustedInterval> {
+        compose_strand: bool,
+    ) -> io::Result<Vec<AdjustedInterval>> {
         match self {
-            ImpgWrapper::Single(impg) => impg.query_transitive_bfs(
+            ImpgWrapper::Single(impg) => Ok(impg.query_transitive_bfs(
                 target_id,
                 range_start,
                 range_end,
@@ -377,8 +417,10 @@ impl ImpgIndex for ImpgWrapper {
                 sequence_index,
                 approximate_mode,
                 subset_filter,
-            ),
-            ImpgWrapper::Multi(multi) => multi.query_transitive_bfs(
+                compose_strand,
+            )),
+            ImpgWrapper::Multi(multi) => ImpgIndex::query_transitive_bfs(
+                multi,
                 target_id,
                 range_start,
                 range_end,
@@ -392,6 +434,7 @@ impl ImpgIndex for ImpgWrapper {
                 sequence_index,
                 approximate_mode,
                 subset_filter,
+                compose_strand,
             ),
         }
     }
@@ -417,6 +460,15 @@ impl ImpgIndex for ImpgWrapper {
         }
     }
 
+    fn can_reload_tree(&self, target_id: u32) -> bool {
+        // This wrapper must forward every trait method it can answer more
+        // precisely than the default, or the default silently wins here.
+        match self {
+            ImpgWrapper::Single(impg) => ImpgIndex::can_reload_tree(impg, target_id),
+            ImpgWrapper::Multi(multi) => ImpgIndex::can_reload_tree(multi, target_id),
+        }
+    }
+
     fn num_targets(&self) -> usize {
         match self {
             ImpgWrapper::Single(impg) => impg.num_targets(),
@@ -431,70 +483,14 @@ impl ImpgIndex for ImpgWrapper {
         }
     }
 
-    fn query_reverse_for_depth(&self, query_id: u32) -> Vec<(i32, i32, u32)> {
-        match self {
-            ImpgWrapper::Single(impg) => impg.query_reverse_for_depth(query_id),
-            ImpgWrapper::Multi(multi) => multi.query_reverse_for_depth(query_id),
-        }
-    }
-
-    fn build_query_to_targets_map(&self) -> FxHashMap<u32, Vec<u32>> {
-        match self {
-            ImpgWrapper::Single(impg) => impg.build_query_to_targets_map(),
-            ImpgWrapper::Multi(multi) => multi.build_query_to_targets_map(),
-        }
-    }
-
-    fn query_reverse_for_depth_with_map(
+    fn raw_alignments(
         &self,
-        query_id: u32,
-        query_to_targets: &FxHashMap<u32, Vec<u32>>,
-    ) -> Vec<(i32, i32, u32)> {
+        target_id: u32,
+        range: Option<(i32, i32)>,
+    ) -> io::Result<Vec<RawAlignmentInterval>> {
         match self {
-            ImpgWrapper::Single(impg) => impg.query_reverse_for_depth_with_map(query_id, query_to_targets),
-            ImpgWrapper::Multi(multi) => multi.query_reverse_for_depth_with_map(query_id, query_to_targets),
-        }
-    }
-
-    fn clear_tree_cache(&self) {
-        match self {
-            ImpgWrapper::Single(impg) => impg.clear_tree_cache(),
-            ImpgWrapper::Multi(multi) => multi.clear_tree_cache(),
-        }
-    }
-
-    fn clear_sub_index_cache(&self) {
-        match self {
-            ImpgWrapper::Single(impg) => impg.clear_sub_index_cache(),
-            ImpgWrapper::Multi(multi) => multi.clear_sub_index_cache(),
-        }
-    }
-
-    fn set_tree_cache_enabled(&self, enabled: bool) {
-        match self {
-            ImpgWrapper::Single(impg) => impg.set_tree_cache_enabled(enabled),
-            ImpgWrapper::Multi(multi) => multi.set_tree_cache_enabled(enabled),
-        }
-    }
-
-    fn is_bidirectional(&self) -> bool {
-        match self {
-            ImpgWrapper::Single(impg) => impg.is_bidirectional(),
-            ImpgWrapper::Multi(multi) => multi.is_bidirectional(),
-        }
-    }
-
-    fn query_raw_intervals(&self, target_id: u32) -> Vec<RawAlignmentInterval> {
-        match self {
-            ImpgWrapper::Single(impg) => impg.query_raw_intervals(target_id),
-            ImpgWrapper::Multi(multi) => multi.query_raw_intervals(target_id),
-        }
-    }
-
-    fn query_raw_overlapping(&self, target_id: u32, start: i32, end: i32) -> Vec<RawAlignmentInterval> {
-        match self {
-            ImpgWrapper::Single(impg) => impg.query_raw_overlapping(target_id, start, end),
-            ImpgWrapper::Multi(multi) => multi.query_raw_overlapping(target_id, start, end),
+            ImpgWrapper::Single(impg) => impg.raw_alignments(target_id, range),
+            ImpgWrapper::Multi(multi) => multi.raw_alignments(target_id, range),
         }
     }
 }
