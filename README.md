@@ -278,8 +278,9 @@ untangle -p`.
 # 50 kb windows, up to 5 targets per segment, against two references
 impg untangle -a aln.paf -w 50k -n 5 -R references.txt > untangle.bedpe
 
-# Cut where alignments to the targets start or end, merge segments < 1 kb,
-# keep the cut points, then reuse them for one target at a time
+# Cut where alignments to the targets start or end, plus the target cuts
+# projected onto every query (homologous positions share boundaries), merge
+# segments < 1 kb, keep the cut points, then reuse them for one target at a time
 impg untangle -a aln.paf -w auto -m 1k -n 5 -R references.txt --cut-points-output cuts.tsv > all.bedpe
 impg untangle -a aln.paf -r chr13 --cut-points-input cuts.tsv > chr13.bedpe
 

@@ -32,7 +32,8 @@ use std::time::Instant;
 pub enum Window {
     /// Fixed windows of this many bp from position 0; the last one is shorter
     Fixed(i32),
-    /// Cut where alignment records to the targets start or end
+    /// Cut where alignment records to the targets start or end, plus the
+    /// target cut points projected onto the queries (see `shared_auto_cut_points`)
     Auto,
 }
 
@@ -187,17 +188,71 @@ pub fn merge_cut_points(points: &[i32], merge_dist: i32) -> Vec<i32> {
     kept
 }
 
-/// Boundaries from alignment records: 0, `len` and every start and end of the
-/// records' query-side spans, sorted, then merged with [`merge_cut_points`].
-pub fn auto_cut_points(len: i32, spans: &[(i32, i32)], merge_dist: i32) -> Vec<i32> {
-    let mut points = vec![0, len];
-    for &(s, e) in spans {
-        points.push(s.clamp(0, len));
-        points.push(e.clamp(0, len));
+/// Boundaries from alignment records: 0, `len` and `points` (clamped to
+/// `[0, len]`), sorted, then merged with [`merge_cut_points`].
+pub fn auto_cut_points(
+    len: i32,
+    points: impl IntoIterator<Item = i32>,
+    merge_dist: i32,
+) -> Vec<i32> {
+    let mut all = vec![0, len];
+    all.extend(points.into_iter().map(|p| p.clamp(0, len)));
+    all.sort_unstable();
+    all.dedup();
+    merge_cut_points(&all, merge_dist)
+}
+
+/// Project `points` of the other side of record `r` (`q`, strictly inside its
+/// span) onto the queried side (`t`) through the CIGAR. A point inside an
+/// insertion (bases only on the other side) maps to the queried-side position
+/// of that insertion. Returns the projections in walk order.
+pub fn project_points(r: &AdjustedInterval, points: &[i32]) -> io::Result<Vec<i32>> {
+    let (q, cigar, t) = r;
+    let reverse = q.first > q.last;
+    let dir: i64 = if reverse { -1 } else { 1 };
+    let mut todo: Vec<i64> = points.iter().map(|&p| i64::from(p)).collect();
+    todo.sort_unstable_by_key(|&p| p * dir);
+    let (mut tp, mut qp) = (i64::from(t.first), i64::from(q.first));
+    let mut out = Vec::with_capacity(todo.len());
+    let mut next = 0;
+    for op in cigar {
+        let len = i64::from(op.len());
+        let (t_len, q_len) = match op.op() {
+            '=' | 'X' | 'M' => (len, len),
+            'I' => (0, len),
+            'D' => (len, 0),
+            c => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected CIGAR operation '{c}'"),
+                ))
+            }
+        };
+        while next < todo.len() && (todo[next] - qp) * dir <= q_len {
+            let offset = (todo[next] - qp) * dir;
+            out.push((tp + offset.min(t_len)) as i32);
+            next += 1;
+        }
+        tp += t_len;
+        qp += q_len * dir;
     }
-    points.sort_unstable();
-    points.dedup();
-    merge_cut_points(&points, merge_dist)
+    if tp != i64::from(t.last) || qp != i64::from(q.last) || next != todo.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "projected CIGAR does not span its intervals: query side {}-{} walked to {tp}, \
+                 other side (sequence id {}) {}-{} walked to {qp}, {} of {} points projected",
+                t.first,
+                t.last,
+                q.metadata,
+                q.first,
+                q.last,
+                next,
+                todo.len()
+            ),
+        ));
+    }
+    Ok(out)
 }
 
 /// Read a cut points file: one `sequence<TAB>position` per line, `#` lines
@@ -633,6 +688,150 @@ fn name_ranks(seq_index: &SequenceIndex) -> io::Result<Vec<u32>> {
     Ok(rank)
 }
 
+/// Cut points of `-w auto`, shared by homologous positions of the queries.
+///
+/// 1. Target cuts: for each target T, 0, `len(T)` and every start and end on T
+///    of its kept records (see [`classify`]) to query sequences, merged with
+///    `merge_dist` on T.
+/// 2. Query cuts: for each query Q, 0, `len(Q)`, every start and end on Q of
+///    its kept records to targets, and the projection onto Q, through the
+///    CIGAR of each such record, of every cut of its target that lies strictly
+///    inside the record's target span; merged with `merge_dist` on Q.
+///
+/// So queries aligned to the same target position get a boundary at the
+/// homologous position, and a stretch of Q with no record to any target lies
+/// between the record ends around it (Q's own cuts).
+fn shared_auto_cut_points(
+    impg: &impl ImpgIndex,
+    queries: &[u32],
+    targets: &[bool],
+    merge_dist: i32,
+    config: &UntangleConfig,
+    sequence_index: Option<&UnifiedSequenceIndex>,
+) -> io::Result<Vec<(u32, Vec<i32>)>> {
+    let seq_index = impg.seq_index();
+    let mut is_query = vec![false; targets.len()];
+    for &q in queries {
+        is_query[q as usize] = true;
+    }
+    let target_ids: Vec<u32> = (0..targets.len() as u32)
+        .filter(|&t| targets[t as usize])
+        .collect();
+    let started = Instant::now();
+    info!(
+        "Cut points 1/2: cutting {} target sequences at their records to query sequences",
+        target_ids.len()
+    );
+    let per_target: Vec<(u32, Vec<i32>, Counts)> = target_ids
+        .par_iter()
+        .map(|&t| {
+            let len = seq_len(seq_index, t)?;
+            let records = query_records(impg, t, 0, len, false, config, sequence_index)?;
+            let mut counts = Counts::default();
+            let mut points = Vec::new();
+            for r in &records {
+                counts.records += 1;
+                match classify(t, r, &is_query, config.min_output_length) {
+                    Fate::TrivialSelf => counts.trivial_self += 1,
+                    Fate::Short => counts.short += 1,
+                    Fate::NotTarget => counts.not_target += 1,
+                    Fate::Kept => {
+                        counts.kept += 1;
+                        points.extend([r.2.first, r.2.last]);
+                    }
+                }
+            }
+            Ok((t, auto_cut_points(len, points, merge_dist), counts))
+        })
+        .collect::<io::Result<_>>()?;
+    let mut target_cuts: Vec<Vec<i32>> = vec![Vec::new(); targets.len()];
+    let mut counts = Counts::default();
+    for (t, cuts, c) in per_target {
+        counts += c;
+        target_cuts[t as usize] = cuts;
+    }
+    info!(
+        "Cut points 1/2 done in {:.2?}: {} records returned by the index (after --min-result-identity); \
+         dropped {} mapping a target onto itself in place, {} shorter than --min-output-length, \
+         {} to non-query sequences; {} kept, their starts and ends give {} target cut points",
+        started.elapsed(),
+        counts.records,
+        counts.trivial_self,
+        counts.short,
+        counts.not_target,
+        counts.kept,
+        target_cuts.iter().map(|c| c.len().saturating_sub(2)).sum::<usize>()
+    );
+
+    let started = Instant::now();
+    info!(
+        "Cut points 2/2: projecting the target cut points onto {} query sequences",
+        queries.len()
+    );
+    let per_query: Vec<((u32, Vec<i32>), Counts, usize)> = queries
+        .par_iter()
+        .map(|&q| {
+            let len = seq_len(seq_index, q)?;
+            let records = query_records(impg, q, 0, len, true, config, sequence_index)?;
+            let mut counts = Counts::default();
+            let mut points = Vec::new();
+            let mut projected = 0;
+            for r in &records {
+                counts.records += 1;
+                match classify(q, r, targets, config.min_output_length) {
+                    Fate::TrivialSelf => counts.trivial_self += 1,
+                    Fate::Short => counts.short += 1,
+                    Fate::NotTarget => counts.not_target += 1,
+                    Fate::Kept => {
+                        counts.kept += 1;
+                        points.extend([r.2.first, r.2.last]);
+                        let (lo, hi) = (r.0.first.min(r.0.last), r.0.first.max(r.0.last));
+                        let cuts = &target_cuts[r.0.metadata as usize];
+                        let inside = &cuts
+                            [cuts.partition_point(|&c| c <= lo)..cuts.partition_point(|&c| c < hi)];
+                        let on_query = project_points(r, inside)?;
+                        projected += on_query.len();
+                        points.extend(on_query);
+                    }
+                }
+            }
+            let cuts = auto_cut_points(len, points, merge_dist);
+            debug!(
+                "{}: {} records to targets, {} projected target cut points, {} segments",
+                seq_name(seq_index, q)?,
+                counts.kept,
+                projected,
+                cuts.len() - 1
+            );
+            Ok(((q, cuts), counts, projected))
+        })
+        .collect::<io::Result<_>>()?;
+    let mut counts = Counts::default();
+    let mut projected = 0;
+    let cut_points = per_query
+        .into_iter()
+        .map(|(p, c, n)| {
+            counts += c;
+            projected += n;
+            p
+        })
+        .collect();
+    info!(
+        "Cut points 2/2 done in {:.2?}: {} records returned by the index (after --min-result-identity); \
+         dropped {} mapping a query onto itself in place, {} shorter than --min-output-length, \
+         {} to non-target sequences; {} kept, their starts and ends plus {} projected target cut \
+         points are the candidate query cut points",
+        started.elapsed(),
+        counts.records,
+        counts.trivial_self,
+        counts.short,
+        counts.not_target,
+        counts.kept,
+        projected
+    );
+    Ok(cut_points)
+}
+
 /// Segment every query and score its segments against the targets.
 ///
 /// `queries` are sequence ids (any order: the output is sorted by name);
@@ -665,7 +864,6 @@ pub fn run_untangle(
     // Step 1: segment boundaries
     let started = Instant::now();
     info!("Step 1/2: segmenting {} query sequences", queries.len());
-    let mut cut_counts = Counts::default();
     let cut_points: Vec<(u32, Vec<i32>)> = match segmentation {
         Segmentation::CutPoints(cuts) => queries
             .iter()
@@ -691,61 +889,8 @@ pub fn run_untangle(
         Segmentation::Window {
             window: Window::Auto,
             merge_dist,
-        } => {
-            let per_query: Vec<((u32, Vec<i32>), Counts)> = queries
-                .par_iter()
-                .map(|&q| {
-                    let len = seq_len(seq_index, q)?;
-                    let records = query_records(impg, q, 0, len, false, config, sequence_index)?;
-                    let mut counts = Counts::default();
-                    let mut spans = Vec::new();
-                    for r in &records {
-                        counts.records += 1;
-                        match classify(q, r, targets, config.min_output_length) {
-                            Fate::TrivialSelf => counts.trivial_self += 1,
-                            Fate::Short => counts.short += 1,
-                            Fate::NotTarget => counts.not_target += 1,
-                            Fate::Kept => {
-                                counts.kept += 1;
-                                spans.push((r.2.first, r.2.last));
-                            }
-                        }
-                    }
-                    let points = auto_cut_points(len, &spans, *merge_dist);
-                    debug!(
-                        "{}: {} records to targets, {} segments",
-                        seq_name(seq_index, q)?,
-                        spans.len(),
-                        points.len() - 1
-                    );
-                    Ok(((q, points), counts))
-                })
-                .collect::<io::Result<_>>()?;
-            per_query
-                .into_iter()
-                .map(|(p, c)| {
-                    cut_counts += c;
-                    p
-                })
-                .collect()
-        }
+        } => shared_auto_cut_points(impg, &queries, targets, *merge_dist, config, sequence_index)?,
     };
-    if let Segmentation::Window {
-        window: Window::Auto,
-        ..
-    } = segmentation
-    {
-        info!(
-            "Cut point records: {} returned by the index (after --min-result-identity); \
-             dropped {} mapping a query onto itself in place, {} shorter than --min-output-length, \
-             {} to non-target sequences; {} kept, their starts and ends are the candidate cut points",
-            cut_counts.records,
-            cut_counts.trivial_self,
-            cut_counts.short,
-            cut_counts.not_target,
-            cut_counts.kept
-        );
-    }
     let work: Vec<(u32, i32, i32)> = cut_points
         .iter()
         .flat_map(|(q, p)| p.windows(2).map(move |w| (*q, w[0], w[1])))
@@ -1002,13 +1147,35 @@ mod tests {
 
     #[test]
     fn auto_cut_points_follow_record_starts_and_ends() {
-        let spans = [(0, 100), (30, 60), (55, 120), (-5, 10)];
+        let points = [0, 100, 30, 60, 55, 120, -5, 10];
         assert_eq!(
-            auto_cut_points(100, &spans, 0),
+            auto_cut_points(100, points, 0),
             vec![0, 10, 30, 55, 60, 100]
         );
-        assert_eq!(auto_cut_points(100, &spans, 20), vec![0, 30, 55, 100]);
-        assert_eq!(auto_cut_points(100, &[], 20), vec![0, 100]);
+        assert_eq!(auto_cut_points(100, points, 20), vec![0, 30, 55, 100]);
+        assert_eq!(auto_cut_points(100, [], 20), vec![0, 100]);
+    }
+
+    #[test]
+    fn project_points_walks_the_cigar_on_both_strands() {
+        let ops = [(50, '='), (10, 'I'), (50, '=')];
+        // forward: other side 100..210, a point in the insertion maps to its position
+        let fwd = rec(1, (100, 210), &ops, (0, 100));
+        assert_eq!(
+            project_points(&fwd, &[200, 120, 150, 155, 160]).unwrap(),
+            vec![20, 50, 50, 50, 90]
+        );
+        // reverse: other side walks down from 210
+        let rev = rec(1, (210, 100), &ops, (0, 100));
+        assert_eq!(
+            project_points(&rev, &[120, 155, 190]).unwrap(),
+            vec![20, 50, 80]
+        );
+        // a deletion (bases only on the queried side) is skipped
+        let del = rec(1, (0, 90), &[(40, '='), (10, 'D'), (50, '=')], (0, 100));
+        assert_eq!(project_points(&del, &[40, 60]).unwrap(), vec![40, 70]);
+        // a point outside the record is an error
+        assert!(project_points(&fwd, &[215]).is_err());
     }
 
     #[test]

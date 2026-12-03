@@ -210,6 +210,59 @@ fn auto_cut_points_merge_and_round_trip() {
     assert_eq!(rows(&one).len(), 2);
 }
 
+/// Target T of 10 kb and three queries: Q1[0,9900) = T[0,10k) with a 100 bp
+/// deletion at Q1 5000 (T 5000-5100); Q2[2k,12k) = T[0,10k) on the reverse
+/// strand; Q3[0,3k) = T[3k,6k).
+#[test]
+fn auto_cut_points_of_a_target_are_projected_onto_every_query() {
+    let tmp = TempDir::new().unwrap();
+    let paf = "\
+Q1\t9900\t0\t9900\t+\tT\t10000\t0\t10000\t9900\t10000\t60\tcg:Z:5000=100D4900=
+Q2\t12000\t2000\t12000\t-\tT\t10000\t0\t10000\t10000\t10000\t60\tcg:Z:10000=
+Q3\t3000\t0\t3000\t+\tT\t10000\t3000\t6000\t3000\t3000\t60\tcg:Z:3000=
+";
+    fs::write(tmp.path().join("t.paf"), paf).unwrap();
+    fs::write(tmp.path().join("queries.txt"), "Q1\nQ2\nQ3\n").unwrap();
+    let out = run_ok(
+        tmp.path(),
+        &[
+            "untangle",
+            "-a",
+            "t.paf",
+            "-Q",
+            "queries.txt",
+            "-r",
+            "T",
+            "-w",
+            "auto",
+            "--cut-points-output",
+            "cuts.tsv",
+        ],
+    );
+    // Q3 cuts T at 3k and 6k: Q1 gets them at 3000 and 5900 (after the
+    // deletion), Q2 at 12000 - 3000 and 12000 - 6000 (reverse strand)
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cuts.tsv")).unwrap(),
+        "#query.name\tposition\nQ1\t0\nQ1\t3000\nQ1\t5900\nQ1\t9900\n\
+         Q2\t0\nQ2\t2000\nQ2\t6000\nQ2\t9000\nQ2\t12000\nQ3\t0\nQ3\t3000\n"
+    );
+    // so the homologous segments of the three queries reach the same target interval
+    // (Q1: 2900 matches / (2900 + 3000 - 2900) with the 100 bp deletion)
+    for (q, s, e, jaccard) in [
+        ("Q1", 3000, 5900, "0.966667"),
+        ("Q2", 6000, 9000, "1.000000"),
+        ("Q3", 0, 3000, "1.000000"),
+    ] {
+        let row = rows(&out)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("{q}\t{s}\t{e}\t")))
+            .unwrap_or_else(|| panic!("no row for {q}:{s}-{e} in\n{out}"));
+        assert_eq!(row.split('\t').nth(4), Some("3000"), "{row}");
+        assert_eq!(row.split('\t').nth(5), Some("6000"), "{row}");
+        assert_eq!(row.split('\t').nth(6), Some(jaccard), "{row}");
+    }
+}
+
 #[test]
 fn errors_are_reported() {
     let tmp = TempDir::new().unwrap();

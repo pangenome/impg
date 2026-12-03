@@ -4416,7 +4416,8 @@ struct UntangleOpts {
     target_list: Option<String>,
 
     /// Segment each query in fixed windows of SIZE bp from position 0 (k/m suffixes), or
-    /// 'auto' to cut where alignment records to the targets start or end
+    /// 'auto' to cut where alignment records to the targets start or end, plus the cuts of
+    /// the targets projected onto the queries (see below)
     #[arg(help_heading = "Segmentation")]
     #[clap(short = 'w', long, value_name = "SIZE|auto", value_parser = parse_untangle_window, conflicts_with = "cut_points_input")]
     window: Option<UntangleWindow>,
@@ -5156,13 +5157,22 @@ the best target intervals of each segment in a BEDPE (default) or PAF file on
 stdout.
 
 Segments: -w SIZE cuts fixed windows of SIZE bp from position 0 (the last one
-is shorter). -w auto cuts at every start and end, on the query, of the
-alignment records to the targets that pass --min-result-identity and
---min-output-length. In both modes, walking from position 0, a boundary is
-kept only if it lies at least -m bp after the last kept one, and a final
-segment shorter than -m is merged into the previous one. --cut-points-output
-writes the boundaries, --cut-points-input reads them back as they are, so
-several runs (for example one per target) share the same segments.
+is shorter). -w auto shares the boundaries between homologous positions, as
+the node boundaries of odgi untangle: (1) each target is cut at 0, its end, and
+every start and end on the target of its alignment records to the queries;
+(2) each query is cut at 0, its end, every start and end on the query of its
+records to the targets, and the projection onto the query, through the CIGAR
+of each such record, of every target cut inside the record. So queries
+aligned to the same target position get a boundary at the homologous
+position, and query stretches with no record to any target keep only their
+own cuts (the record ends around them). Records count if they pass
+--min-result-identity and --min-output-length. Walking from position 0, a
+boundary is kept only if it lies at least -m bp after the last kept one, and
+a final segment shorter than -m is merged into the previous one; -w auto
+applies this to the target cuts before projecting them, and to the query
+cuts. --cut-points-output writes the boundaries, --cut-points-input reads
+them back as they are, so several runs (for example one per target) share the
+same segments.
 
 Target intervals: the records of a segment on one target sequence whose
 target-side spans overlap or touch form one target interval, on either strand
