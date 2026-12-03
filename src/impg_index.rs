@@ -5,14 +5,56 @@
 //! the same interface to query commands, making the multi-index logic invisible
 //! to callers.
 
+use crate::alignment_record::Strand;
 use crate::impg::{AdjustedInterval, CigarOp, Impg, QueryMetadata, SortedRanges};
 use crate::multi_impg::MultiImpg;
 use crate::seqidx::SequenceIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::SubsetFilter;
-use coitrees::BasicCOITree;
+use coitrees::{BasicCOITree, IntervalTree};
 use rustc_hash::FxHashMap;
 use std::{io, sync::Arc};
+
+/// One alignment entry of an interval tree, with the coordinates stored in the
+/// index: no CIGAR is read and nothing is projected.
+#[derive(Debug, Clone)]
+pub struct RawAlignmentInterval {
+    pub target_start: i32,
+    pub target_end: i32,
+    pub query_id: u32,
+    pub query_start: i32,
+    pub query_end: i32,
+    pub is_reverse: bool,
+}
+
+/// Append the entries of `tree` that overlap `range` (all entries with `None`)
+/// to `out`, translating query ids with `map_query_id`. Entries it maps to
+/// `None` are left out.
+pub(crate) fn push_raw_alignments(
+    tree: &BasicCOITree<QueryMetadata, u32>,
+    range: Option<(i32, i32)>,
+    map_query_id: impl Fn(u32) -> Option<u32>,
+    out: &mut Vec<RawAlignmentInterval>,
+) {
+    let mut push = |first: i32, last: i32, metadata: &QueryMetadata| {
+        if let Some(query_id) = map_query_id(metadata.query_id()) {
+            out.push(RawAlignmentInterval {
+                target_start: first,
+                target_end: last,
+                query_id,
+                query_start: metadata.query_start(),
+                query_end: metadata.query_end(),
+                is_reverse: metadata.strand() == Strand::Reverse,
+            });
+        }
+    };
+    match range {
+        Some((start, end)) => tree.query(start, end, |iv| push(iv.first, iv.last, &iv.metadata)),
+        None => tree
+            .iter()
+            .for_each(|iv| push(iv.first, iv.last, iv.metadata)),
+    }
+}
 
 /// Trait for IMPG index operations.
 ///
@@ -127,6 +169,21 @@ pub trait ImpgIndex: Send + Sync {
 
     /// Get the sequence files (FASTA/AGC) associated with this index.
     fn sequence_files(&self) -> &[String];
+
+    /// Alignment entries stored for `target_id` that overlap `range` (all of
+    /// them with `None`), with their indexed coordinates and query ids in this
+    /// index's sequence ids. Reads no CIGAR, so it is much cheaper than `query`.
+    fn raw_alignments(
+        &self,
+        target_id: u32,
+        range: Option<(i32, i32)>,
+    ) -> io::Result<Vec<RawAlignmentInterval>> {
+        let mut out = Vec::new();
+        if let Some(tree) = self.get_or_load_tree(target_id) {
+            push_raw_alignments(&tree, range, Some, &mut out);
+        }
+        Ok(out)
+    }
 
     /// Access the underlying `SyngIndex` if this implementation is
     /// backed by syng (`SyngImpgWrapper`). Used by the syng-native
@@ -423,6 +480,17 @@ impl ImpgIndex for ImpgWrapper {
         match self {
             ImpgWrapper::Single(impg) => impg.sequence_files(),
             ImpgWrapper::Multi(multi) => multi.sequence_files(),
+        }
+    }
+
+    fn raw_alignments(
+        &self,
+        target_id: u32,
+        range: Option<(i32, i32)>,
+    ) -> io::Result<Vec<RawAlignmentInterval>> {
+        match self {
+            ImpgWrapper::Single(impg) => impg.raw_alignments(target_id, range),
+            ImpgWrapper::Multi(multi) => multi.raw_alignments(target_id, range),
         }
     }
 }

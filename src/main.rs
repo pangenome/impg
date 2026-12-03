@@ -5,8 +5,8 @@ use coitrees::{Interval, IntervalTree};
 use crossbeam_channel as channel;
 use impg::alignment_record::{AlignmentFormat, AlignmentRecord};
 use impg::commands::{
-    ensure_parent_dir, genotype, graph, infer, lace, partition, read_text_from_path_or_stdin,
-    refine, render, similarity, write_text_to_path_or_stdout,
+    depth, ensure_parent_dir, genotype, graph, infer, lace, partition,
+    read_text_from_path_or_stdin, refine, render, similarity, write_text_to_path_or_stdout,
 };
 use impg::impg::{push_cigar_run, AdjustedInterval, CigarOp, Impg};
 use impg::impg_index::{ImpgIndex, ImpgWrapper};
@@ -5377,6 +5377,138 @@ GFA engine shorthand:
         common: CommonOpts,
     },
 
+    /// Compute pangenome coverage depth: how many samples have a homolog at each position.
+    ///
+    /// Modes:
+    ///   (default)     Whole-pangenome depth with auto hub detection
+    ///   --ref SAMPLE  Ref-anchored: prioritize SAMPLE as coordinate-system anchor
+    ///   --ref + --ref-only  Ref-only: output only the ref sample's anchored regions
+    ///   -r / -b       Region query: depth for specific genomic regions
+    ///
+    /// Add-on:
+    ///   --stats       Produce summary statistics and per-depth BED files
+    #[command(group(clap::ArgGroup::new("depth_region").args(["target_range", "target_bed"])))]
+    Depth {
+        #[clap(flatten)]
+        alignment: AlignmentOpts,
+
+        /// Enable transitive queries (with Breadth-First Search)
+        #[arg(help_heading = "Transitive queries")]
+        #[clap(short = 'x', long, action, conflicts_with = "transitive_dfs")]
+        transitive: bool,
+
+        #[clap(flatten)]
+        transitive_opts: TransitiveOpts,
+
+        /// Text file listing FAI files (one per line): their sequences absent from
+        /// the alignments are reported with depth 1
+        #[arg(help_heading = "Sequence input")]
+        #[clap(long, value_parser, conflicts_with = "depth_region")]
+        fai_list: Option<String>,
+
+        /// Ref-anchored mode: anchor this sample's sequences first, so that every
+        /// region it covers is reported in its coordinates. All sequences are still
+        /// output unless --ref-only is also given
+        #[arg(help_heading = "Mode selection")]
+        #[clap(long = "ref", value_parser, conflicts_with = "depth_region")]
+        ref_sample: Option<String>,
+
+        /// Ref-only mode: output only the regions anchored on the --ref sample
+        #[arg(help_heading = "Mode selection")]
+        #[clap(long, action, requires = "ref_sample")]
+        ref_only: bool,
+
+        /// Exclude sequences shorter than this, as anchors and as homologs.
+        /// Accepts k/m/g suffixes (e.g., 1M, 500k)
+        #[arg(help_heading = "Sequence filtering")]
+        #[clap(long, value_parser = parse_size, default_value = "0", conflicts_with = "depth_region")]
+        min_seq_length: u64,
+
+        /// Region mode: merge adjacent windows with the same depth
+        #[arg(help_heading = "Output options")]
+        #[clap(long, action, requires = "depth_region")]
+        merge_adjacent: bool,
+
+        /// Use CIGAR-precise queries (and BFS with -x): slower, base-level precision.
+        /// By default, raw alignment extents are projected by linear interpolation
+        #[arg(help_heading = "Performance")]
+        #[clap(long = "use-BFS", action)]
+        use_bfs: bool,
+
+        /// Separator for PanSN sequence names (the sample is the text before the first one)
+        #[arg(help_heading = "Output options")]
+        #[clap(long, value_parser, default_value = "#")]
+        separator: String,
+
+        /// Prefix for output files (TSV to stdout if not given; --stats defaults to "depth_stats")
+        #[arg(help_heading = "Output options")]
+        #[clap(short = 'O', long, value_parser)]
+        output_prefix: Option<String>,
+
+        /// Split output intervals at multiples of this window size (bp)
+        #[arg(help_heading = "Output options")]
+        #[clap(long, value_parser, conflicts_with = "depth_region")]
+        window_size: Option<i64>,
+
+        /// Region mode: comma-separated list of samples to report
+        #[arg(help_heading = "Sample filtering")]
+        #[clap(
+            long,
+            value_parser,
+            value_delimiter = ',',
+            conflicts_with = "samples_file",
+            requires = "depth_region"
+        )]
+        samples: Option<Vec<String>>,
+
+        /// Region mode: file listing samples to report (one per line)
+        #[arg(help_heading = "Sample filtering")]
+        #[clap(
+            long,
+            value_parser,
+            conflicts_with = "samples",
+            requires = "depth_region"
+        )]
+        samples_file: Option<String>,
+
+        /// Add-on: write a depth summary ({prefix}.summary.txt, also printed) and
+        /// one BED file per depth ({prefix}.depth{N}.bed)
+        #[arg(help_heading = "Statistics add-on")]
+        #[clap(long, action, conflicts_with = "depth_region")]
+        stats: bool,
+
+        /// Add-on: write one BED file with the samples of each interval
+        /// ({prefix}.combined.bed) instead of the per-depth BED files
+        #[arg(help_heading = "Statistics add-on")]
+        #[clap(long, action, requires = "stats")]
+        combined_output: bool,
+
+        /// Merge adjacent intervals whose depths stay within this fraction:
+        /// (max_depth - min_depth) / max_depth <= tolerance; the merged interval has
+        /// the max depth and the union of samples. 0 disables merging
+        #[arg(help_heading = "Output options")]
+        #[clap(
+            long,
+            value_parser,
+            default_value = "0.05",
+            conflicts_with = "depth_region"
+        )]
+        merge_tolerance: f64,
+
+        /// Region mode: target range in the format `seq_name:start-end`
+        #[arg(help_heading = "Mode selection")]
+        #[clap(short = 'r', long, value_parser, conflicts_with = "target_bed")]
+        target_range: Option<String>,
+
+        /// Region mode: BED file of target regions
+        #[arg(help_heading = "Mode selection")]
+        #[clap(short = 'b', long, value_parser, conflicts_with = "target_range")]
+        target_bed: Option<String>,
+
+        #[clap(flatten)]
+        common: CommonOpts,
+    },
+
     /// Build a pangenome graph from FASTA sequences using sweepga+seqwish
     Graph {
         // --- Input ---
@@ -8886,6 +9018,105 @@ fn run() -> io::Result<()> {
                 print_list_sequences(&impg);
             } else {
                 print_stats(&impg);
+            }
+        }
+        Args::Depth {
+            alignment,
+            transitive,
+            transitive_opts,
+            fai_list,
+            ref_sample,
+            ref_only,
+            min_seq_length,
+            merge_adjacent,
+            use_bfs,
+            separator,
+            output_prefix,
+            window_size,
+            samples,
+            samples_file,
+            stats,
+            combined_output,
+            merge_tolerance,
+            target_range,
+            target_bed,
+            common,
+        } => {
+            initialize_threads_and_log(&common);
+            let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+            if separator.is_empty() {
+                return Err(invalid("--separator must not be empty".to_string()));
+            }
+            if let Some(size) = window_size.filter(|&size| size <= 0) {
+                return Err(invalid(format!(
+                    "--window-size must be positive, got {size}"
+                )));
+            }
+            let alignment_files = resolve_alignment_files(&alignment)?;
+            let impg = initialize_index(&common, &alignment, &alignment_files, Vec::new())?;
+            let config = depth::DepthConfig {
+                transitive,
+                transitive_dfs: transitive_opts.transitive_dfs,
+                max_depth: transitive_opts.max_depth,
+                min_transitive_len: transitive_opts.effective_min_transitive_len(),
+                min_distance_between_ranges: transitive_opts.min_distance_between_ranges,
+                merge_adjacent,
+                use_cigar_bfs: use_bfs,
+            };
+
+            let regions = match (&target_range, &target_bed) {
+                (Some(range), _) => Some(vec![partition::parse_target_range(range)?]),
+                (None, Some(bed)) => Some(partition::parse_bed_file(bed)?),
+                (None, None) => None,
+            };
+            if let Some(regions) = regions {
+                let regions: Vec<(String, (i32, i32))> = regions
+                    .into_iter()
+                    .map(|(name, range, _)| (name, range))
+                    .collect();
+                if regions.is_empty() {
+                    return Err(invalid("No regions found in the BED file".to_string()));
+                }
+                let sample_filter = match (samples, samples_file) {
+                    (Some(list), _) => Some(list),
+                    (None, Some(path)) => Some(impg::commands::read_list_file(&path)?),
+                    (None, None) => None,
+                };
+                let sample_filter: Option<rustc_hash::FxHashSet<String>> = match sample_filter {
+                    Some(list) if list.is_empty() => {
+                        return Err(invalid("The sample filter lists no samples".to_string()))
+                    }
+                    Some(list) => Some(list.into_iter().collect()),
+                    None => None,
+                };
+                if let Some(filter) = &sample_filter {
+                    info!("Sample filter active: {} samples", filter.len());
+                }
+                depth::compute_depth_regions(
+                    &impg,
+                    &config,
+                    &regions,
+                    &separator,
+                    sample_filter.as_ref(),
+                    output_prefix.as_deref(),
+                )?;
+            } else {
+                depth::compute_depth_global(
+                    &impg,
+                    &config,
+                    &depth::GlobalDepthOptions {
+                        separator: &separator,
+                        output_prefix: output_prefix.as_deref(),
+                        fai_list: fai_list.as_deref(),
+                        window_size,
+                        merge_tolerance,
+                        ref_sample: ref_sample.as_deref(),
+                        ref_only,
+                        min_seq_length: min_seq_length as i64,
+                        stats,
+                        combined_output,
+                    },
+                )?;
             }
         }
         Args::Graph {
