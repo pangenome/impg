@@ -236,7 +236,7 @@ impl QueryMetadata {
         self.query_end
     }
 
-    fn strand(&self) -> Strand {
+    pub(crate) fn strand(&self) -> Strand {
         if (self.strand_and_data_offset & Self::STRAND_BIT) != 0 {
             Strand::Reverse
         } else {

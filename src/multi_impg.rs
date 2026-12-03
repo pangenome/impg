@@ -9,7 +9,7 @@ use crate::impg::{
     compact_sorted_ranges, compose_orientation, edge_key, make_self_interval, read_index_header,
     AdjustedInterval, CigarOp, EdgeKey, Impg, QueryMetadata, QueueRangeItem, SortedRanges,
 };
-use crate::impg_index::ImpgIndex;
+use crate::impg_index::{push_raw_alignments, ImpgIndex, RawAlignmentInterval};
 use crate::seqidx::SequenceIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::SubsetFilter;
@@ -778,6 +778,33 @@ impl ImpgIndex for MultiImpg {
 
     fn sequence_files(&self) -> &[String] {
         &self.sequence_files
+    }
+
+    fn raw_alignments(
+        &self,
+        target_id: u32,
+        range: Option<(i32, i32)>,
+    ) -> io::Result<Vec<RawAlignmentInterval>> {
+        // Every sub-index holding a tree for this target contributes, with its
+        // local query ids translated to unified ones
+        let mut out = Vec::new();
+        for loc in self.forest_map.get(&target_id).into_iter().flatten() {
+            let impg = self.get_sub_index(loc.index_idx).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Failed to load sub-index {:?}: {e}",
+                        self.index_paths[loc.index_idx]
+                    ),
+                )
+            })?;
+            if let Some(tree) = impg.get_or_load_tree(loc.local_target_id) {
+                let l2u = &self.local_to_unified[loc.index_idx];
+                let unified = |id: u32| l2u.get(id as usize).copied().filter(|&u| u != u32::MAX);
+                push_raw_alignments(&tree, range, unified, &mut out);
+            }
+        }
+        Ok(out)
     }
 }
 
