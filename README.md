@@ -650,7 +650,8 @@ What the `--sparsify` rules actually do (the help text comes from the embedded
 In `impg graph` and `-o gfa` the rules run at contig level, and the run logs
 `sweepga: sparsification selected N of M pairs (P%)`. In `impg align` with PanSN
 names they select haplotype pairs and then expand each selected pair to the full
-cross-product of contig pairs; that path logs `Selected N pairs out of M total (P%)`.
+cross-product of contig pairs, plus every contig pair within a haplotype; that path
+logs `Selected H of HT haplotype pairs (P%), N of M contig pairs (P%)`.
 
 ## Common options
 
