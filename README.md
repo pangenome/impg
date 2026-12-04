@@ -624,7 +624,7 @@ doesn't meet your need.
 
 # Aligner backend
 --aligner fastga              # default; alt: wfmash
---sparsify auto               # pair-selection heuristic
+--sparsify none               # default; pair selection (wfmash only in impg align)
 --map-pct-identity 90         # wfmash -p value
 --fastga-frequency / --fastga-frequency-multiplier   # fastga-only
 
@@ -653,10 +653,11 @@ names they select haplotype pairs and then expand each selected pair to the full
 cross-product of contig pairs, plus every contig pair within a haplotype; that path
 logs `Selected H of HT haplotype pairs (P%), N of M contig pairs (P%)`.
 
-wfmash receives the selected pairs as a pairs file. FastGA cannot filter pairs:
-`impg graph` runs FastGA once per selected contig pair, while `impg align` aligns
-every pair of input files that holds a selected pair in full, so with a single
-input file `impg align --aligner fastga` aligns all pairs whatever `--sparsify` says.
+wfmash receives the selected pairs as a pairs file. FastGA aligns all pairs in
+one run and cannot restrict it to selected pairs, so `impg align --aligner fastga`
+accepts only `--sparsify none`, `all` and `auto` (all three align every pair) and
+rejects any other value at parse time; use `--aligner wfmash` to align a subset.
+`impg graph` runs FastGA once per selected contig pair.
 
 ## Common options
 

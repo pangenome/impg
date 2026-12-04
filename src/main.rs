@@ -6004,6 +6004,13 @@ GFA engine shorthand:
     },
 
     /// Generate alignment pairs with sparsification strategies
+    #[command(mut_arg("sparsify", |a| a.help(
+        "Pair selection: none/all (every pair), auto (every pair up to 10 samples, giant:0.99 up \
+         to 50, then tree:5:2:0.05), <frac>/random:<frac>, giant:<prob>/connectivity:<prob>, \
+         tree:<near>[:<far>[:<random>]]/knn:..., wfmash:auto/wfmash:<frac>. FastGA aligns all \
+         pairs in one run, so --aligner fastga accepts only none, all and auto (every pair); \
+         use --aligner wfmash to align a subset"
+    )))]
     Align {
         // --- Input ---
         #[clap(flatten)]
@@ -9662,6 +9669,9 @@ fn run() -> io::Result<()> {
                 return Ok(());
             }
 
+            let sparsify =
+                impg::commands::align::resolve_sparsify(&aln.sw.aligner, &aln.sw.sparsify)?;
+
             let temp_dir = resolve_temp_dir(aln.sw.tempdir.clone())?;
             setup_temp_dir(&temp_dir)?;
 
@@ -9697,7 +9707,7 @@ fn run() -> io::Result<()> {
 
             let config = impg::commands::align::AlignConfig {
                 num_threads: common.threads.get(),
-                sparsify: aln.sw.sparsify.clone(),
+                sparsify,
                 mash_params: sweepga::knn_graph::MashParams {
                     kmer_size: aln.sw.mash_kmer_size,
                     sketch_size: aln.sw.mash_sketch_size,

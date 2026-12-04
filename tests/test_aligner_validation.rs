@@ -29,3 +29,107 @@ fn query_gfa_rejects_ignored_aligner_options() {
     assert_ne!(code, Some(0), "{err}");
     assert!(err.contains("requires --aligner wfmash"), "{err}");
 }
+
+/// Runs `impg align --format joblist` on 11 haplotypes of 2 contigs each.
+fn align_joblist(dir: &std::path::Path, extra: &[&str]) -> (Option<i32>, String) {
+    let fasta = dir.join("h.fa");
+    let mut x: u64 = 7;
+    let mut text = String::new();
+    for h in 0..11 {
+        for c in 0..2 {
+            text.push_str(&format!(">H{h}#1#ctg{c}\n"));
+            for _ in 0..2000 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                text.push(b"ACGT"[(x >> 62) as usize] as char);
+            }
+            text.push('\n');
+        }
+    }
+    std::fs::write(&fasta, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_impg"))
+        .args([
+            "align",
+            "--format",
+            "joblist",
+            "-t",
+            "1",
+            "--sequence-files",
+        ])
+        .arg(&fasta)
+        .arg("-o")
+        .arg(dir.join("out"))
+        .args(extra)
+        .output()
+        .expect("run impg align");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// FastGA aligns all pairs in one run: a strategy that selects a subset fails
+/// before any work, with or without the --fastga shorthand.
+#[test]
+fn align_fastga_rejects_subset_sparsify() {
+    for extra in [
+        &["--aligner", "fastga", "--sparsify", "giant:0.99"][..],
+        &["--sparsify", "random:0.5"],
+        &["--fastga", "--sparsify", "tree:2"],
+        &["--sparsify", "wfmash:auto"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, err) = align_joblist(dir.path(), extra);
+        assert_eq!(code, Some(1), "{extra:?}: {err}");
+        assert!(
+            err.contains("FastGA aligns all pairs in one run"),
+            "{extra:?}: {err}"
+        );
+        assert!(err.contains("--aligner wfmash"), "{extra:?}: {err}");
+        assert!(
+            !dir.path().join("out").exists(),
+            "{extra:?}: output written"
+        );
+    }
+}
+
+/// With FastGA, none, all and auto align every pair, and auto computes no sketches.
+#[test]
+fn align_fastga_none_all_auto_select_all_pairs() {
+    for sparsify in ["none", "all", "auto"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, err) =
+            align_joblist(dir.path(), &["--aligner", "fastga", "--sparsify", sparsify]);
+        assert_eq!(code, Some(0), "{sparsify}: {err}");
+        assert!(
+            err.contains("Selected 55 of 55 haplotype pairs"),
+            "{sparsify}: {err}"
+        );
+        assert!(!err.contains("computing sketches"), "{sparsify}: {err}");
+    }
+}
+
+/// wfmash still aligns the subset that --sparsify selects.
+#[test]
+fn align_wfmash_sparsify_selects_subset() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, err) = align_joblist(
+        dir.path(),
+        &["--aligner", "wfmash", "--sparsify", "giant:0.99"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("computing sketches"), "{err}");
+    let selected: usize = err
+        .split("Selected ")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no 'Selected N' line: {err}"));
+    assert!(
+        selected < 55,
+        "selected {selected} of 55 haplotype pairs: {err}"
+    );
+    let jobs = std::fs::read_to_string(dir.path().join("out/align_jobs.txt")).unwrap();
+    assert!(jobs.lines().any(|l| l.contains("wfmash")), "{jobs}");
+}
