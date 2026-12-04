@@ -93,7 +93,24 @@ pub enum AlignOutputFormat {
 struct SequenceInfo {
     name: String,
     path: String,
-    sketch: sweepga::mash::KmerSketch,
+    /// Mash sketch; `None` when the strategy does not use distances.
+    sketch: Option<sweepga::mash::KmerSketch>,
+}
+
+/// Whether `strategy` selects pairs from Mash distances (and so needs sketches).
+fn needs_sketches(strategy: &SparsificationStrategy) -> bool {
+    !matches!(
+        strategy,
+        SparsificationStrategy::None
+            | SparsificationStrategy::Random(_)
+            | SparsificationStrategy::WfmashDensity(_)
+    )
+}
+
+/// PanSN `SAMPLE#HAPLOTYPE` of a sequence name, or the whole name for non-PanSN names.
+fn haplotype_key(name: &str) -> String {
+    sweepga::pansn::extract_pansn_key(name, sweepga::pansn::PanSnLevel::Haplotype)
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// Generate alignment pairs from named in-memory sequences.
@@ -166,8 +183,14 @@ fn generate_pairs(
             )
         }
         _ => {
-            let sketches: Vec<sweepga::mash::KmerSketch> =
-                sequences.iter().map(|s| s.sketch.clone()).collect();
+            let sketches: Vec<sweepga::mash::KmerSketch> = sequences
+                .iter()
+                .map(|s| {
+                    s.sketch
+                        .clone()
+                        .expect("load_sequences sketches when the strategy needs it")
+                })
+                .collect();
             sweepga::knn_graph::select_pairs_haplotype_aware(
                 &names,
                 &sketches,
@@ -178,11 +201,12 @@ fn generate_pairs(
     }
 }
 
-/// Load sequences from FASTA files and compute sketches using sweepga's mash module
+/// Load sequence names from FASTA files, with Mash sketches when `sketch` is set
 fn load_sequences(
     fasta_files: &[String],
     show_progress: bool,
     mash_params: &sweepga::knn_graph::MashParams,
+    sketch: bool,
 ) -> io::Result<Vec<SequenceInfo>> {
     let sequences = Mutex::new(Vec::new());
 
@@ -190,11 +214,13 @@ fn load_sequences(
         .par_iter()
         .try_for_each(|path| -> io::Result<()> {
             crate::fasta::for_each_record(Path::new(path), |name, seq| {
-                let sketch = sweepga::mash::KmerSketch::from_sequence(
-                    &seq,
-                    mash_params.kmer_size,
-                    mash_params.sketch_size,
-                );
+                let sketch = sketch.then(|| {
+                    sweepga::mash::KmerSketch::from_sequence(
+                        &seq,
+                        mash_params.kmer_size,
+                        mash_params.sketch_size,
+                    )
+                });
                 sequences.lock().unwrap().push(SequenceInfo {
                     name,
                     path: path.clone(),
@@ -439,20 +465,6 @@ fn run_alignments(
     // Collect unique file pairs
     let file_pairs = collect_file_pairs(pairs, sequences);
 
-    if config.show_progress {
-        info!(
-            "[align] {:.3}s Running {} pairwise alignments ({} unique file pairs{})",
-            start_time.elapsed().as_secs_f64(),
-            pairs.len(),
-            file_pairs.len(),
-            if is_sparsified {
-                ", using --pairs-file"
-            } else {
-                ""
-            },
-        );
-    }
-
     // Compute average sequence length for adaptive wfmash parameters
     let avg_len: Option<u64> = {
         let mut total_len: u64 = 0;
@@ -500,6 +512,20 @@ fn run_alignments(
     };
 
     let pairs_file_path = pairs_file.as_ref().map(|f| f.path().to_path_buf());
+
+    if config.show_progress {
+        info!(
+            "[align] {:.3}s Running {} pairwise alignments ({} unique file pairs{})",
+            start_time.elapsed().as_secs_f64(),
+            pairs.len(),
+            file_pairs.len(),
+            if pairs_file.is_some() {
+                ", using --pairs-file"
+            } else {
+                ""
+            },
+        );
+    }
 
     // Create aligner with adaptive parameters
     let aligner: Box<dyn Aligner> = create_aligner_adaptive(
@@ -721,11 +747,23 @@ pub fn run_align(
     // Create output directory
     std::fs::create_dir_all(output_dir)?;
 
-    // Load sequences and compute sketches
+    let sketch = needs_sketches(&config.sparsify);
     if config.show_progress {
-        info!("Loading sequences and computing sketches...");
+        info!(
+            "Loading sequences{}...",
+            if sketch {
+                " and computing sketches"
+            } else {
+                ""
+            }
+        );
     }
-    let sequences = load_sequences(&fasta_files, config.show_progress, &config.mash_params)?;
+    let sequences = load_sequences(
+        &fasta_files,
+        config.show_progress,
+        &config.mash_params,
+        sketch,
+    )?;
 
     let n = sequences.len();
     let total_pairs = total_unique_pairs(n);
@@ -740,16 +778,36 @@ pub fn run_align(
     let pairs = generate_pairs(&sequences, &config.sparsify, &config.mash_params);
 
     if config.show_progress {
-        let pct = if total_pairs > 0 {
-            (pairs.len() as f64 / total_pairs as f64) * 100.0
-        } else {
-            0.0
+        let haps: Vec<String> = sequences.iter().map(|s| haplotype_key(&s.name)).collect();
+        let n_haps = haps.iter().collect::<HashSet<_>>().len();
+        let hap_pairs: HashSet<(&str, &str)> = pairs
+            .iter()
+            .filter(|&&(i, j)| haps[i] != haps[j])
+            .map(|&(i, j)| {
+                let (a, b) = (haps[i].as_str(), haps[j].as_str());
+                if a < b {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+            })
+            .collect();
+        let pct = |k: usize, n: usize| {
+            if n > 0 {
+                100.0 * k as f64 / n as f64
+            } else {
+                0.0
+            }
         };
+        let total_hap_pairs = total_unique_pairs(n_haps);
         info!(
-            "Selected {} pairs out of {} total ({:.1}%)",
+            "Selected {} of {} haplotype pairs ({:.1}%), {} of {} contig pairs ({:.1}%)",
+            hap_pairs.len(),
+            total_hap_pairs,
+            pct(hap_pairs.len(), total_hap_pairs),
             pairs.len(),
             total_pairs,
-            pct
+            pct(pairs.len(), total_pairs)
         );
     }
 
