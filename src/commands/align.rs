@@ -97,6 +97,30 @@ struct SequenceInfo {
     sketch: Option<sweepga::mash::KmerSketch>,
 }
 
+/// The pair-selection strategy `run_align` uses for `aligner`.
+///
+/// FastGA aligns all pairs of its input in one run and cannot restrict that run
+/// to selected pairs. With `fastga`, `none`/`all` and `auto` mean all pairs, and a
+/// strategy that selects a subset is rejected.
+pub fn resolve_sparsify(
+    aligner: &str,
+    sparsify: &SparsificationStrategy,
+) -> io::Result<SparsificationStrategy> {
+    match (aligner, sparsify) {
+        ("fastga", SparsificationStrategy::None | SparsificationStrategy::Auto) => {
+            Ok(SparsificationStrategy::None)
+        }
+        ("fastga", s) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--sparsify {s} selects a subset of pairs, but FastGA aligns all pairs in one run; \
+                 use --aligner wfmash to align a subset, or --sparsify none"
+            ),
+        )),
+        _ => Ok(sparsify.clone()),
+    }
+}
+
 /// Whether `strategy` selects pairs from Mash distances (and so needs sketches).
 fn needs_sketches(strategy: &SparsificationStrategy) -> bool {
     !matches!(
@@ -744,6 +768,11 @@ pub fn run_align(
         .map(|f| std::path::absolute(f).map(|p| p.to_string_lossy().into_owned()))
         .collect::<io::Result<Vec<_>>>()?;
 
+    let config = AlignConfig {
+        sparsify: resolve_sparsify(&config.aligner, &config.sparsify)?,
+        ..config
+    };
+
     // Create output directory
     std::fs::create_dir_all(output_dir)?;
 
@@ -959,6 +988,27 @@ mod tests {
     // moved upstream with the helpers themselves (sweepga:
     // knn_graph::{merge_sketches, expand_haplotype_pairs,
     // select_pairs_haplotype_aware*} and pansn::group_indices_by_pansn).
+
+    #[test]
+    fn resolve_sparsify_fastga_keeps_all_pairs() {
+        use SparsificationStrategy as S;
+        assert_eq!(resolve_sparsify("fastga", &S::None).unwrap(), S::None);
+        assert_eq!(resolve_sparsify("fastga", &S::Auto).unwrap(), S::None);
+        for s in [
+            S::Random(0.5),
+            S::Connectivity(0.99),
+            S::TreeSampling(2, 0, 0.0),
+            S::WfmashDensity(None),
+        ] {
+            let err = resolve_sparsify("fastga", &s).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{s}");
+        }
+        assert_eq!(resolve_sparsify("wfmash", &S::Auto).unwrap(), S::Auto);
+        assert_eq!(
+            resolve_sparsify("wfmash", &S::Connectivity(0.99)).unwrap(),
+            S::Connectivity(0.99)
+        );
+    }
 
     #[test]
     fn test_total_unique_pairs_no_underflow() {
