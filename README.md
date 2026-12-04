@@ -624,7 +624,7 @@ doesn't meet your need.
 
 # Aligner backend
 --aligner fastga              # default; alt: wfmash
---sparsify auto               # wfmash-only; pair-selection heuristic
+--sparsify auto               # pair-selection heuristic
 --map-pct-identity 90         # wfmash -p value
 --fastga-frequency / --fastga-frequency-multiplier   # fastga-only
 
@@ -633,8 +633,8 @@ doesn't meet your need.
 --temp-dir ramdisk            # → /dev/shm on Linux
 ```
 
-Combining `--aligner fastga` with `--sparsify` or `--aligner wfmash`
-with `--fastga-frequency` is rejected at parse time.
+Combining `--aligner wfmash` with `--fastga-frequency`, or `--aligner fastga`
+with a `wfmash:` density, is rejected at parse time.
 
 What the `--sparsify` rules actually do (the help text comes from the embedded
 `sweepga` crate):
@@ -652,6 +652,11 @@ In `impg graph` and `-o gfa` the rules run at contig level, and the run logs
 names they select haplotype pairs and then expand each selected pair to the full
 cross-product of contig pairs, plus every contig pair within a haplotype; that path
 logs `Selected H of HT haplotype pairs (P%), N of M contig pairs (P%)`.
+
+wfmash receives the selected pairs as a pairs file. FastGA cannot filter pairs:
+`impg graph` runs FastGA once per selected contig pair, while `impg align` aligns
+every pair of input files that holds a selected pair in full, so with a single
+input file `impg align --aligner fastga` aligns all pairs whatever `--sparsify` says.
 
 ## Common options
 
