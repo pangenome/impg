@@ -1029,17 +1029,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "fastga-rs"
 version = "0.1.2"
-source = "git+https://github.com/pangenome/fastga-rs?rev=672596822615ed30a017d223a00da10671eccae1#672596822615ed30a017d223a00da10671eccae1"
+source = "git+https://github.com/pangenome/fastga-rs?rev=6ec03a98defea7a8382221d3c0813e2f22e6a2c2#6ec03a98defea7a8382221d3c0813e2f22e6a2c2"
 dependencies = [
  "anyhow",
  "cc",
  "libc",
+ "log",
  "nix",
  "num_cpus",
  "onecode",
@@ -1623,7 +1624,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi 0.5.2",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2804,7 +2805,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3085,8 +3086,8 @@ dependencies = [
 
 [[package]]
 name = "sweepga"
-version = "0.1.1"
-source = "git+https://github.com/pangenome/sweepga?rev=f7b4b6eb234f066bfb4bc78f45b906ce811a291e#f7b4b6eb234f066bfb4bc78f45b906ce811a291e"
+version = "0.2.0"
+source = "git+https://github.com/pangenome/sweepga?rev=61255974a23bb261629fca9b65148394f2de5400#61255974a23bb261629fca9b65148394f2de5400"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3159,7 +3160,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3178,7 +3179,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3619,7 +3620,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
