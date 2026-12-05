@@ -9766,71 +9766,41 @@ fn run_replacement_alignment(
     named: &[(String, &[u8])],
     align_config: &sweepga::library_api::SweepgaAlignConfig,
 ) -> io::Result<tempfile::NamedTempFile> {
-    if align_config.aligner.eq_ignore_ascii_case("wfmash") {
-        return run_local_wfmash_replacement_alignment(named, align_config);
-    }
-    sweepga::library_api::sweepga_align(named, align_config)
-        .map_err(|err| io::Error::other(format!("SweepGA replacement alignment failed: {err}")))
+    let wfmash = align_config.aligner.eq_ignore_ascii_case("wfmash");
+    // wfmash replacements keep the raw alignments of wfmash -n (no sweepga filter),
+    // as before the shared pipeline; the seqwish tail filters them
+    let config = sweepga::library_api::SweepgaAlignConfig {
+        no_filter: align_config.no_filter || wfmash,
+        map_pct_identity: if wfmash {
+            local_wfmash_map_pct_identity(align_config)
+        } else {
+            align_config.map_pct_identity.clone()
+        },
+        wfmash_num_mappings: wfmash
+            .then(|| local_wfmash_num_mappings(align_config, named.len()))
+            .transpose()?,
+        temp_dir: align_config.temp_dir.clone(),
+        sparsify: align_config.sparsify.clone(),
+        mash_params: align_config.mash_params.clone(),
+        aligner: align_config.aligner.clone(),
+        num_mappings: align_config.num_mappings.clone(),
+        scaffold_filter: align_config.scaffold_filter.clone(),
+        batch_bytes: align_config.batch_bytes.clone(),
+        ..*align_config
+    };
+    log::debug!(
+        "crush sweepga: {} replacement alignment, wfmash -n {:?}, map identity {:?}, filter {} over {} sequence(s)",
+        config.aligner,
+        config.wfmash_num_mappings,
+        config.map_pct_identity.as_deref(),
+        !config.no_filter,
+        named.len()
+    );
+    sweepga::library_api::sweepga_align(named, &config)
+        .map_err(|err| io::Error::other(format!("SweepGA replacement alignment failed: {err:#}")))
 }
 
 const LOCAL_WFMASH_REPLACEMENT_MAP_PCT_IDENTITY: &str = "70";
-
-fn run_local_wfmash_replacement_alignment(
-    named: &[(String, &[u8])],
-    align_config: &sweepga::library_api::SweepgaAlignConfig,
-) -> io::Result<tempfile::NamedTempFile> {
-    let mut combined_fasta = tempfile::Builder::new().suffix(".fa").tempfile()?;
-    {
-        let mut writer = std::io::BufWriter::new(&mut combined_fasta);
-        for (name, seq) in named {
-            writeln!(writer, ">{name}")?;
-            writer.write_all(seq)?;
-            writeln!(writer)?;
-        }
-        writer.flush()?;
-    }
-
-    crate::faidx::open_reader(combined_fasta.path()).map_err(|err| {
-        io::Error::other(format!(
-            "failed to create FASTA index for local wfmash: {err}"
-        ))
-    })?;
-
-    let avg_len = if named.is_empty() {
-        None
-    } else {
-        Some(named.iter().map(|(_, seq)| seq.len() as u64).sum::<u64>() / named.len() as u64)
-    };
-    let wfmash_density =
-        sweepga::orchestrator::resolve_wfmash_density(&align_config.sparsify, named.len());
-    let num_mappings = local_wfmash_num_mappings(align_config, named.len());
-    let map_pct_identity = local_wfmash_map_pct_identity(align_config);
-    log::debug!(
-        "crush sweepga: local wfmash replacement alignment uses upstream -n{} and map identity {:?} over {} sequence(s)",
-        num_mappings,
-        map_pct_identity.as_deref(),
-        named.len()
-    );
-    let aligner = sweepga::library_api::create_aligner_adaptive(
-        &align_config.aligner,
-        align_config.kmer_frequency,
-        align_config.num_threads,
-        align_config.min_aln_length,
-        map_pct_identity,
-        align_config.temp_dir.clone(),
-        None,
-        avg_len,
-        wfmash_density,
-        Some(num_mappings),
-        None,
-    )
-    .map_err(|err| io::Error::other(format!("failed to create local wfmash aligner: {err}")))?;
-    aligner
-        .align_to_temp_paf(combined_fasta.path(), combined_fasta.path())
-        .map_err(|err| {
-            io::Error::other(format!("local wfmash replacement alignment failed: {err}"))
-        })
-}
 
 fn local_wfmash_map_pct_identity(
     align_config: &sweepga::library_api::SweepgaAlignConfig,
@@ -9844,7 +9814,7 @@ fn local_wfmash_map_pct_identity(
 fn local_wfmash_num_mappings(
     align_config: &sweepga::library_api::SweepgaAlignConfig,
     sequence_count: usize,
-) -> usize {
+) -> io::Result<usize> {
     crate::commands::wfmash_num_mappings(
         &align_config.num_mappings,
         align_config.no_filter,
@@ -14238,16 +14208,16 @@ P\talt\t1+,3+,4+\t*
             num_mappings: "1:1".to_string(),
             ..sweepga::library_api::SweepgaAlignConfig::default()
         };
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 45);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 45);
 
         align_config.no_filter = false;
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 1);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 1);
 
         align_config.num_mappings = "many:many".to_string();
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 45);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 45);
 
         align_config.num_mappings = "3:7".to_string();
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 7);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 7);
     }
 
     #[test]

@@ -19,10 +19,9 @@ use sweepga::knn_graph::SparsificationStrategy;
 use crate::graph::{sort_gfa, unchop_gfa, TerminalNRunClip};
 
 // Import from sweepga
-use sweepga::aligner::Aligner;
+use sweepga::align_pipeline::{filter_and_write, AlignFormat, RawAlignments};
 use sweepga::library_api::{
-    apply_paf_filter, create_aligner_adaptive, filter_config_from_align_cfg, sweepga_align,
-    SweepgaAlignConfig,
+    aligner_settings_from_align_cfg, filter_settings_from_align_cfg, SweepgaAlignConfig,
 };
 
 // Import from seqwish
@@ -894,6 +893,38 @@ pub struct AlignmentResult {
     pub num_genomes: usize,
 }
 
+impl GraphBuildConfig {
+    /// The sweepga settings of this config: aligner, pair selection and filter.
+    fn sweepga_config(
+        &self,
+        kmer_frequency: usize,
+        sparsify: SparsificationStrategy,
+        wfmash_num_mappings: Option<usize>,
+    ) -> SweepgaAlignConfig {
+        SweepgaAlignConfig {
+            num_threads: self.num_threads,
+            kmer_frequency,
+            min_aln_length: self.min_aln_length,
+            no_filter: self.no_filter,
+            num_mappings: self.num_mappings.clone(),
+            scaffold_jump: self.scaffold_jump,
+            scaffold_mass: self.scaffold_mass,
+            scaffold_filter: self.scaffold_filter.clone(),
+            overlap: self.overlap,
+            min_identity: self.min_identity,
+            scaffold_dist: self.scaffold_dist,
+            min_map_length: self.min_map_length,
+            temp_dir: self.temp_dir.clone(),
+            sparsify,
+            mash_params: self.mash_params.clone(),
+            aligner: self.aligner.clone(),
+            map_pct_identity: self.map_pct_identity.clone(),
+            batch_bytes: self.batch_bytes.clone(),
+            wfmash_num_mappings,
+        }
+    }
+}
+
 /// Apply the shared SweepGA PAF filter to alignments produced by any backend.
 ///
 /// This keeps external-aligner PAF, syng-native PAF, and bubble-local
@@ -904,62 +935,53 @@ pub fn filter_generated_paf(
     avg_seq_len: u64,
     config: &GraphBuildConfig,
 ) -> io::Result<tempfile::NamedTempFile> {
-    let start_time = Instant::now();
     if config.no_filter {
         if config.show_progress {
-            info!(
-                "[graph::filter] {:.3}s Filtering disabled (--no-filter)",
-                start_time.elapsed().as_secs_f64()
-            );
+            info!("[graph::filter] Filtering disabled (--no-filter)");
         }
         return Ok(paf_temp);
     }
+    let raw = RawAlignments::from_temp(AlignFormat::Paf, paf_temp.into_temp_path());
+    filter_alignments(&raw, avg_seq_len, config)
+}
 
-    // Derive the FilterConfig via sweepga's helper so the short-sequence
-    // scaffold-clamping logic stays in one place.
-    let align_cfg = SweepgaAlignConfig {
-        num_threads: config.num_threads,
-        num_mappings: config.num_mappings.clone(),
-        scaffold_jump: config.scaffold_jump,
-        scaffold_mass: config.scaffold_mass,
-        scaffold_filter: config.scaffold_filter.clone(),
-        overlap: config.overlap,
-        min_identity: config.min_identity,
-        scaffold_dist: config.scaffold_dist,
-        min_map_length: config.min_map_length,
-        ..SweepgaAlignConfig::default()
-    };
-    let filter_cfg = filter_config_from_align_cfg(&align_cfg, avg_seq_len);
-
+/// The sweepga filter step (unless --no-filter), writing PAF.
+fn filter_alignments(
+    raw: &RawAlignments,
+    avg_seq_len: u64,
+    config: &GraphBuildConfig,
+) -> io::Result<tempfile::NamedTempFile> {
+    let start_time = Instant::now();
+    let cfg = config.sweepga_config(0, SparsificationStrategy::None, None);
+    let filter = (!config.no_filter)
+        .then(|| filter_settings_from_align_cfg(&cfg).build(Some(avg_seq_len)))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let filtered = tempfile::Builder::new().suffix(".paf").tempfile()?;
+    let report = filter_and_write(raw, filter.as_ref(), AlignFormat::Paf, filtered.path(), config.num_threads)
+        .map_err(|e| io::Error::other(format!("Filtering failed: {e:#}")))?;
     if config.show_progress {
         info!(
-            "[graph::filter] {:.3}s Filtering alignments with sweepga (n={}, scaffold_filter={})",
+            "[graph::filter] {:.3}s kept {} of {} alignments (n={}, scaffold_filter={})",
             start_time.elapsed().as_secs_f64(),
+            report.kept_records,
+            report.raw_records,
             config.num_mappings,
             config.scaffold_filter
         );
     }
-
-    let filtered_paf_file = apply_paf_filter(paf_temp, filter_cfg)
-        .map_err(|e| io::Error::other(format!("Filtering failed: {}", e)))?;
-
-    if config.show_progress {
-        info!(
-            "[graph::filter] {:.3}s Filtering complete",
-            start_time.elapsed().as_secs_f64()
-        );
-    }
-
-    Ok(filtered_paf_file)
+    Ok(filtered)
 }
 
 fn graph_wfmash_raw_num_mappings(
     config: &GraphBuildConfig,
     sequence_count: usize,
-) -> Option<usize> {
-    config.aligner.eq_ignore_ascii_case("wfmash").then(|| {
-        super::wfmash_num_mappings(&config.num_mappings, config.no_filter, sequence_count)
-    })
+) -> io::Result<Option<usize>> {
+    config
+        .aligner
+        .eq_ignore_ascii_case("wfmash")
+        .then(|| super::wfmash_num_mappings(&config.num_mappings, config.no_filter, sequence_count))
+        .transpose()
 }
 
 /// Run the alignment + filtering stages of the graph pipeline, returning
@@ -1072,8 +1094,8 @@ pub fn align_sequences(
             .map_err(|e| io::Error::other(format!("Failed to create FASTA index: {e}")))?;
     }
 
-    // 3) Get PAF alignments
-    let paf_temp: tempfile::NamedTempFile = if let Some(ref input_paf) = config.input_paf {
+    // 3) Alignments: a given PAF, or sweepga's pipeline (FastGA .1aln, wfmash PAF)
+    let raw = if let Some(ref input_paf) = config.input_paf {
         if config.show_progress {
             info!(
                 "[graph::align] {:.3}s Using provided PAF file: {}",
@@ -1081,138 +1103,56 @@ pub fn align_sequences(
                 input_paf
             );
         }
-        let paf_temp = tempfile::Builder::new().suffix(".paf").tempfile()?;
-        std::fs::copy(input_paf, paf_temp.path())?;
-        paf_temp
+        RawAlignments::from_file(Path::new(input_paf), AlignFormat::Paf).map_err(io::Error::other)?
     } else {
         let sparsify = crate::commands::align::resolve_sparsify(&config.aligner, &config.sparsify)?;
+        let cfg = config.sweepga_config(
+            kmer_frequency,
+            sparsify,
+            graph_wfmash_raw_num_mappings(config, num_sequences)?,
+        );
         if config.show_progress {
             info!(
-                "[graph::align] {:.3}s Running {} alignment (f={})",
+                "[graph::align] {:.3}s Running {} alignment (f={}, sparsify {}, wfmash -n {:?})",
                 start_time.elapsed().as_secs_f64(),
                 config.aligner,
-                kmer_frequency
+                kmer_frequency,
+                cfg.sparsify.description(),
+                cfg.wfmash_num_mappings
             );
-            if !matches!(sparsify, SparsificationStrategy::None) {
-                info!(
-                    "[graph::align] {:.3}s Sparsification: {}",
-                    start_time.elapsed().as_secs_f64(),
-                    sparsify.description()
-                );
-            }
         }
-
-        let paf_temp = match &sparsify {
-            SparsificationStrategy::None | SparsificationStrategy::WfmashDensity(_) => {
-                let segment_length = None;
-                let wfmash_density =
-                    sweepga::orchestrator::resolve_wfmash_density(&sparsify, num_genomes);
-                let wfmash_num_mappings = graph_wfmash_raw_num_mappings(config, num_sequences);
-
-                if config.show_progress {
-                    if let Some(f) = wfmash_density {
-                        info!(
-                            "[graph::align] {:.3}s Wfmash mapping density: keeping {:.1}% of mappings ({} genomes)",
-                            start_time.elapsed().as_secs_f64(), f * 100.0, num_genomes
-                        );
-                    }
-                    if let Some(n) = wfmash_num_mappings {
-                        info!(
-                            "[graph::align] {:.3}s Wfmash raw mapping multiplicity: -n{}",
-                            start_time.elapsed().as_secs_f64(),
-                            n
-                        );
-                    }
-                }
-
-                // Build the per-call aligner only on the non-batched branch;
-                // the batched path constructs its own `BatchAligner` internally.
-                let result = match config.batch_bytes.as_deref() {
-                    None => {
-                        let aligner: Box<dyn Aligner> = create_aligner_adaptive(
-                            &config.aligner,
-                            kmer_frequency,
-                            config.num_threads,
-                            config.min_aln_length,
-                            config.map_pct_identity.clone(),
-                            config.temp_dir.clone(),
-                            segment_length,
-                            Some(avg_seq_len),
-                            wfmash_density,
-                            wfmash_num_mappings,
-                            None,
-                        )
-                        .map_err(|e| io::Error::other(format!("Failed to create aligner: {e}")))?;
-                        sweepga::align_self_paf_direct(aligner.as_ref(), combined_fasta.path())
-                    }
-                    Some(batch_bytes) => sweepga::align_self_paf_batched(
-                        combined_fasta.path(),
-                        &config.aligner,
-                        kmer_frequency,
-                        config.num_threads,
-                        config.min_aln_length,
-                        config.map_pct_identity.clone(),
-                        config.temp_dir.clone(),
-                        wfmash_density,
-                        None, // pairs_file: unsparsified path
-                        batch_bytes,
-                        !config.show_progress,
-                    ),
-                };
-                result.map_err(|e| {
-                    io::Error::other(format!("{} alignment failed: {}", config.aligner, e))
-                })?
-            }
-            _ => {
-                let sequences = read_sequences_from_fasta(combined_fasta.path())?;
-                let named_seqs: Vec<(String, &[u8])> = sequences
-                    .iter()
-                    .map(|(n, s)| (n.clone(), s.as_slice()))
-                    .collect();
-                let align_config = SweepgaAlignConfig {
-                    num_threads: config.num_threads,
-                    kmer_frequency,
-                    min_aln_length: config.min_aln_length,
-                    no_filter: true,
-                    sparsify: sparsify.clone(),
-                    mash_params: config.mash_params.clone(),
-                    aligner: config.aligner.clone(),
-                    temp_dir: config.temp_dir.clone(),
-                    map_pct_identity: config.map_pct_identity.clone(),
-                    batch_bytes: config.batch_bytes.clone(),
-                    ..SweepgaAlignConfig::default()
-                };
-                sweepga_align(&named_seqs, &align_config)
-                    .map_err(|e| io::Error::other(format!("sweepga alignment failed: {e}")))?
-            }
-        };
-
+        let (raw, report) = sweepga::align_pipeline::align_fastas(
+            &[combined_fasta.path().to_path_buf()],
+            &aligner_settings_from_align_cfg(&cfg),
+            &cfg.sparsify,
+            &cfg.mash_params,
+        )
+        .map_err(|e| io::Error::other(format!("{} alignment failed: {e:#}", config.aligner)))?;
         if config.show_progress {
             info!(
-                "[graph::align] {:.3}s Alignment complete",
-                start_time.elapsed().as_secs_f64()
+                "[graph::align] {:.3}s Alignment complete: {} of {} sequence pairs, {} records",
+                start_time.elapsed().as_secs_f64(),
+                report.selected_pairs,
+                report.total_pairs,
+                report.native
             );
         }
-        paf_temp
+        raw
     };
 
     // Debug: save raw PAF
     if let Some(ref debug_dir) = config.debug_dir {
         let dst = format!("{}/raw.paf", debug_dir);
-        std::fs::copy(paf_temp.path(), &dst)?;
+        sweepga::align_pipeline::write_paf(&raw, Path::new(&dst), config.num_threads)
+            .map_err(io::Error::other)?;
         if let Some(seqs) = &debug_sequences {
-            crate::syng_graph::write_paf_stage_debug(
-                Path::new(debug_dir),
-                "raw",
-                seqs,
-                paf_temp.path(),
-            )?;
+            crate::syng_graph::write_paf_stage_debug(Path::new(debug_dir), "raw", seqs, Path::new(&dst))?;
         }
         info!("[graph::debug] Saved raw PAF to {}", dst);
     }
 
     // 3.5) Apply filtering
-    let filtered_paf = filter_generated_paf(paf_temp, avg_seq_len, config)?;
+    let filtered_paf = filter_alignments(&raw, avg_seq_len, config)?;
 
     // Debug: save filtered PAF
     if let Some(ref debug_dir) = config.debug_dir {
@@ -1418,19 +1358,19 @@ mod tests {
             num_mappings: "1:1".to_string(),
             ..GraphBuildConfig::default()
         };
-        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(45));
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(45));
 
         config.no_filter = false;
-        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(1));
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(1));
 
         config.num_mappings = "many:many".to_string();
-        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(45));
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(45));
 
         config.num_mappings = "3:7".to_string();
-        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), Some(7));
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(7));
 
         config.aligner = "fastga".to_string();
-        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45), None);
+        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), None);
     }
 
     #[test]

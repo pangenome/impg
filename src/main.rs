@@ -6015,7 +6015,7 @@ GFA engine shorthand:
         #[clap(short = 'o', long, value_parser, default_value = "alignments")]
         output_dir: String,
 
-        /// Output format: paf, 1aln, or joblist
+        /// Output format: paf, 1aln, tpa (alignments.<format>, the same alignments in each), or joblist
         #[clap(long, value_parser, default_value = "joblist")]
         format: String,
 
@@ -9681,55 +9681,51 @@ fn run() -> io::Result<()> {
 
             validate_aligner_args(&aln.sw)?;
 
-            // Parse output format
             let output_format = match format.to_lowercase().as_str() {
-                "paf" => impg::commands::align::AlignOutputFormat::Paf,
-                "1aln" | "onealn" => impg::commands::align::AlignOutputFormat::OneAln,
                 "joblist" | "jobs" => impg::commands::align::AlignOutputFormat::JobList,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "Unknown output format: {}. Valid: paf, 1aln, joblist",
-                            format
-                        ),
-                    ));
-                }
+                f => impg::commands::align::AlignOutputFormat::Alignments(
+                    sweepga::align_pipeline::AlignFormat::parse(f).map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("{e}, or joblist"))
+                    })?,
+                ),
             };
 
             // Same parsing as impg graph: "90" is 0.9; ANI presets need alignments
-            let min_identity_f64 = sweepga::parse_identity_value(&aln.sw.min_identity, None)
+            let min_identity = sweepga::parse_identity_value(&aln.sw.min_identity, None)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
             let config = impg::commands::align::AlignConfig {
-                num_threads: common.threads.get(),
-                sparsify,
-                mash_params: sweepga::knn_graph::MashParams {
-                    kmer_size: aln.sw.mash_kmer_size,
-                    sketch_size: aln.sw.mash_sketch_size,
+                sweepga: sweepga::library_api::SweepgaAlignConfig {
+                    num_threads: common.threads.get(),
+                    min_aln_length: aln.sw.block_length.unwrap_or(0),
+                    no_filter: aln.sw.no_filter,
+                    num_mappings: aln.sw.num_mappings.clone(),
+                    scaffold_jump: aln.sw.scaffold_jump,
+                    scaffold_mass: aln.sw.scaffold_mass,
+                    scaffold_filter: aln.sw.scaffold_filter.clone(),
+                    overlap: aln.sw.overlap,
+                    min_identity,
+                    scaffold_dist: aln.sw.scaffold_dist,
+                    min_map_length: aln.min_map_length,
+                    temp_dir: Some(temp_dir),
+                    sparsify,
+                    mash_params: sweepga::knn_graph::MashParams {
+                        kmer_size: aln.sw.mash_kmer_size,
+                        sketch_size: aln.sw.mash_sketch_size,
+                    },
+                    aligner: aln.sw.aligner.clone(),
+                    map_pct_identity: aln
+                        .sw
+                        .map_pct_identity
+                        .clone()
+                        .or_else(|| Some("90".to_string())),
+                    batch_bytes: aln.sw.batch_bytes.clone(),
+                    ..Default::default()
                 },
                 frequency_multiplier: aln.sw.fastga_frequency_multiplier,
                 frequency: aln.sw.frequency,
-                min_aln_length: aln.sw.block_length.unwrap_or(0),
                 output_format,
                 show_progress: common.verbose > 0,
-                aligner: aln.sw.aligner.clone(),
-                temp_dir: Some(temp_dir),
-                batch_bytes: aln.sw.batch_bytes.clone(),
-                no_filter: aln.sw.no_filter,
-                num_mappings: aln.sw.num_mappings.clone(),
-                scaffold_jump: aln.sw.scaffold_jump,
-                scaffold_mass: aln.sw.scaffold_mass,
-                scaffold_filter: aln.sw.scaffold_filter.clone(),
-                overlap: aln.sw.overlap,
-                min_identity: min_identity_f64,
-                scaffold_dist: aln.sw.scaffold_dist,
-                min_map_length: aln.min_map_length,
-                map_pct_identity: aln
-                    .sw
-                    .map_pct_identity
-                    .clone()
-                    .or_else(|| Some("90".to_string())),
             };
 
             impg::commands::align::run_align(fasta_files, &output_dir, config)?;
