@@ -624,7 +624,7 @@ doesn't meet your need.
 
 # Aligner backend
 --aligner fastga              # default; alt: wfmash
---sparsify none               # default; pair selection (wfmash only in impg align)
+--sparsify none               # default; pair selection (subsets need wfmash)
 --map-pct-identity 90         # wfmash -p value
 --fastga-frequency / --fastga-frequency-multiplier   # fastga-only
 
@@ -636,8 +636,7 @@ doesn't meet your need.
 Combining `--aligner wfmash` with `--fastga-frequency`, or `--aligner fastga`
 with a `wfmash:` density, is rejected at parse time.
 
-What the `--sparsify` rules actually do (the help text comes from the embedded
-`sweepga` crate):
+What the `--sparsify` rules do:
 
 | Value | Behaviour |
 | --- | --- |
@@ -654,10 +653,11 @@ cross-product of contig pairs, plus every contig pair within a haplotype; that p
 logs `Selected H of HT haplotype pairs (P%), N of M contig pairs (P%)`.
 
 wfmash receives the selected pairs as a pairs file. FastGA aligns all pairs in
-one run and cannot restrict it to selected pairs, so `impg align --aligner fastga`
-accepts only `--sparsify none`, `all` and `auto` (all three align every pair) and
-rejects any other value at parse time; use `--aligner wfmash` to align a subset.
-`impg graph` runs FastGA once per selected contig pair.
+one run and cannot restrict it to selected pairs, so with `--aligner fastga`
+`impg align`, `impg graph` and `-o gfa` accept only `--sparsify none`, `all` and
+`auto`, and reject any other value before aligning. With FastGA all three align
+every pair in one run and compute no Mash sketches. Use `--aligner wfmash` to
+align a subset.
 
 ## Common options
 

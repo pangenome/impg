@@ -1085,6 +1085,7 @@ pub fn align_sequences(
         std::fs::copy(input_paf, paf_temp.path())?;
         paf_temp
     } else {
+        let sparsify = crate::commands::align::resolve_sparsify(&config.aligner, &config.sparsify)?;
         if config.show_progress {
             info!(
                 "[graph::align] {:.3}s Running {} alignment (f={})",
@@ -1092,20 +1093,20 @@ pub fn align_sequences(
                 config.aligner,
                 kmer_frequency
             );
-            if !matches!(config.sparsify, SparsificationStrategy::None) {
+            if !matches!(sparsify, SparsificationStrategy::None) {
                 info!(
                     "[graph::align] {:.3}s Sparsification: {}",
                     start_time.elapsed().as_secs_f64(),
-                    config.sparsify.description()
+                    sparsify.description()
                 );
             }
         }
 
-        let paf_temp = match &config.sparsify {
+        let paf_temp = match &sparsify {
             SparsificationStrategy::None | SparsificationStrategy::WfmashDensity(_) => {
                 let segment_length = None;
                 let wfmash_density =
-                    sweepga::orchestrator::resolve_wfmash_density(&config.sparsify, num_genomes);
+                    sweepga::orchestrator::resolve_wfmash_density(&sparsify, num_genomes);
                 let wfmash_num_mappings = graph_wfmash_raw_num_mappings(config, num_sequences);
 
                 if config.show_progress {
@@ -1173,7 +1174,7 @@ pub fn align_sequences(
                     kmer_frequency,
                     min_aln_length: config.min_aln_length,
                     no_filter: true,
-                    sparsify: config.sparsify.clone(),
+                    sparsify: sparsify.clone(),
                     mash_params: config.mash_params.clone(),
                     aligner: config.aligner.clone(),
                     temp_dir: config.temp_dir.clone(),

@@ -3967,7 +3967,8 @@ impl EngineCliOpts {
             }
         }
 
-        let sparsify = self.aln.sw.sparsify.clone();
+        let sparsify =
+            impg::commands::align::resolve_sparsify(&self.aln.sw.aligner, &self.aln.sw.sparsify)?;
         let mash_params = sweepga::knn_graph::MashParams {
             kmer_size: self.aln.sw.mash_kmer_size,
             sketch_size: self.aln.sw.mash_sketch_size,
@@ -6004,13 +6005,6 @@ GFA engine shorthand:
     },
 
     /// Generate alignment pairs with sparsification strategies
-    #[command(mut_arg("sparsify", |a| a.help(
-        "Pair selection: none/all (every pair), auto (every pair up to 10 samples, giant:0.99 up \
-         to 50, then tree:5:2:0.05), <frac>/random:<frac>, giant:<prob>/connectivity:<prob>, \
-         tree:<near>[:<far>[:<random>]]/knn:..., wfmash:auto/wfmash:<frac>. FastGA aligns all \
-         pairs in one run, so --aligner fastga accepts only none, all and auto (every pair); \
-         use --aligner wfmash to align a subset"
-    )))]
     Align {
         // --- Input ---
         #[clap(flatten)]
@@ -6367,18 +6361,29 @@ fn resolve_aligner_shorthand(sw: &mut sweepga::AlnArgs) -> Result<(), &'static s
     }
 }
 
-fn hide_unused_sweepga_args(mut cmd: clap::Command) -> clap::Command {
+/// --sparsify help for every command that aligns: FastGA cannot align a subset.
+const SPARSIFY_HELP: &str = "Pair selection: none/all (every pair), auto (every pair up to 10 \
+    samples, giant:0.99 up to 50, then tree:5:2:0.05), <frac>/random:<frac>, \
+    giant:<prob>/connectivity:<prob>, tree:<near>[:<far>[:<random>]]/knn:..., \
+    wfmash:auto/wfmash:<frac>. FastGA aligns all pairs in one run, so --aligner fastga accepts \
+    only none, all and auto (every pair); use --aligner wfmash to align a subset";
+
+/// Hide the sweepga options impg does not use and set impg's --sparsify help.
+fn adapt_sweepga_args(mut cmd: clap::Command) -> clap::Command {
     for id in UNUSED_SWEEPGA_ARGS {
         if cmd.get_arguments().any(|a| a.get_id() == id) {
             cmd = cmd.mut_arg(id, |a| a.hide(true));
         }
+    }
+    if cmd.get_arguments().any(|a| a.get_id() == "sparsify") {
+        cmd = cmd.mut_arg("sparsify", |a| a.help(SPARSIFY_HELP));
     }
     let names: Vec<String> = cmd
         .get_subcommands()
         .map(|s| s.get_name().to_string())
         .collect();
     for name in names {
-        cmd = cmd.mut_subcommand(name, hide_unused_sweepga_args);
+        cmd = cmd.mut_subcommand(name, adapt_sweepga_args);
     }
     cmd
 }
@@ -6409,7 +6414,7 @@ fn reject_unused_sweepga_args(cmd: &mut clap::Command, matches: &clap::ArgMatche
 }
 
 fn run() -> io::Result<()> {
-    let mut cmd = hide_unused_sweepga_args(Args::command());
+    let mut cmd = adapt_sweepga_args(Args::command());
     cmd.build();
     let matches = cmd.clone().get_matches();
     reject_unused_sweepga_args(&mut cmd, &matches);
@@ -9175,7 +9180,6 @@ fn run() -> io::Result<()> {
                 let engine_opts = engine_cli.build(num_threads)?;
                 let graph_config = build_graph_config(
                     &engine_cli,
-                    &engine_cli.aln.sw.sparsify,
                     paf_file,
                     &temp_dir,
                     num_threads,
@@ -9204,7 +9208,6 @@ fn run() -> io::Result<()> {
                 }
                 let graph_config = build_graph_config(
                     &engine_cli,
-                    &engine_cli.aln.sw.sparsify,
                     paf_file,
                     &temp_dir,
                     num_threads,
@@ -9621,15 +9624,8 @@ fn run() -> io::Result<()> {
             let (render_engine, syng_gfa_mode) = parse_render_engine_spec(&engine)?;
             // Local graphs use impg graph's CLI defaults
             let defaults = EngineCliOpts::parse_from(["impg"]);
-            let mut local_graph = build_graph_config(
-                &defaults,
-                &defaults.aln.sw.sparsify,
-                None,
-                ".",
-                common.threads.get(),
-                false,
-                None,
-            )?;
+            let mut local_graph =
+                build_graph_config(&defaults, None, ".", common.threads.get(), false, None)?;
             local_graph.temp_dir = None;
             let config = render::RenderConfig {
                 syng_prefix: &syng_prefix,
@@ -10637,12 +10633,12 @@ fn validate_aligner_args(sw: &sweepga::AlnArgs) -> io::Result<()> {
             "--fastga-frequency is only supported with --aligner fastga; wfmash uses its own frequency estimation",
         ));
     }
+    impg::commands::align::resolve_sparsify(&sw.aligner, &sw.sparsify)?;
     Ok(())
 }
 
 fn build_graph_config(
     engine_cli: &EngineCliOpts,
-    sparsify: &SparsificationStrategy,
     paf_file: Option<String>,
     temp_dir: &str,
     num_threads: usize,
@@ -10679,7 +10675,10 @@ fn build_graph_config(
         scaffold_dist: engine_cli.aln.sw.scaffold_dist,
         min_map_length: engine_cli.aln.min_map_length,
         debug_dir,
-        sparsify: sparsify.clone(),
+        sparsify: impg::commands::align::resolve_sparsify(
+            &engine_cli.aln.sw.aligner,
+            &engine_cli.aln.sw.sparsify,
+        )?,
         mash_params: sweepga::knn_graph::MashParams {
             kmer_size: engine_cli.aln.sw.mash_kmer_size,
             sketch_size: engine_cli.aln.sw.mash_sketch_size,

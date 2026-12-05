@@ -133,3 +133,112 @@ fn align_wfmash_sparsify_selects_subset() {
     let jobs = std::fs::read_to_string(dir.path().join("out/align_jobs.txt")).unwrap();
     assert!(jobs.lines().any(|l| l.contains("wfmash")), "{jobs}");
 }
+
+/// Runs `impg graph -v 1` with seqwish on 11 haplotypes of one 3 kb contig,
+/// each 1% diverged from a common sequence. Returns exit code, stderr, GFA.
+fn graph_seqwish(dir: &std::path::Path, extra: &[&str]) -> (Option<i32>, String, String) {
+    let mut x: u64 = 7;
+    let mut next = || {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        x >> 33
+    };
+    let base: Vec<u8> = (0..3000).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+    let mut text = String::new();
+    for h in 0..11 {
+        let mut seq = base.clone();
+        for _ in 0..30 {
+            let i = (next() % 3000) as usize;
+            seq[i] = b"ACGT"[(next() % 4) as usize];
+        }
+        text.push_str(&format!(
+            ">H{h}#1#chr1\n{}\n",
+            String::from_utf8(seq).unwrap()
+        ));
+    }
+    let fasta = dir.join("h.fa");
+    std::fs::write(&fasta, text).unwrap();
+    let gfa = dir.join("out.gfa");
+    let out = Command::new(env!("CARGO_BIN_EXE_impg"))
+        .args(["graph", "--sequence-files"])
+        .arg(&fasta)
+        .args([
+            "--gfa-engine",
+            "seqwish",
+            "-t",
+            "2",
+            "-v",
+            "1",
+            "--temp-dir",
+        ])
+        .arg(dir)
+        .arg("-g")
+        .arg(&gfa)
+        .args(extra)
+        .output()
+        .expect("run impg graph");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        std::fs::read_to_string(&gfa).unwrap_or_default(),
+    )
+}
+
+/// impg graph and query -o gfa reject a FastGA subset as impg align does.
+#[test]
+fn graph_fastga_rejects_subset_sparsify() {
+    for extra in [
+        &["--aligner", "fastga", "--sparsify", "giant:0.99"][..],
+        &["--sparsify", "random:0.5"],
+        &["--fastga", "--sparsify", "tree:2"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, err, gfa) = graph_seqwish(dir.path(), extra);
+        assert_eq!(code, Some(1), "{extra:?}: {err}");
+        assert!(
+            err.contains("FastGA aligns all pairs in one run"),
+            "{extra:?}: {err}"
+        );
+        assert!(
+            !err.contains("Running fastga alignment"),
+            "{extra:?}: {err}"
+        );
+        assert!(gfa.is_empty(), "{extra:?}: GFA written");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (code, err) = query_gfa(dir.path(), &["--sparsify", "giant:0.99"]);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("FastGA aligns all pairs in one run"), "{err}");
+}
+
+/// With FastGA, impg graph aligns every pair in one run for none, all and auto.
+#[test]
+fn graph_fastga_none_all_auto_align_all_pairs() {
+    for sparsify in ["none", "all", "auto"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, err, gfa) = graph_seqwish(dir.path(), &["--sparsify", sparsify]);
+        assert_eq!(code, Some(0), "{sparsify}: {err}");
+        assert_eq!(
+            err.matches("Running fastga alignment").count(),
+            1,
+            "{sparsify}: {err}"
+        );
+        assert!(!err.contains("Sparsification:"), "{sparsify}: {err}");
+        let paths = gfa.lines().filter(|l| l.starts_with("P\t")).count();
+        assert_eq!(paths, 11, "{sparsify}: {paths} paths");
+    }
+}
+
+/// wfmash still aligns the subset that --sparsify selects in impg graph.
+#[test]
+fn graph_wfmash_sparsify_selects_subset() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, err, gfa) = graph_seqwish(
+        dir.path(),
+        &["--aligner", "wfmash", "--sparsify", "giant:0.99"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("Sparsification: giant"), "{err}");
+    assert_eq!(gfa.lines().filter(|l| l.starts_with("P\t")).count(), 11);
+}
