@@ -1035,7 +1035,7 @@ dependencies = [
 [[package]]
 name = "fastga-rs"
 version = "0.1.2"
-source = "git+https://github.com/pangenome/fastga-rs?rev=cb40f9388b6b71d978c8b8378c89fbc7d9ea9de8#cb40f9388b6b71d978c8b8378c89fbc7d9ea9de8"
+source = "git+https://github.com/pangenome/fastga-rs?rev=e31e5acc570f517617cb2224be44005cbf1fef2b#e31e5acc570f517617cb2224be44005cbf1fef2b"
 dependencies = [
  "anyhow",
  "cc",

@@ -76,7 +76,7 @@ sweepga = { git = "https://github.com/pangenome/sweepga", rev = "95447ceff4da632
 # listed here although the code does not use them. Revisions must match the ones
 # sweepga pins: cargo rejects two packages with the same `links` value.
 wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "ee964dfef17522b40c3de306ab9231290186297a" }
-fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "cb40f9388b6b71d978c8b8378c89fbc7d9ea9de8" }
+fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "e31e5acc570f517617cb2224be44005cbf1fef2b" }
 seqwish = { git = "https://github.com/pangenome/seqwish", branch = "rust-3" }
 allwave = { git = "https://github.com/pangenome/allwave", rev = "a145a311f2d341b0a7d3747c46fd197bb34177d4", default-features = false }
 

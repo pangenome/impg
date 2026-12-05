@@ -10,13 +10,19 @@ use sweepga::align_pipeline::{alignment_keys, AlignFormat};
 
 fn input(dir: &Path) -> PathBuf {
     let mut text = String::new();
-    flate2::read::MultiGzDecoder::new(std::fs::File::open("tests/test_data/yeast.chrV.fa.gz").unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
+    flate2::read::MultiGzDecoder::new(
+        std::fs::File::open("tests/test_data/yeast.chrV.fa.gz").unwrap(),
+    )
+    .read_to_string(&mut text)
+    .unwrap();
     let mut out = String::new();
     for (i, record) in text.split('>').filter(|r| !r.is_empty()).enumerate() {
         let (name, seq) = record.split_once('\n').unwrap();
-        let mut seq: Vec<u8> = seq.bytes().filter(|b| !b.is_ascii_whitespace()).take(200_000).collect();
+        let mut seq: Vec<u8> = seq
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .take(200_000)
+            .collect();
         if i == 1 {
             seq[100_000..100_500].fill(b'N');
         }
@@ -34,13 +40,20 @@ fn check(aligner: &str, no_filter: bool) {
     for format in [AlignFormat::Paf, AlignFormat::OneAln, AlignFormat::Tpa] {
         let out = dir.path().join(format!("out.{format}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_impg"));
-        cmd.args(["align", "--aligner", aligner, "--sparsify", "none", "--format"])
-            .arg(format.to_string())
-            .arg("--sequence-files")
-            .arg(&fasta)
-            .arg("-o")
-            .arg(&out)
-            .args(["-t", "2"]);
+        cmd.args([
+            "align",
+            "--aligner",
+            aligner,
+            "--sparsify",
+            "none",
+            "--format",
+        ])
+        .arg(format.to_string())
+        .arg("--sequence-files")
+        .arg(&fasta)
+        .arg("-o")
+        .arg(&out)
+        .args(["-t", "2"]);
         if no_filter {
             cmd.arg("--no-filter");
         }

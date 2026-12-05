@@ -5321,7 +5321,11 @@ fn build_bubble_candidate(
         .sum::<usize>();
     let mut unique_steps = FxHashSet::default();
     for range in &ranges {
-        let path = must_index(&graph.paths, range.path_idx, "build_bubble_candidate: graph paths");
+        let path = must_index(
+            &graph.paths,
+            range.path_idx,
+            "build_bubble_candidate: graph paths",
+        );
         let steps = path
             .steps
             .get(range.begin_step..range.end_step)
@@ -7913,13 +7917,19 @@ fn discover_local_subbubble_keys(
             );
             continue;
         }
-        let local_ref_bp_begin = *checked_index(local_ref_positions, site.reference_start_step, what)?;
-        let local_ref_bp_end = *checked_index(local_ref_positions, site.reference_end_step + 1, what)?;
+        let local_ref_bp_begin =
+            *checked_index(local_ref_positions, site.reference_start_step, what)?;
+        let local_ref_bp_end =
+            *checked_index(local_ref_positions, site.reference_end_step + 1, what)?;
         let parent_ref_range = &parent.ranges[local_ref_idx];
         let what = "discover_local_subbubble_keys: parent pre-apply reference positions";
-        let parent_ref_path_pos =
-            checked_index(parent_pre_apply_path_positions, parent_ref_range.path_idx, what)?;
-        let parent_ref_bp_begin = *checked_index(parent_ref_path_pos, parent_ref_range.begin_step, what)?;
+        let parent_ref_path_pos = checked_index(
+            parent_pre_apply_path_positions,
+            parent_ref_range.path_idx,
+            what,
+        )?;
+        let parent_ref_bp_begin =
+            *checked_index(parent_ref_path_pos, parent_ref_range.begin_step, what)?;
         let global_ref_name = checked_index(
             global_path_names,
             global_ref_path_idx,
@@ -7943,8 +7953,10 @@ fn discover_local_subbubble_keys(
             )?;
             let global_path_idx = parent_range.path_idx;
             let what = "discover_local_subbubble_keys: parent pre-apply path positions";
-            let parent_path_pos = checked_index(parent_pre_apply_path_positions, global_path_idx, what)?;
-            let parent_path_bp_begin = *checked_index(parent_path_pos, parent_range.begin_step, what)?;
+            let parent_path_pos =
+                checked_index(parent_pre_apply_path_positions, global_path_idx, what)?;
+            let parent_path_bp_begin =
+                *checked_index(parent_path_pos, parent_range.begin_step, what)?;
             let global_name = checked_index(
                 global_path_names,
                 global_path_idx,
@@ -9976,7 +9988,9 @@ fn run_abpoa_to_exact_graph(
         .arg("3")
         .arg(input.path())
         .output()
-        .map_err(|err| io::Error::other(format!("failed to run abPOA binary '{abpoa_bin}': {err}")))?;
+        .map_err(|err| {
+            io::Error::other(format!("failed to run abPOA binary '{abpoa_bin}': {err}"))
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
@@ -16964,7 +16978,9 @@ P\tp\t1+,2+\t*
     }
 
     #[test]
-    #[should_panic(expected = "collect_unique_anchor_ranges: path positions: index 4 out of range (len 1)")]
+    #[should_panic(
+        expected = "collect_unique_anchor_ranges: path positions: index 4 out of range (len 1)"
+    )]
     fn candidate_from_root_interval_panics_on_short_positions() {
         let graph = incomplete_homologous_fixture_graph();
         let (_, path_step_indexes) = fixture_positions_and_indexes(&graph);
@@ -16973,7 +16989,9 @@ P\tp\t1+,2+\t*
     }
 
     #[test]
-    #[should_panic(expected = "build_bubble_candidate: root path positions: index 4 out of range (len 1)")]
+    #[should_panic(
+        expected = "build_bubble_candidate: root path positions: index 4 out of range (len 1)"
+    )]
     fn build_bubble_candidate_panics_on_short_root_positions() {
         let graph = incomplete_homologous_fixture_graph();
         let ranges = homologous_candidate_for_paths(&graph, &[0, 1], "c").ranges;
@@ -17028,7 +17046,10 @@ P\tp\t1+,2+\t*
             .err()
             .expect("a graph without paths must be an error");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), "build_initial_bubble_tree: graph has no paths");
+        assert_eq!(
+            err.to_string(),
+            "build_initial_bubble_tree: graph has no paths"
+        );
     }
 
     #[test]
@@ -17115,11 +17136,20 @@ P\tp\t1+,2+\t*
             paths: vec![Path {
                 name: "p".to_string(),
                 steps: vec![
-                    Step { node: 0, rev: true },  // rc("AACGT") = "ACGTT"
-                    Step { node: 1, rev: false }, // "TTAG"
-                    Step { node: 2, rev: false }, // "CC" (target step 2..3)
-                    Step { node: 3, rev: true },  // rc("GACTA") = "TAGTC"
-                    Step { node: 0, rev: false }, // "AACGT"
+                    Step { node: 0, rev: true }, // rc("AACGT") = "ACGTT"
+                    Step {
+                        node: 1,
+                        rev: false,
+                    }, // "TTAG"
+                    Step {
+                        node: 2,
+                        rev: false,
+                    }, // "CC" (target step 2..3)
+                    Step { node: 3, rev: true }, // rc("GACTA") = "TAGTC"
+                    Step {
+                        node: 0,
+                        rev: false,
+                    }, // "AACGT"
                 ],
             }],
         };
@@ -17129,26 +17159,38 @@ P\tp\t1+,2+\t*
         assert_eq!(left_partial.sequence_canonical, b"TTTTAG");
         assert_eq!(left_partial.path_step_range, Some((0, 2)));
         assert_eq!(left_partial.path_bp_range, Some((3, 9)));
-        assert_eq!(left_partial.truncation, FlankTruncationReason::RequestedLength);
+        assert_eq!(
+            left_partial.truncation,
+            FlankTruncationReason::RequestedLength
+        );
 
         let left_boundary = collect_flank_left(&graph, 0, 2, 50);
         assert_eq!(left_boundary.sequence_canonical, b"ACGTTTTAG");
         assert_eq!(left_boundary.path_step_range, Some((0, 2)));
         assert_eq!(left_boundary.path_bp_range, Some((0, 9)));
-        assert_eq!(left_boundary.truncation, FlankTruncationReason::PathBoundary);
+        assert_eq!(
+            left_boundary.truncation,
+            FlankTruncationReason::PathBoundary
+        );
 
         // Full right sequence after step 3 is "TAGTC" + "AACGT" = "TAGTCAACGT".
         let right_partial = collect_flank_right(&graph, 0, 3, 7);
         assert_eq!(right_partial.sequence_canonical, b"TAGTCAA");
         assert_eq!(right_partial.path_step_range, Some((3, 5)));
         assert_eq!(right_partial.path_bp_range, Some((11, 18)));
-        assert_eq!(right_partial.truncation, FlankTruncationReason::RequestedLength);
+        assert_eq!(
+            right_partial.truncation,
+            FlankTruncationReason::RequestedLength
+        );
 
         let right_boundary = collect_flank_right(&graph, 0, 3, 50);
         assert_eq!(right_boundary.sequence_canonical, b"TAGTCAACGT");
         assert_eq!(right_boundary.path_step_range, Some((3, 5)));
         assert_eq!(right_boundary.path_bp_range, Some((11, 21)));
-        assert_eq!(right_boundary.truncation, FlankTruncationReason::PathBoundary);
+        assert_eq!(
+            right_boundary.truncation,
+            FlankTruncationReason::PathBoundary
+        );
     }
 
     #[test]
@@ -17161,18 +17203,22 @@ P\tp\t1+,2+\t*
         let mut cache = FxHashMap::default();
         let rc_full = reverse_complement(&segs[0].seq);
 
-        let fwd_idx = slice_replacement_segment(&segs, &mut out, &mut cache, 0, false, 2, 6).unwrap();
+        let fwd_idx =
+            slice_replacement_segment(&segs, &mut out, &mut cache, 0, false, 2, 6).unwrap();
         assert_eq!(out[fwd_idx].seq, &segs[0].seq[2..6]);
 
-        let rev_idx = slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
+        let rev_idx =
+            slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
         assert_eq!(out[rev_idx].seq, &rc_full[1..5]);
 
-        let rev_cached = slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
+        let rev_cached =
+            slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
         assert_eq!(rev_idx, rev_cached);
 
         let mut poasta_out = Vec::new();
         let mut poasta_cache = FxHashMap::default();
-        let p_idx = poasta_slice_node(&segs, &mut poasta_out, &mut poasta_cache, 0, true, 0, 4).unwrap();
+        let p_idx =
+            poasta_slice_node(&segs, &mut poasta_out, &mut poasta_cache, 0, true, 0, 4).unwrap();
         assert_eq!(poasta_out[p_idx].seq, &rc_full[0..4]);
     }
 
@@ -17202,13 +17248,26 @@ P\tp\t1+,2+\t*
             ],
         };
         let (full_positions, _) = fixture_positions_and_indexes(&graph);
-        let global_names = graph.paths.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let global_names = graph
+            .paths
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
         let config = ResolutionConfig::default();
         // Full positions: the site yields a key.
-        let keys =
-            discover_local_subbubble_keys(&parent, &replacement, &full_positions, &global_names, &config)
-                .unwrap();
-        assert_eq!(keys.len(), 1, "fixture must reach the position lookups: {keys:?}");
+        let keys = discover_local_subbubble_keys(
+            &parent,
+            &replacement,
+            &full_positions,
+            &global_names,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            keys.len(),
+            1,
+            "fixture must reach the position lookups: {keys:?}"
+        );
 
         let truncated_positions = vec![vec![0]; graph.paths.len()];
         let err = discover_local_subbubble_keys(

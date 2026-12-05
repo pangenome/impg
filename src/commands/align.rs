@@ -275,9 +275,9 @@ fn write_fastga_joblist<W: Write>(
     );
     let freq_arg = format!(
         "-f{}",
-        config.frequency.unwrap_or(
-            (haplotypes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY)
-        )
+        config
+            .frequency
+            .unwrap_or((haplotypes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY))
     );
 
     let mut count = 0usize;
@@ -302,7 +302,12 @@ fn write_fastga_joblist<W: Write>(
         writeln!(
             writer,
             "FastGA {} -T{} -l{} {} {} > {}",
-            freq_arg, config.sweepga.num_threads, config.sweepga.min_aln_length, file_i, file_j, output_path,
+            freq_arg,
+            config.sweepga.num_threads,
+            config.sweepga.min_aln_length,
+            file_i,
+            file_j,
+            output_path,
         )?;
         count += 1;
     }
@@ -379,7 +384,12 @@ pub fn run_align(
     );
     let paths: Vec<std::path::PathBuf> = fasta_files.iter().map(std::path::PathBuf::from).collect();
     let report = sweepga::library_api::align_files(&paths, &config.sweepga, format, &output, None)
-        .map_err(|e| io::Error::other(format!("{} alignment failed: {e:#}", config.sweepga.aligner)))?;
+        .map_err(|e| {
+            io::Error::other(format!(
+                "{} alignment failed: {e:#}",
+                config.sweepga.aligner
+            ))
+        })?;
     info!(
         "[align] kept {} of {} {} records, wrote {}",
         report.kept_records,
@@ -406,12 +416,7 @@ fn write_joblist(fasta_files: &[String], output_dir: &str, config: &AlignConfig)
             }
         );
     }
-    let sequences = load_sequences(
-        fasta_files,
-        config.show_progress,
-        mash_params,
-        sketch,
-    )?;
+    let sequences = load_sequences(fasta_files, config.show_progress, mash_params, sketch)?;
 
     let n = sequences.len();
     let total_pairs = total_unique_pairs(n);

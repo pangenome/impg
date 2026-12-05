@@ -69,7 +69,10 @@ fn parse_window_size(s: &str) -> Result<usize, String> {
         Some('g' | 'G') => (&t[..t.len() - 1], 1e9),
         _ => (t, 1.0),
     };
-    let exact = num.parse::<f64>().map_err(|e| format!("invalid window size '{s}': {e}"))? * mult;
+    let exact = num
+        .parse::<f64>()
+        .map_err(|e| format!("invalid window size '{s}': {e}"))?
+        * mult;
     if (exact - exact.round()).abs() > 1e-6 {
         return Err(format!(
             "window size '{s}' is {exact} bp: it must be a whole number of bp"
@@ -2553,17 +2556,10 @@ fn apply_common_syng_mask_param(
         | "high-frequency-occurrence" => {
             mask.run_aware_frequency_mask = parse_bool_engine_param(raw, key, value)?;
         }
-        "legacy-freq-mask"
-        | "legacy-frequency-mask"
-        | "node-freq-mask"
-        | "node-frequency-mask" => {
+        "legacy-freq-mask" | "legacy-frequency-mask" | "node-freq-mask" | "node-frequency-mask" => {
             mask.run_aware_frequency_mask = !parse_bool_engine_param(raw, key, value)?;
         }
-        "min-shared-run"
-        | "min-run"
-        | "shared-run"
-        | "mask-min-shared-run"
-        | "mask-min-run" => {
+        "min-shared-run" | "min-run" | "shared-run" | "mask-min-shared-run" | "mask-min-run" => {
             mask.min_shared_run = parse_usize_size_engine_param(raw, key, value)?;
         }
         "sequence-k"
@@ -9730,10 +9726,25 @@ fn run() -> io::Result<()> {
 
             impg::commands::align::run_align(fasta_files, &output_dir, config)?;
         }
-        Args::JunctionQuery { index, assemblies, models, out, sets, examples, common } => {
+        Args::JunctionQuery {
+            index,
+            assemblies,
+            models,
+            out,
+            sets,
+            examples,
+            common,
+        } => {
             initialize_threads_and_log(&common);
             let prefix = detect_syng_prefix(&index).unwrap_or(index);
-            impg::commands::junction_query::run(&prefix, &assemblies, &models, &out, &sets, examples)?;
+            impg::commands::junction_query::run(
+                &prefix,
+                &assemblies,
+                &models,
+                &out,
+                &sets,
+                examples,
+            )?;
         }
         Args::Map {
             index,
@@ -11586,8 +11597,9 @@ fn load_or_build_per_file_index(
         let completed = AtomicUsize::new(0);
         // Indices build at once: each gets its share of the threads, so the
         // PAF text held stays about 1 MiB per thread in total
-        let index_threads = NonZeroUsize::new(threads.get() / indices_to_build.len().clamp(1, threads.get()))
-            .expect("threads >= indices in parallel");
+        let index_threads =
+            NonZeroUsize::new(threads.get() / indices_to_build.len().clamp(1, threads.get()))
+                .expect("threads >= indices in parallel");
 
         // Build indices in parallel
         let build_results: Vec<io::Result<()>> = indices_to_build
@@ -11843,8 +11855,9 @@ fn build_single_index(
 
     // Files parse at once: each gets its share of the threads (PAF parse
     // blocks, BGZF workers), so the total stays about one per thread
-    let file_threads = NonZeroUsize::new(threads.get() / num_alignment_files.clamp(1, threads.get()))
-        .expect("threads >= files in parallel");
+    let file_threads =
+        NonZeroUsize::new(threads.get() / num_alignment_files.clamp(1, threads.get()))
+            .expect("threads >= files in parallel");
     // Process alignment files in parallel, using a per-file local SequenceIndex to avoid global locking
     // We will merge names after parsing and remap IDs in a parallel pass.
     let mut records_by_file_with_local_index: Vec<(Vec<AlignmentRecord>, String, SequenceIndex)> =
@@ -11878,13 +11891,18 @@ fn build_single_index(
                                     format!("Failed to open PAF file: {}", e),
                                 )
                             })?;
-                            impg::paf::parse_paf_file(aln_file, file, file_threads, &mut local_seq_index)
-                                .map_err(|e| {
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!("Failed to parse PAF records: {}", e),
-                                    )
-                                })?
+                            impg::paf::parse_paf_file(
+                                aln_file,
+                                file,
+                                file_threads,
+                                &mut local_seq_index,
+                            )
+                            .map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("Failed to parse PAF records: {}", e),
+                                )
+                            })?
                         }
                         AlignmentFormat::OneAln => {
                             let parser = OneAlnParser::new(aln_file.clone(), sequence_files)
@@ -12402,8 +12420,15 @@ fn output_results_bedpe(
             );
 
         // Calculate gap-compressed-identity and block-identity from CIGAR
-        let impg::impg::CigarCounts { matches, mismatches, insertions, inserted_bp, deletions, deleted_bp, .. } =
-            impg::impg::cigar_counts(cigar);
+        let impg::impg::CigarCounts {
+            matches,
+            mismatches,
+            insertions,
+            inserted_bp,
+            deletions,
+            deleted_bp,
+            ..
+        } = impg::impg::cigar_counts(cigar);
         let gap_compressed_identity =
             (matches as f32) / (matches + mismatches + insertions + deletions) as f32;
 
@@ -12498,8 +12523,15 @@ fn output_results_paf(
                 .unwrap()
         };
 
-        let impg::impg::CigarCounts { matches, mismatches, insertions, inserted_bp, deletions, deleted_bp, block_len } =
-            impg::impg::cigar_counts(cigar);
+        let impg::impg::CigarCounts {
+            matches,
+            mismatches,
+            insertions,
+            inserted_bp,
+            deletions,
+            deleted_bp,
+            block_len,
+        } = impg::impg::cigar_counts(cigar);
         let gap_compressed_identity =
             (matches as f32) / (matches + mismatches + insertions + deletions) as f32;
 
@@ -12962,11 +12994,31 @@ fn merge_adjusted_intervals(results: &mut Vec<AdjustedInterval>, merge_distance:
                     // `next` comes first there. Query offsets run from `first`
                     // towards `last` on both strands.
                     let (a_q, a_t, a_cigar, b_q, b_t, b_cigar) = if query_forward {
-                        (&current_query, &current_target, &current_cigar, &next_query, &next_target, &next_cigar)
+                        (
+                            &current_query,
+                            &current_target,
+                            &current_cigar,
+                            &next_query,
+                            &next_target,
+                            &next_cigar,
+                        )
                     } else {
-                        (&next_query, &next_target, &next_cigar, &current_query, &current_target, &current_cigar)
+                        (
+                            &next_query,
+                            &next_target,
+                            &next_cigar,
+                            &current_query,
+                            &current_target,
+                            &current_cigar,
+                        )
                     };
-                    let along = |x: i32, origin: i32| if query_forward { x - origin } else { origin - x };
+                    let along = |x: i32, origin: i32| {
+                        if query_forward {
+                            x - origin
+                        } else {
+                            origin - x
+                        }
+                    };
                     if let Some(merged_cigar) = merge_overlapping_cigars(
                         a_cigar,
                         b_cigar,
@@ -13465,42 +13517,76 @@ mod tests {
     }
 
     /// Merge `(query first, query last, CIGAR, target first, target last)` rows of query 1 on target 2
-    fn merged(rows: &[(i32, i32, &[(i32, char)], i32, i32)]) -> Vec<(i32, i32, Vec<(i32, char)>, i32, i32)> {
+    fn merged(
+        rows: &[(i32, i32, &[(i32, char)], i32, i32)],
+    ) -> Vec<(i32, i32, Vec<(i32, char)>, i32, i32)> {
         let mut results: Vec<AdjustedInterval> = rows
             .iter()
-            .map(|&(qf, ql, ops, tf, tl)| (Interval::new(qf, ql, 1), cigar_of(ops), Interval::new(tf, tl, 2)))
+            .map(|&(qf, ql, ops, tf, tl)| {
+                (
+                    Interval::new(qf, ql, 1),
+                    cigar_of(ops),
+                    Interval::new(tf, tl, 2),
+                )
+            })
             .collect();
         merge_adjusted_intervals(&mut results, 0);
         results
             .iter()
-            .map(|(q, c, t)| (q.first, q.last, c.iter().map(|op| (op.len(), op.op())).collect(), t.first, t.last))
+            .map(|(q, c, t)| {
+                (
+                    q.first,
+                    q.last,
+                    c.iter().map(|op| (op.len(), op.op())).collect(),
+                    t.first,
+                    t.last,
+                )
+            })
             .collect()
     }
 
     #[test]
     fn test_merge_adjusted_intervals_merges_overlaps_on_one_path() {
         // Collinear 0-200 and 100-300, both 200=, stayed two rows with -d 0
-        let fwd = merged(&[(0, 200, &[(200, '=')], 0, 200), (100, 300, &[(200, '=')], 100, 300)]);
+        let fwd = merged(&[
+            (0, 200, &[(200, '=')], 0, 200),
+            (100, 300, &[(200, '=')], 100, 300),
+        ]);
         assert_eq!(fwd, vec![(0, 300, vec![(300, '=')], 0, 300)]);
         // The same on the reverse strand: query 1000->800 on 0-200, 900->700 on 100-300
-        let rev = merged(&[(1000, 800, &[(200, '=')], 0, 200), (900, 700, &[(200, '=')], 100, 300)]);
+        let rev = merged(&[
+            (1000, 800, &[(200, '=')], 0, 200),
+            (900, 700, &[(200, '=')], 100, 300),
+        ]);
         assert_eq!(rev, vec![(1000, 700, vec![(300, '=')], 0, 300)]);
         // An insertion before the overlap: b starts on the path of a, 40 bases into its second =
         let ins = merged(&[
             (0, 210, &[(100, '='), (10, 'I'), (100, '=')], 0, 200),
             (150, 310, &[(160, '=')], 140, 300),
         ]);
-        assert_eq!(ins, vec![(0, 310, vec![(100, '='), (10, 'I'), (200, '=')], 0, 300)]);
+        assert_eq!(
+            ins,
+            vec![(0, 310, vec![(100, '='), (10, 'I'), (200, '=')], 0, 300)]
+        );
     }
 
     #[test]
     fn test_merge_adjusted_intervals_keeps_overlaps_off_the_path() {
         // b starts at (100, 120), a passes through (100, 100): another diagonal
-        let shifted = merged(&[(0, 200, &[(200, '=')], 0, 200), (100, 300, &[(200, '=')], 120, 320)]);
+        let shifted = merged(&[
+            (0, 200, &[(200, '=')], 0, 200),
+            (100, 300, &[(200, '=')], 120, 320),
+        ]);
         assert_eq!(shifted.len(), 2, "{shifted:?}");
         // Same endpoints of the overlap, indels placed differently inside it
         let indels = merged(&[
-            (0, 200, &[(100, '='), (10, 'I'), (10, 'D'), (90, '=')], 0, 200),
+            (
+                0,
+                200,
+                &[(100, '='), (10, 'I'), (10, 'D'), (90, '=')],
+                0,
+                200,
+            ),
             (50, 250, &[(200, '=')], 50, 250),
         ]);
         assert_eq!(indels.len(), 2, "{indels:?}");
@@ -13527,8 +13613,12 @@ mod tests {
         let mut cigar = vec![CigarOp::new(2, '=')];
         push_cigar_run(&mut cigar, 600_000_000, 'I');
         let counts = impg::impg::cigar_counts(&cigar);
-        assert_eq!((counts.matches, counts.insertions, counts.inserted_bp), (2, 1, 600_000_000));
-        let gi = counts.matches as f64 / (counts.matches + counts.mismatches + counts.insertions + counts.deletions) as f64;
+        assert_eq!(
+            (counts.matches, counts.insertions, counts.inserted_bp),
+            (2, 1, 600_000_000)
+        );
+        let gi = counts.matches as f64
+            / (counts.matches + counts.mismatches + counts.insertions + counts.deletions) as f64;
         assert_eq!(format!("{gi:.6}"), "0.666667");
     }
 
@@ -13538,7 +13628,13 @@ mod tests {
         push_cigar_run(&mut cigar, 600_000_000, '=');
         push_cigar_run(&mut cigar, 0, 'I');
         let got: Vec<(i32, char)> = cigar.iter().map(|op| (op.len(), op.op())).collect();
-        assert_eq!(got, vec![(CigarOp::MAX_LEN, '='), (600_000_000 - CigarOp::MAX_LEN, '=')]);
+        assert_eq!(
+            got,
+            vec![
+                (CigarOp::MAX_LEN, '='),
+                (600_000_000 - CigarOp::MAX_LEN, '=')
+            ]
+        );
     }
 
     #[test]
@@ -15839,7 +15935,12 @@ mod tests {
                 .expect_err("a fractional window size must be rejected");
             assert!(err.to_string().contains("whole number"), "{bad}: {err}");
         }
-        for (ok, bp) in [("1.5k", 1500usize), ("1.1k", 1100), ("2000", 2000), ("2000.0", 2000)] {
+        for (ok, bp) in [
+            ("1.5k", 1500usize),
+            ("1.1k", 1100),
+            ("2000", 2000),
+            ("2000.0", 2000),
+        ] {
             assert_eq!(parse_window_size(ok), Ok(bp), "{ok}");
         }
     }
@@ -15850,7 +15951,8 @@ mod tests {
         let err = Args::try_parse_from(["impg", "partition", "-w", &too_big, "-d", "0"])
             .expect_err("partition -w above i32::MAX must be rejected");
         assert!(
-            err.to_string().contains("exceeds the maximum supported value"),
+            err.to_string()
+                .contains("exceeds the maximum supported value"),
             "unexpected error: {err}"
         );
     }
@@ -15860,7 +15962,15 @@ mod tests {
         // The non-transitive path projects tracepoints itself, so
         // --approximate works without --transitive.
         let args = Args::try_parse_from([
-            "impg", "refine", "-a", "idx.impg", "-r", "A:1-1000", "-d", "0", "--approximate",
+            "impg",
+            "refine",
+            "-a",
+            "idx.impg",
+            "-r",
+            "A:1-1000",
+            "-d",
+            "0",
+            "--approximate",
         ])
         .unwrap();
         match args {

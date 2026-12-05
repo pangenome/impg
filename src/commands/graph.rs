@@ -812,7 +812,10 @@ fn gfa_path_sequences(gfa: &str) -> io::Result<Vec<(String, Vec<u8>)>> {
 /// Write every sequence of AGC archives to a temp FASTA in `temp_dir`.
 /// A sequence is named by its contig, or `contig@sample` when the
 /// contig name occurs in more than one sample.
-pub fn agc_to_temp_fasta(agc_files: &[String], temp_dir: &str) -> io::Result<tempfile::NamedTempFile> {
+pub fn agc_to_temp_fasta(
+    agc_files: &[String],
+    temp_dir: &str,
+) -> io::Result<tempfile::NamedTempFile> {
     if let Some(other) = agc_files.iter().find(|f| !f.ends_with(".agc")) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -958,8 +961,14 @@ fn filter_alignments(
         .transpose()
         .map_err(io::Error::other)?;
     let filtered = tempfile::Builder::new().suffix(".paf").tempfile()?;
-    let report = filter_and_write(raw, filter.as_ref(), AlignFormat::Paf, filtered.path(), config.num_threads)
-        .map_err(|e| io::Error::other(format!("Filtering failed: {e:#}")))?;
+    let report = filter_and_write(
+        raw,
+        filter.as_ref(),
+        AlignFormat::Paf,
+        filtered.path(),
+        config.num_threads,
+    )
+    .map_err(|e| io::Error::other(format!("Filtering failed: {e:#}")))?;
     if config.show_progress {
         info!(
             "[graph::filter] {:.3}s kept {} of {} alignments (n={}, scaffold_filter={})",
@@ -1103,7 +1112,8 @@ pub fn align_sequences(
                 input_paf
             );
         }
-        RawAlignments::from_file(Path::new(input_paf), AlignFormat::Paf).map_err(io::Error::other)?
+        RawAlignments::from_file(Path::new(input_paf), AlignFormat::Paf)
+            .map_err(io::Error::other)?
     } else {
         let sparsify = crate::commands::align::resolve_sparsify(&config.aligner, &config.sparsify)?;
         let cfg = config.sweepga_config(
@@ -1113,19 +1123,26 @@ pub fn align_sequences(
         );
         if config.show_progress {
             info!(
-                "[graph::align] {:.3}s Running {} alignment (f={}, sparsify {}, wfmash -n {:?})",
+                "[graph::align] {:.3}s Running {} alignment (f={}, wfmash -n {:?})",
                 start_time.elapsed().as_secs_f64(),
                 config.aligner,
                 kmer_frequency,
-                cfg.sparsify.description(),
                 cfg.wfmash_num_mappings
             );
+            if !matches!(cfg.sparsify, SparsificationStrategy::None) {
+                info!(
+                    "[graph::align] {:.3}s Sparsification: {}",
+                    start_time.elapsed().as_secs_f64(),
+                    cfg.sparsify.description()
+                );
+            }
         }
         let (raw, report) = sweepga::align_pipeline::align_fastas(
             &[combined_fasta.path().to_path_buf()],
             &aligner_settings_from_align_cfg(&cfg),
             &cfg.sparsify,
             &cfg.mash_params,
+            None,
         )
         .map_err(|e| io::Error::other(format!("{} alignment failed: {e:#}", config.aligner)))?;
         if config.show_progress {
@@ -1146,7 +1163,12 @@ pub fn align_sequences(
         sweepga::align_pipeline::write_paf(&raw, Path::new(&dst), config.num_threads)
             .map_err(io::Error::other)?;
         if let Some(seqs) = &debug_sequences {
-            crate::syng_graph::write_paf_stage_debug(Path::new(debug_dir), "raw", seqs, Path::new(&dst))?;
+            crate::syng_graph::write_paf_stage_debug(
+                Path::new(debug_dir),
+                "raw",
+                seqs,
+                Path::new(&dst),
+            )?;
         }
         info!("[graph::debug] Saved raw PAF to {}", dst);
     }
@@ -1358,13 +1380,19 @@ mod tests {
             num_mappings: "1:1".to_string(),
             ..GraphBuildConfig::default()
         };
-        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(45));
+        assert_eq!(
+            graph_wfmash_raw_num_mappings(&config, 45).unwrap(),
+            Some(45)
+        );
 
         config.no_filter = false;
         assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(1));
 
         config.num_mappings = "many:many".to_string();
-        assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(45));
+        assert_eq!(
+            graph_wfmash_raw_num_mappings(&config, 45).unwrap(),
+            Some(45)
+        );
 
         config.num_mappings = "3:7".to_string();
         assert_eq!(graph_wfmash_raw_num_mappings(&config, 45).unwrap(), Some(7));
@@ -1418,7 +1446,10 @@ P\tref#0#fixture:1-28\t1+\t*
         );
         let restored = restore_direct_fasta_path_names(
             &gfa,
-            &[fasta_path.to_str().expect("temp FASTA path is UTF-8").to_string()],
+            &[fasta_path
+                .to_str()
+                .expect("temp FASTA path is UTF-8")
+                .to_string()],
         )
         .expect("restore path names");
         let names: Vec<&str> = restored
