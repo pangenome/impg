@@ -1035,7 +1035,7 @@ dependencies = [
 [[package]]
 name = "fastga-rs"
 version = "0.1.2"
-source = "git+https://github.com/pangenome/fastga-rs?rev=38d67f12eb54fc2278fb73b26b9fbf610919cf6b#38d67f12eb54fc2278fb73b26b9fbf610919cf6b"
+source = "git+https://github.com/pangenome/fastga-rs?rev=8292172a1d7e4434435cd6f3e0ec1318e1c0e74f#8292172a1d7e4434435cd6f3e0ec1318e1c0e74f"
 dependencies = [
  "anyhow",
  "cc",
@@ -3087,7 +3087,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=d9508648f69ed4ba2a80ec939685613b1f141276#d9508648f69ed4ba2a80ec939685613b1f141276"
+source = "git+https://github.com/pangenome/sweepga?rev=3e2e27359a7eeb32962b40f38224357a91d1907c#3e2e27359a7eeb32962b40f38224357a91d1907c"
 dependencies = [
  "anyhow",
  "byteorder",
