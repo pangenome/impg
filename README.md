@@ -265,6 +265,34 @@ Two engines, one of which you must select (the default `--gfa-engine pggb` is no
 impg similarity --fast -d 100 -a aln.paf -r chr1:1000-2000 --sequence-files *.fa
 ```
 
+### `untangle` — score query segments against target sequences
+
+The alignment-based analogue of `odgi untangle`: cut each query into segments,
+project every segment onto the targets through the direct alignments, and
+report the best target intervals by a Jaccard score, `matches / (segment length
++ interval length - matches)`. BEDPE output keeps the 10 columns of `odgi
+untangle` and adds identity, coverage and matches; `-o paf` mirrors `odgi
+untangle -p`.
+
+```bash
+# 50 kb windows, up to 5 targets per segment, against two references
+impg untangle -a aln.paf -w 50k -n 5 -R references.txt > untangle.bedpe
+
+# Cut where alignments to the targets start or end, plus the target cuts
+# projected onto every query (homologous positions share boundaries), merge
+# segments < 1 kb, keep the cut points, then reuse them for one target at a time
+impg untangle -a aln.paf -w auto -m 1k -n 5 -R references.txt --cut-points-output cuts.tsv > all.bedpe
+impg untangle -a aln.paf -r chr13 --cut-points-input cuts.tsv > chr13.bedpe
+
+# Every target interval of 5 kb windows, filtered as impg query -l 3000 --min-result-identity 0.95
+impg untangle -a aln.paf -w 5k -n 0 -l 3000 --min-result-identity 0.95 > windows.bedpe
+
+# As odgi untangle -G / -g: each query as a mosaic of target ranges, or a gggenes
+# table; -s 2 skips segments with self coverage above 2 (repeats)
+impg untangle -a aln.paf -w auto -m 1k -R references.txt -G > mosaics.tsv
+impg untangle -a aln.paf -w auto -m 1k -R references.txt -g -s 2 > gggenes.tsv
+```
+
 ### `lace` — combine many per-window graphs into one
 
 ```bash

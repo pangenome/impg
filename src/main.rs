@@ -6,7 +6,8 @@ use crossbeam_channel as channel;
 use impg::alignment_record::{AlignmentFormat, AlignmentRecord};
 use impg::commands::{
     depth, ensure_parent_dir, genotype, graph, infer, lace, partition,
-    read_text_from_path_or_stdin, refine, render, similarity, write_text_to_path_or_stdout,
+    read_text_from_path_or_stdin, refine, render, similarity, untangle,
+    write_text_to_path_or_stdout,
 };
 use impg::impg::{push_cigar_run, AdjustedInterval, CigarOp, Impg};
 use impg::impg_index::{ImpgIndex, ImpgWrapper};
@@ -4375,6 +4376,133 @@ impl RefineOpts {
     }
 }
 
+/// Segmentation of `impg untangle`: fixed windows of SIZE bp (at most `i32::MAX`), or `auto`.
+fn parse_untangle_window(s: &str) -> Result<untangle::Window, String> {
+    if s.trim().eq_ignore_ascii_case("auto") {
+        Ok(untangle::Window::Auto)
+    } else {
+        parse_window_size(s).map(|w| untangle::Window::Fixed(w as i32))
+    }
+}
+
+/// Options of `impg untangle`
+#[derive(Parser, Debug)]
+#[command(group(clap::ArgGroup::new("segmentation").required(true).args(["window", "cut_points_input"])))]
+struct UntangleOpts {
+    /// Untangle this query sequence [default: all indexed sequences]
+    #[arg(help_heading = "Query and target sequences")]
+    #[clap(short = 'q', long, value_parser, conflicts_with = "query_list")]
+    query_name: Option<String>,
+
+    /// Untangle the query sequences listed in FILE (one name per line)
+    #[arg(help_heading = "Query and target sequences")]
+    #[clap(short = 'Q', long, value_parser, conflicts_with = "query_name")]
+    query_list: Option<String>,
+
+    /// Use this target (reference) sequence [default: all indexed sequences]
+    #[arg(help_heading = "Query and target sequences")]
+    #[clap(short = 'r', long, value_parser, conflicts_with = "target_list")]
+    target_name: Option<String>,
+
+    /// Use the target (reference) sequences listed in FILE (one name per line)
+    #[arg(help_heading = "Query and target sequences")]
+    #[clap(short = 'R', long, value_parser, conflicts_with = "target_name")]
+    target_list: Option<String>,
+
+    /// Segment each query in fixed windows of SIZE bp from position 0 (k/m suffixes), or
+    /// 'auto' to cut where alignment records to the targets start or end, plus the cuts of
+    /// the targets projected onto the queries (see below)
+    #[arg(help_heading = "Segmentation")]
+    #[clap(short = 'w', long, value_name = "SIZE|auto", value_parser = parse_untangle_window, conflicts_with = "cut_points_input")]
+    window: Option<untangle::Window>,
+
+    /// Merge segments shorter than this (bp, k/m suffixes): into the previous segment with
+    /// -w SIZE, keeping the most supported cut of each cluster with -w auto (see below)
+    #[arg(help_heading = "Segmentation")]
+    #[clap(short = 'm', long, value_parser = parse_merge_distance, default_value = "0", conflicts_with = "cut_points_input")]
+    merge_dist: i32,
+
+    /// Read the segment boundaries from FILE (sequence<TAB>position per line, as written by
+    /// --cut-points-output) instead of computing them; every query needs at least one line
+    #[arg(help_heading = "Segmentation")]
+    #[clap(long, value_parser)]
+    cut_points_input: Option<String>,
+
+    /// Write the segment boundaries of every query to FILE (sequence<TAB>position per line)
+    #[arg(help_heading = "Segmentation")]
+    #[clap(long, value_parser)]
+    cut_points_output: Option<String>,
+
+    /// Report up to the N-th best target interval for each query segment (0: all)
+    #[arg(help_heading = "Scoring and reporting")]
+    #[clap(short = 'n', long, value_parser, default_value_t = 1)]
+    n_best: usize,
+
+    /// Report target intervals with Jaccard >= this value (0.0-1.0)
+    #[arg(help_heading = "Scoring and reporting")]
+    #[clap(short = 'j', long, value_parser, default_value_t = 0.0)]
+    min_jaccard: f64,
+
+    /// Drop alignment records below this gap-compressed identity (0.0-1.0), as in `impg query`
+    #[arg(help_heading = "Scoring and reporting")]
+    #[clap(long = "min-result-identity", value_parser)]
+    min_result_identity: Option<f64>,
+
+    /// Drop alignment records whose target side is shorter than this (bp), as in `impg query`
+    #[arg(help_heading = "Scoring and reporting")]
+    #[clap(short = 'l', long, value_parser = parse_merge_distance, default_value = "0")]
+    min_output_length: i32,
+
+    /// Skip query segments whose self coverage (self.cov) is above N (0: off), as odgi untangle -s
+    #[arg(help_heading = "Scoring and reporting")]
+    #[clap(short = 's', long, value_name = "N", default_value_t = 0.0)]
+    max_self_coverage: f64,
+
+    /// Output format: bedpe (as odgi untangle) or paf (as odgi untangle -p)
+    #[arg(help_heading = "Output options")]
+    #[clap(short = 'o', long, value_parser = ["bedpe", "paf"], default_value = "bedpe")]
+    output_format: String,
+
+    /// Write each query as a series of target ranges, query<TAB>target:start-end,... (as odgi
+    /// untangle -G) instead of BEDPE
+    #[arg(help_heading = "Output options")]
+    #[clap(short = 'G', long, action, conflicts_with_all = ["output_format", "gggenes_output"])]
+    gene_order: bool,
+
+    /// Write a gggenes table, molecule gene start end strand (as odgi untangle -g), instead of
+    /// BEDPE
+    #[arg(help_heading = "Output options")]
+    #[clap(short = 'g', long, action, conflicts_with = "output_format")]
+    gggenes_output: bool,
+}
+
+impl UntangleOpts {
+    fn config(&self) -> io::Result<untangle::UntangleConfig> {
+        let config = untangle::UntangleConfig {
+            n_best: self.n_best,
+            min_jaccard: self.min_jaccard,
+            min_result_identity: self.min_result_identity,
+            min_output_length: self.min_output_length,
+            max_self_coverage: self.max_self_coverage,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn output_format(&self) -> untangle::OutputFormat {
+        match (
+            self.gene_order,
+            self.gggenes_output,
+            self.output_format.as_str(),
+        ) {
+            (true, _, _) => untangle::OutputFormat::GeneOrder,
+            (_, true, _) => untangle::OutputFormat::Gggenes,
+            (_, _, "paf") => untangle::OutputFormat::Paf,
+            _ => untangle::OutputFormat::Bedpe,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum GenotypeCommand {
     /// Genotype a locus by cosine similarity over graph-feature coverage
@@ -4996,6 +5124,72 @@ GFA engine shorthand:
         // --- Refine-specific ---
         #[clap(flatten)]
         refine: RefineOpts,
+
+        // --- General ---
+        #[clap(flatten)]
+        common: CommonOpts,
+    },
+    /// Untangle query sequences against targets: score each query segment by its alignments
+    #[command(after_help = "\
+impg untangle is the alignment-based analogue of odgi untangle. It cuts every
+query sequence into segments, projects each segment onto the target sequences
+through the direct alignments of the index (no transitive hops), and reports
+the best target intervals of each segment in a BEDPE (default) or PAF file on
+stdout.
+
+Segments: -w SIZE cuts fixed windows of SIZE bp from position 0 (the last one
+is shorter). -w auto shares the boundaries between homologous positions, as
+the node boundaries of odgi untangle: (1) each target is cut at 0, its end, and
+every start and end on the target of its alignment records to the queries;
+(2) each query is cut at 0, its end, every start and end on the query of its
+records to the targets, and the projection onto the query, through the CIGAR
+of each such record, of every target cut inside the record. So queries
+aligned to the same target position get a boundary at the homologous
+position, and query stretches with no record to any target keep only their
+own cuts (the record ends around them). Records count if they pass
+--min-result-identity and --min-output-length. With -w SIZE, walking from
+position 0, a boundary is kept only if it lies at least -m bp after the last
+kept one, and a final segment shorter than -m is merged into the previous one.
+With -w auto, -m merges by support, on the targets before projecting and then
+on the queries: a record start or end counts 1, a projected target cut counts
+the support of the target cut; boundaries are taken by decreasing support
+(ties: smaller position first) and kept if they lie at least -m bp from every
+boundary kept so far, 0 and the sequence end included. So each cluster of
+cuts closer than -m keeps its most supported position. --cut-points-output
+writes the boundaries, --cut-points-input reads them back as they are, so
+several runs (for example one per target) share the same segments.
+
+Target intervals: the records of a segment on one target sequence whose
+target-side spans overlap or touch form one target interval, on either strand
+(as impg query -d 0 merges BED output); disjoint projections onto the same
+target are separate intervals and are ranked separately, as the target
+segments of odgi untangle. Records mapping a query onto itself in place are
+dropped; other self-alignments count as targets if the query is a target.
+
+Score (Jaccard): matches / (segment length + interval length - matches), with
+matches = segment bases aligned as matches (= and M) to the interval, each
+segment base and each interval base counted once. Intervals are ranked by
+score, then target name, start, end and strand; up to -n are kept and those
+below -j are dropped (the rank still counts them, as in odgi untangle).
+
+BEDPE columns: query.name, query.start, query.end, ref.name, ref.start,
+ref.end, score (Jaccard), inv (strand of most matched bases), self.cov (1 +
+mean depth of the query's alignments to itself over the segment), nth.best
+(rank), identity (gap-compressed, over the interval's records), coverage
+(fraction of the segment aligned to the interval), matches. The first 10
+columns are those of odgi untangle. Output is sorted by query name, segment
+start and rank, and does not depend on the number of threads.")]
+    Untangle {
+        // --- Input ---
+        #[clap(flatten)]
+        alignment: AlignmentOpts,
+
+        #[clap(flatten)]
+        sequence: SequenceOpts,
+
+        // --- Untangle-specific ---
+        #[clap(flatten)]
+        untangle: UntangleOpts,
 
         // --- General ---
         #[clap(flatten)]
@@ -8972,6 +9166,112 @@ fn run() -> io::Result<()> {
                     stdout.flush()?;
                 }
             }
+        }
+        Args::Untangle {
+            alignment,
+            sequence,
+            untangle: opts,
+            common,
+        } => {
+            initialize_threads_and_log(&common);
+            let config = opts.config()?;
+            let alignment_files = resolve_alignment_files(&alignment)?;
+            let sequence_files = sequence.resolve_sequence_files()?;
+            if alignment_files
+                .iter()
+                .any(|f| f.ends_with(".1aln") || f.ends_with(".tpa"))
+                && sequence_files.is_empty()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Sequence files (FASTA or AGC) are required for 'untangle' with .1aln/.tpa alignment files to convert tracepoints to CIGAR strings. Use --sequence-files or --sequence-list",
+                ));
+            }
+            let format = opts.output_format();
+            info!(
+                "Untangle: segmentation {}, -n {}{}, -j {}, --min-result-identity {}, --min-output-length {} bp, --max-self-coverage {}{}, output {}",
+                match (&opts.cut_points_input, opts.window) {
+                    (Some(path), _) => format!("from cut points file {path}"),
+                    (None, Some(untangle::Window::Fixed(w))) => format!("fixed windows of {w} bp, -m {} bp", opts.merge_dist),
+                    (None, Some(untangle::Window::Auto)) => format!("auto, -m {} bp", opts.merge_dist),
+                    (None, None) => unreachable!("clap requires --window or --cut-points-input"),
+                },
+                config.n_best,
+                if config.n_best == 0 { " (all)" } else { "" },
+                config.min_jaccard,
+                config
+                    .min_result_identity
+                    .map_or("none".to_string(), |v| v.to_string()),
+                config.min_output_length,
+                config.max_self_coverage,
+                if config.max_self_coverage == 0.0 { " (off)" } else { "" },
+                format.name()
+            );
+
+            let sequence_index = sequence.build_sequence_index()?;
+            let impg = initialize_index(
+                &common,
+                &alignment,
+                alignment_files.as_slice(),
+                sequence_files,
+            )?;
+            let seq_index = impg.seq_index();
+            let queries = untangle::sequence_ids(
+                seq_index,
+                opts.query_name.as_deref(),
+                opts.query_list.as_deref(),
+                "query",
+            )?;
+            let target_ids = untangle::sequence_ids(
+                seq_index,
+                opts.target_name.as_deref(),
+                opts.target_list.as_deref(),
+                "target",
+            )?;
+            let mut targets = vec![false; seq_index.len()];
+            for &t in &target_ids {
+                targets[t as usize] = true;
+            }
+            info!(
+                "Index: {} sequences; {} queries, {} targets",
+                seq_index.len(),
+                queries.len(),
+                target_ids.len()
+            );
+
+            let cut_points = match &opts.cut_points_input {
+                Some(path) => Some(untangle::read_cut_points(path, seq_index, &queries)?),
+                None => None,
+            };
+            let segmentation = match (&cut_points, opts.window) {
+                (Some(cuts), _) => untangle::Segmentation::CutPoints(cuts),
+                (None, Some(window)) => untangle::Segmentation::Window {
+                    window,
+                    merge_dist: opts.merge_dist,
+                },
+                (None, None) => unreachable!("clap requires --window or --cut-points-input"),
+            };
+            let result = untangle::run_untangle(
+                &impg,
+                &queries,
+                &targets,
+                &segmentation,
+                &config,
+                sequence_index.as_ref(),
+            )?;
+
+            if let Some(path) = &opts.cut_points_output {
+                let mut out = BufWriter::new(File::create(path).map_err(|e| {
+                    io::Error::new(e.kind(), format!("failed to create '{path}': {e}"))
+                })?);
+                let n = untangle::write_cut_points(&mut out, &result.cut_points, seq_index)?;
+                out.flush()?;
+                info!("Wrote {n} cut points to {path}");
+            }
+            let mut out = BufWriter::new(io::stdout());
+            let rows = untangle::write_output(&mut out, format, &result, seq_index)?;
+            out.flush()?;
+            info!("Wrote {rows} {} lines to stdout", format.name());
         }
         Args::Stats {
             common,

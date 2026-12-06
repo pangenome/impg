@@ -11,6 +11,7 @@ pub mod refine;
 pub mod render;
 pub mod similarity;
 pub mod syng2gfa;
+pub mod untangle;
 
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Read, Write};

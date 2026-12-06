@@ -1,5 +1,6 @@
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::io;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SequenceIndex {
@@ -58,6 +59,17 @@ impl SequenceIndex {
         self.id_to_len.get(&id).copied()
     }
 
+    /// Name of sequence `id`; an error if the index has none.
+    pub fn name_of(&self, id: u32) -> io::Result<&str> {
+        self.get_name(id).ok_or_else(|| missing(id, "name"))
+    }
+
+    /// Length of sequence `id`; an error if the index has none.
+    pub fn len_of(&self, id: u32) -> io::Result<usize> {
+        self.get_len_from_id(id)
+            .ok_or_else(|| missing(id, "length"))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.name_to_id.is_empty()
     }
@@ -65,4 +77,11 @@ impl SequenceIndex {
     pub fn len(&self) -> usize {
         self.name_to_id.len()
     }
+}
+
+fn missing(id: u32, what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Sequence {id} has no {what} in the index"),
+    )
 }

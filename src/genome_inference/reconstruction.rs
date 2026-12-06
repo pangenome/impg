@@ -397,7 +397,8 @@ fn extract(index: &impl SequenceIndex, interval: &Interval, strand: &str) -> io:
     }
     Ok(seq)
 }
-fn union(mut spans: Vec<(u64, u64)>) -> u64 {
+/// Total length of the union of half-open spans.
+pub(crate) fn union(mut spans: Vec<(u64, u64)>) -> u64 {
     spans.sort_unstable();
     let mut end = 0;
     let mut n = 0;
