@@ -297,20 +297,25 @@ mod tests {
 
     #[test]
     fn reverse_complement_selects_the_same_syncmers() {
-        // 10 kb: bases 10000-20000 of the 20 kb test sequence (seed 42)
         let mut state = 42u32;
-        let a: Vec<u8> = (0..20_000)
-            .map(|_| {
-                state = state.wrapping_mul(1103515245).wrapping_add(12345);
-                b"ACGT"[((state >> 16) % 4) as usize]
-            })
-            .collect();
-        let a = &a[10_000..];
+        let mut dna = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                    b"ACGT"[((state >> 16) % 4) as usize]
+                })
+                .collect()
+        };
         let params = SyncmerParams::default();
-        let forward = sort_dedup_packed_syncmers(extract_packed_syncmers(params, a).unwrap());
-        let reverse = sort_dedup_packed_syncmers(
-            extract_packed_syncmers(params, &crate::graph::reverse_complement(a)).unwrap(),
-        );
+        let selected = |seq: &[u8]| {
+            let forward = sort_dedup_packed_syncmers(extract_packed_syncmers(params, seq).unwrap());
+            let reverse = sort_dedup_packed_syncmers(
+                extract_packed_syncmers(params, &crate::graph::reverse_complement(seq)).unwrap(),
+            );
+            (forward, reverse)
+        };
+        // 10 kb: bases 10000-20000 of the 20 kb test sequence (seed 42)
+        let (forward, reverse) = selected(&dna(20_000)[10_000..]);
         let shared = forward
             .iter()
             .filter(|s| reverse.binary_search(s).is_ok())
@@ -328,6 +333,18 @@ mod tests {
             forward.len(),
             reverse.len(),
             shared
+        );
+        // Short sequences, where a syncmer can start at the first base or end at the last
+        let differ = (63..=200)
+            .flat_map(|len| std::iter::repeat_n(len, 10))
+            .filter(|&len| {
+                let (forward, reverse) = selected(&dna(len));
+                forward != reverse
+            })
+            .count();
+        assert_eq!(
+            differ, 0,
+            "of 1380 short sequences, {differ} select other syncmers on the reverse strand"
         );
     }
 }
