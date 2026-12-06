@@ -3733,6 +3733,18 @@ pub struct CigarCounts {
     pub block_len: i64,
 }
 
+impl CigarCounts {
+    /// Matches over matches, mismatches and gap events (0 for an empty CIGAR).
+    pub fn gap_compressed_identity(&self) -> f64 {
+        let total = self.matches + self.mismatches + self.insertions + self.deletions;
+        if total == 0 {
+            0.0
+        } else {
+            self.matches as f64 / total as f64
+        }
+    }
+}
+
 /// Count a CIGAR for its identities. Adjacent operations of one gap type are
 /// one event: a gap split at the 29-bit length limit counted twice, and 2= and
 /// a 600 Mb insertion gave gi 0.5 instead of 0.666667.
@@ -3774,13 +3786,7 @@ fn reaches_identity(cigar_ops: &[CigarOp], threshold: f64) -> bool {
 }
 
 fn calculate_gap_compressed_identity(cigar_ops: &[CigarOp]) -> f64 {
-    let c = cigar_counts(cigar_ops);
-    let total = c.matches + c.mismatches + c.insertions + c.deletions;
-    if total == 0 {
-        0.0
-    } else {
-        (c.matches as f64) / (total as f64)
-    }
+    cigar_counts(cigar_ops).gap_compressed_identity()
 }
 
 #[cfg(test)]

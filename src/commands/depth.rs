@@ -70,25 +70,6 @@ fn sample_of<'a>(seq_name: &'a str, separator: &str) -> &'a str {
         .map_or(seq_name, |(sample, _)| sample)
 }
 
-fn missing_in_index(what: &str, id: u32) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("Sequence {id} has no {what} in the index"),
-    )
-}
-
-fn seq_name(impg: &impl ImpgIndex, id: u32) -> io::Result<&str> {
-    impg.seq_index()
-        .get_name(id)
-        .ok_or_else(|| missing_in_index("name", id))
-}
-
-fn seq_len(impg: &impl ImpgIndex, id: u32) -> io::Result<usize> {
-    impg.seq_index()
-        .get_len_from_id(id)
-        .ok_or_else(|| missing_in_index("length", id))
-}
-
 /// Whether adding `depth` to a group of depths in `[min, max]` keeps
 /// `(max - min) / max` within `tolerance`.
 fn within_tolerance(min: usize, max: usize, depth: usize, tolerance: f64) -> bool {
@@ -165,10 +146,10 @@ impl SampleTable {
     fn new(impg: &impl ImpgIndex, separator: &str) -> io::Result<Self> {
         let num_seqs = impg.seq_index().len() as u32;
         let seq_names = (0..num_seqs)
-            .map(|id| seq_name(impg, id))
+            .map(|id| impg.seq_index().name_of(id))
             .collect::<io::Result<Vec<&str>>>()?;
         let seq_len = (0..num_seqs)
-            .map(|id| seq_len(impg, id).map(|len| len as i64))
+            .map(|id| impg.seq_index().len_of(id).map(|len| len as i64))
             .collect::<io::Result<Vec<i64>>>()?;
         let mut names: Vec<String> = seq_names
             .iter()
@@ -771,7 +752,7 @@ fn raw_transitive_bfs(
     let mut queue: VecDeque<(u32, i32, i32, u16)> = visited
         .entry(target_id)
         .or_insert(SortedRanges::with_distance(
-            seq_len(impg, target_id)? as i32,
+            impg.seq_index().len_of(target_id)? as i32,
             0,
         ))
         .insert((range_start, range_end))
@@ -826,7 +807,7 @@ fn raw_transitive_bfs(
                 aln.query_start.min(aln.query_end),
                 aln.query_start.max(aln.query_end),
             );
-            let query_len = seq_len(impg, aln.query_id)? as i32;
+            let query_len = impg.seq_index().len_of(aln.query_id)? as i32;
             let ranges = visited
                 .entry(aln.query_id)
                 .or_insert_with(|| SortedRanges::with_distance(query_len, 0));
@@ -1521,7 +1502,7 @@ pub fn compute_depth_global(
         if opts.ref_only && ref_sample_id != Some(result.anchor_sample_id) {
             return Ok(());
         }
-        let anchor_name = seq_name(impg, result.anchor_seq_id)?;
+        let anchor_name = impg.seq_index().name_of(result.anchor_seq_id)?;
         let intervals = match opts.window_size {
             Some(window_size) => split_intervals_by_window(result.intervals, window_size),
             None => result.intervals,
@@ -1551,7 +1532,13 @@ pub fn compute_depth_global(
                 if sid == result.anchor_sample_id {
                     write!(w, "\t{}:{}-{}", anchor_name, iv.start, iv.end)?;
                 } else if let Some(s) = iv.get_sample(sid) {
-                    write!(w, "\t{}:{}-{}", seq_name(impg, s.query_id)?, s.start, s.end)?;
+                    write!(
+                        w,
+                        "\t{}:{}-{}",
+                        impg.seq_index().name_of(s.query_id)?,
+                        s.start,
+                        s.end
+                    )?;
                 } else {
                     write!(w, "\tNA")?;
                 }
@@ -1847,7 +1834,7 @@ fn query_region_depth(
             hits.iter()
                 .zip(anchor_ranges(&hits, target_id, region_start, region_end))
         {
-            let query_name = seq_name(impg, hit.query_id)?;
+            let query_name = impg.seq_index().name_of(hit.query_id)?;
             let sample = sample_of(query_name, separator);
             let Some((a_start, a_end)) =
                 anchored.filter(|_| sample != target_sample && included(sample))
@@ -1874,7 +1861,7 @@ fn query_region_depth(
             None,
             false,
         )? {
-            let query_name = seq_name(impg, query.metadata)?;
+            let query_name = impg.seq_index().name_of(query.metadata)?;
             let sample = sample_of(query_name, separator);
             if !included(sample) {
                 continue;
@@ -1893,7 +1880,7 @@ fn query_region_depth(
         let mut raw = impg.raw_alignments(target_id, Some((target_start, target_end)))?;
         raw.sort_unstable_by_key(|aln| aln.target_start);
         for aln in &raw {
-            let query_name = seq_name(impg, aln.query_id)?;
+            let query_name = impg.seq_index().name_of(aln.query_id)?;
             let sample = sample_of(query_name, separator);
             if !included(sample) {
                 continue;
@@ -1932,7 +1919,7 @@ fn query_region_depth(
             if start >= end {
                 continue;
             }
-            let other_name = seq_name(impg, other_id)?;
+            let other_name = impg.seq_index().name_of(other_id)?;
             let sample = sample_of(other_name, separator);
             if sample == target_sample || !included(sample) {
                 continue;

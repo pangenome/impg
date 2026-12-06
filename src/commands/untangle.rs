@@ -14,6 +14,8 @@
 //! which impg counts as matches) to the target interval. Up to `n_best` target
 //! intervals per segment are reported, ranked by this score.
 
+use crate::alignment_record::Strand;
+use crate::genome_inference::reconstruction::union;
 use crate::impg::{cigar_counts, AdjustedInterval, CigarCounts};
 use crate::impg_index::ImpgIndex;
 use crate::seqidx::SequenceIndex;
@@ -21,7 +23,7 @@ use crate::sequence_index::UnifiedSequenceIndex;
 
 use log::{debug, info, warn};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::ops::AddAssign;
@@ -251,14 +253,23 @@ pub fn supported_cut_points(
     kept.into_iter().collect()
 }
 
+/// Strand of record `r`: reverse when its other side runs backwards.
+fn strand_of(r: &AdjustedInterval) -> Strand {
+    if r.0.first > r.0.last {
+        Strand::Reverse
+    } else {
+        Strand::Forward
+    }
+}
+
 /// Project `points` of the other side of record `r` (`q`, strictly inside its
 /// span) onto the queried side (`t`) through the CIGAR. A point inside an
 /// insertion (bases only on the other side) maps to the queried-side position
 /// of that insertion. Returns the projections in the order of `points`.
 pub fn project_points(r: &AdjustedInterval, points: &[i32]) -> io::Result<Vec<i32>> {
     let (q, cigar, t) = r;
-    let reverse = q.first > q.last;
-    let dir: i64 = if reverse { -1 } else { 1 };
+    let strand = strand_of(r);
+    let dir: i64 = if strand == Strand::Reverse { -1 } else { 1 };
     let mut todo: Vec<(i64, usize)> = points
         .iter()
         .enumerate()
@@ -269,25 +280,17 @@ pub fn project_points(r: &AdjustedInterval, points: &[i32]) -> io::Result<Vec<i3
     let mut out = vec![0; todo.len()];
     let mut next = 0;
     for op in cigar {
-        let len = i64::from(op.len());
-        let (t_len, q_len) = match op.op() {
-            '=' | 'X' | 'M' => (len, len),
-            'I' => (0, len),
-            'D' => (len, 0),
-            c => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected CIGAR operation '{c}'"),
-                ))
-            }
-        };
-        while next < todo.len() && (todo[next].0 - qp) * dir <= q_len {
+        let (t_len, q_delta) = (
+            i64::from(op.target_delta()),
+            i64::from(op.query_delta(strand)),
+        );
+        while next < todo.len() && (todo[next].0 - qp) * dir <= q_delta * dir {
             let offset = (todo[next].0 - qp) * dir;
             out[todo[next].1] = (tp + offset.min(t_len)) as i32;
             next += 1;
         }
         tp += t_len;
-        qp += q_len * dir;
+        qp += q_delta;
     }
     if tp != i64::from(t.last) || qp != i64::from(q.last) || next != todo.len() {
         return Err(io::Error::new(
@@ -306,6 +309,54 @@ pub fn project_points(r: &AdjustedInterval, points: &[i32]) -> io::Result<Vec<i3
         ));
     }
     Ok(out)
+}
+
+/// Sequence ids named by `name`, by the list file `list`, or every indexed
+/// sequence. Unknown and duplicated names are errors.
+pub fn sequence_ids(
+    seq_index: &SequenceIndex,
+    name: Option<&str>,
+    list: Option<&str>,
+    role: &str,
+) -> io::Result<Vec<u32>> {
+    let names: Vec<String> = match (name, list) {
+        (Some(n), None) => vec![n.to_string()],
+        (None, Some(path)) => {
+            let names = super::read_list_file(path)?;
+            if names.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{role} list '{path}' names no sequence"),
+                ));
+            }
+            names
+        }
+        (None, None) => return Ok((0..seq_index.len() as u32).collect()),
+        (Some(_), Some(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("give a {role} name or a {role} list, not both"),
+            ))
+        }
+    };
+    let mut ids = Vec::with_capacity(names.len());
+    let mut seen = FxHashSet::default();
+    for n in &names {
+        let id = seq_index.get_id(n).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{role} sequence '{n}' is not in the index"),
+            )
+        })?;
+        if !seen.insert(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{role} sequence '{n}' is listed twice"),
+            ));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 /// Read a cut points file: one `sequence<TAB>position` per line, `#` lines
@@ -370,7 +421,7 @@ pub fn read_cut_points(
                 points.dedup();
                 cuts.insert(q, points);
             }
-            None => missing.push(seq_name(seq_index, q)?),
+            None => missing.push(seq_index.name_of(q)?),
         }
     }
     if !missing.is_empty() {
@@ -406,7 +457,7 @@ pub fn write_cut_points(
     writeln!(out, "#query.name\tposition")?;
     let mut n = 0;
     for (q, points) in cut_points {
-        let name = seq_name(seq_index, *q)?;
+        let name = seq_index.name_of(*q)?;
         for p in points {
             writeln!(out, "{name}\t{p}")?;
             n += 1;
@@ -415,23 +466,9 @@ pub fn write_cut_points(
     Ok(n)
 }
 
-fn seq_name(seq_index: &SequenceIndex, id: u32) -> io::Result<&str> {
-    seq_index.get_name(id).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("sequence id {id} has no name in the index"),
-        )
-    })
-}
-
+/// Length of sequence `id` as an impg coordinate.
 fn seq_len(seq_index: &SequenceIndex, id: u32) -> io::Result<i32> {
-    let len = seq_index.get_len_from_id(id).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("sequence id {id} has no length in the index"),
-        )
-    })?;
-    i32::try_from(len).map_err(|_| {
+    i32::try_from(seq_index.len_of(id)?).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("sequence id {id} is longer than {} bp", i32::MAX),
@@ -495,40 +532,22 @@ fn query_records(
     Ok(results)
 }
 
-/// Sum of the lengths of the union of half-open intervals.
-fn union_len(mut runs: Vec<(i64, i64)>) -> i64 {
-    runs.sort_unstable();
-    let mut total = 0;
-    let mut current: Option<(i64, i64)> = None;
-    for (s, e) in runs {
-        match current {
-            Some((cs, ce)) if s <= ce => current = Some((cs, ce.max(e))),
-            _ => {
-                if let Some((cs, ce)) = current {
-                    total += ce - cs;
-                }
-                current = Some((s, e));
-            }
-        }
-    }
-    total + current.map_or(0, |(cs, ce)| ce - cs)
-}
-
 /// Runs of one record: segment-side matches, other-side matches, segment-side
 /// aligned bases (=, X, M), and matched bases.
 struct RecordRuns {
-    seg_match: Vec<(i64, i64)>,
-    other_match: Vec<(i64, i64)>,
-    seg_aligned: Vec<(i64, i64)>,
+    seg_match: Vec<(u64, u64)>,
+    other_match: Vec<(u64, u64)>,
+    seg_aligned: Vec<(u64, u64)>,
     matched: i64,
 }
 
 fn record_runs(r: &AdjustedInterval) -> io::Result<RecordRuns> {
     static WARN_M: Once = Once::new();
     let (q, cigar, t) = r;
-    let reverse = q.first > q.last;
-    let step = |len: i64| if reverse { -len } else { len };
+    let strand = strand_of(r);
     let (mut tp, mut qp) = (i64::from(t.first), i64::from(q.first));
+    // Coordinates are >= 0: the walk is checked against the record's ends below
+    let run = |a: i64, b: i64| (a.min(b) as u64, a.max(b) as u64);
     let mut runs = RecordRuns {
         seg_match: Vec::new(),
         other_match: Vec::new(),
@@ -536,40 +555,30 @@ fn record_runs(r: &AdjustedInterval) -> io::Result<RecordRuns> {
         matched: 0,
     };
     for op in cigar {
-        let len = i64::from(op.len());
-        match op.op() {
-            c @ ('=' | 'M' | 'X') => {
-                if c != 'X' {
-                    if c == 'M' {
-                        WARN_M.call_once(|| {
-                            warn!(
-                                "CIGARs with 'M' operations: impg counts every M base as a match, \
-                                 so matches, jaccard and identity are overestimated. Use =/X CIGARs \
-                                 (wfmash, or minimap2 --eqx)."
-                            )
-                        });
-                    }
-                    runs.seg_match.push((tp, tp + len));
-                    runs.other_match.push(if reverse {
-                        (qp - len, qp)
-                    } else {
-                        (qp, qp + len)
-                    });
-                    runs.matched += len;
-                }
-                runs.seg_aligned.push((tp, tp + len));
-                tp += len;
-                qp += step(len);
-            }
-            'I' => qp += step(len),
-            'D' => tp += len,
-            c => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected CIGAR operation '{c}'"),
-                ))
-            }
+        let (t_len, q_delta) = (
+            i64::from(op.target_delta()),
+            i64::from(op.query_delta(strand)),
+        );
+        let c = op.op();
+        if c == 'M' {
+            WARN_M.call_once(|| {
+                warn!(
+                    "CIGARs with 'M' operations: impg counts every M base as a match, \
+                     so matches, jaccard and identity are overestimated. Use =/X CIGARs \
+                     (wfmash, or minimap2 --eqx)."
+                )
+            });
         }
+        if c == '=' || c == 'M' {
+            runs.seg_match.push(run(tp, tp + t_len));
+            runs.other_match.push(run(qp, qp + q_delta));
+            runs.matched += t_len;
+        }
+        if t_len > 0 && q_delta != 0 {
+            runs.seg_aligned.push(run(tp, tp + t_len));
+        }
+        tp += t_len;
+        qp += q_delta;
     }
     if tp != i64::from(t.last) || qp != i64::from(q.last) {
         return Err(io::Error::new(
@@ -660,9 +669,8 @@ pub fn build_intervals(
             c.insertions += rc.insertions;
             c.deletions += rc.deletions;
         }
-        let matches = union_len(seg_match).min(union_len(other_match));
+        let matches = union(seg_match).min(union(other_match)) as i64;
         let span = i64::from(hit_end - hit_start);
-        let gap_compressed = c.matches + c.mismatches + c.insertions + c.deletions;
         hits.push(Hit {
             target,
             start: hit_start,
@@ -670,12 +678,8 @@ pub fn build_intervals(
             reverse: rev > fwd,
             matches,
             jaccard: matches as f64 / (seg_len + span - matches) as f64,
-            identity: if gap_compressed == 0 {
-                0.0
-            } else {
-                c.matches as f64 / gap_compressed as f64
-            },
-            coverage: union_len(seg_aligned) as f64 / seg_len as f64,
+            identity: c.gap_compressed_identity(),
+            coverage: union(seg_aligned) as f64 / seg_len as f64,
             rank: 0,
         });
         i = j;
@@ -731,7 +735,7 @@ pub struct UntangleOutput {
 /// Rank of every sequence id when sequences are sorted by name.
 fn name_ranks(seq_index: &SequenceIndex) -> io::Result<Vec<u32>> {
     let mut ids: Vec<(&str, u32)> = (0..seq_index.len() as u32)
-        .map(|id| Ok((seq_name(seq_index, id)?, id)))
+        .map(|id| Ok((seq_index.name_of(id)?, id)))
         .collect::<io::Result<_>>()?;
     ids.sort_unstable();
     let mut rank = vec![0u32; ids.len()];
@@ -857,7 +861,7 @@ fn shared_auto_cut_points(
                 .collect();
             debug!(
                 "{}: {} records to targets, {} projected target cut points, {} segments",
-                seq_name(seq_index, q)?,
+                seq_index.name_of(q)?,
                 counts.kept,
                 projected,
                 cuts.len() - 1
@@ -1053,6 +1057,41 @@ pub fn run_untangle(
     })
 }
 
+/// Output of `impg untangle` on stdout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Bedpe,
+    Paf,
+    GeneOrder,
+    Gggenes,
+}
+
+impl OutputFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            OutputFormat::Bedpe => "bedpe",
+            OutputFormat::Paf => "paf",
+            OutputFormat::GeneOrder => "gene order (-G)",
+            OutputFormat::Gggenes => "gggenes (-g)",
+        }
+    }
+}
+
+/// Write `output` in `format`; returns the number of lines written (header excluded).
+pub fn write_output(
+    out: &mut dyn Write,
+    format: OutputFormat,
+    output: &UntangleOutput,
+    seq_index: &SequenceIndex,
+) -> io::Result<usize> {
+    match format {
+        OutputFormat::Bedpe => write_bedpe(out, &output.segments, seq_index),
+        OutputFormat::Paf => write_paf(out, &output.segments, seq_index),
+        OutputFormat::GeneOrder => write_gene_order(out, output, seq_index),
+        OutputFormat::Gggenes => write_gggenes(out, output, seq_index),
+    }
+}
+
 /// BEDPE header; the first 10 columns are those of `odgi untangle`.
 pub const BEDPE_HEADER: &str =
     "#query.name\tquery.start\tquery.end\tref.name\tref.start\tref.end\t\
@@ -1067,14 +1106,14 @@ pub fn write_bedpe(
     writeln!(out, "{BEDPE_HEADER}")?;
     let mut n = 0;
     for seg in segments {
-        let qname = seq_name(seq_index, seg.query)?;
+        let qname = seq_index.name_of(seg.query)?;
         for h in &seg.hits {
             writeln!(
                 out,
                 "{qname}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{:.6}\t{}\t{:.6}\t{:.6}\t{}",
                 seg.start,
                 seg.end,
-                seq_name(seq_index, h.target)?,
+                seq_index.name_of(h.target)?,
                 h.start,
                 h.end,
                 h.jaccard,
@@ -1102,7 +1141,7 @@ pub fn write_paf(
 ) -> io::Result<usize> {
     let mut n = 0;
     for seg in segments {
-        let qname = seq_name(seq_index, seg.query)?;
+        let qname = seq_index.name_of(seg.query)?;
         let qlen = seq_len(seq_index, seg.query)?;
         for h in &seg.hits {
             writeln!(
@@ -1111,7 +1150,7 @@ pub fn write_paf(
                 seg.start,
                 seg.end,
                 if h.reverse { '-' } else { '+' },
-                seq_name(seq_index, h.target)?,
+                seq_index.name_of(h.target)?,
                 seq_len(seq_index, h.target)?,
                 h.start,
                 h.end,
@@ -1183,9 +1222,9 @@ pub fn write_gene_order(
     for (q, segs) in segments_by_query(&output.cut_points, &output.segments) {
         let ranges = gene_order(segs)
             .into_iter()
-            .map(|(t, _, _, ts, te, _)| Ok(format!("{}:{ts}-{te}", seq_name(seq_index, t)?)))
+            .map(|(t, _, _, ts, te, _)| Ok(format!("{}:{ts}-{te}", seq_index.name_of(t)?)))
             .collect::<io::Result<Vec<_>>>()?;
-        writeln!(out, "{}\t{}", seq_name(seq_index, q)?, ranges.join(","))?;
+        writeln!(out, "{}\t{}", seq_index.name_of(q)?, ranges.join(","))?;
         n += 1;
     }
     Ok(n)
@@ -1205,12 +1244,12 @@ pub fn write_gggenes(
     writeln!(out, "{GGGENES_HEADER}")?;
     let mut n = 0;
     for (q, segs) in segments_by_query(&output.cut_points, &output.segments) {
-        let qname = seq_name(seq_index, q)?;
+        let qname = seq_index.name_of(q)?;
         for (t, qs, qe, _, _, reverse) in gene_order(segs) {
             writeln!(
                 out,
                 "{qname}\t{}\t{qs}\t{qe}\t{}",
-                seq_name(seq_index, t)?,
+                seq_index.name_of(t)?,
                 if reverse { 0 } else { 1 }
             )?;
             n += 1;

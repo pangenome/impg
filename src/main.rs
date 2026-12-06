@@ -4376,18 +4376,12 @@ impl RefineOpts {
     }
 }
 
-/// Segmentation of `impg untangle`: fixed windows of SIZE bp, or `auto`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UntangleWindow {
-    Fixed(usize),
-    Auto,
-}
-
-fn parse_untangle_window(s: &str) -> Result<UntangleWindow, String> {
+/// Segmentation of `impg untangle`: fixed windows of SIZE bp (at most `i32::MAX`), or `auto`.
+fn parse_untangle_window(s: &str) -> Result<untangle::Window, String> {
     if s.trim().eq_ignore_ascii_case("auto") {
-        Ok(UntangleWindow::Auto)
+        Ok(untangle::Window::Auto)
     } else {
-        parse_window_size(s).map(UntangleWindow::Fixed)
+        parse_window_size(s).map(|w| untangle::Window::Fixed(w as i32))
     }
 }
 
@@ -4420,7 +4414,7 @@ struct UntangleOpts {
     /// the targets projected onto the queries (see below)
     #[arg(help_heading = "Segmentation")]
     #[clap(short = 'w', long, value_name = "SIZE|auto", value_parser = parse_untangle_window, conflicts_with = "cut_points_input")]
-    window: Option<UntangleWindow>,
+    window: Option<untangle::Window>,
 
     /// Merge segments shorter than this (bp, k/m suffixes): into the previous segment with
     /// -w SIZE, keeping the most supported cut of each cluster with -w auto (see below)
@@ -4494,51 +4488,19 @@ impl UntangleOpts {
         config.validate()?;
         Ok(config)
     }
-}
 
-/// Sequence ids named by `name`, by the list file `list`, or every indexed
-/// sequence. Unknown and duplicated names are errors.
-fn untangle_sequence_set(
-    seq_index: &SequenceIndex,
-    name: Option<&str>,
-    list: Option<&str>,
-    role: &str,
-) -> io::Result<Vec<u32>> {
-    let names: Vec<String> = match (name, list) {
-        (Some(n), None) => vec![n.to_string()],
-        (None, Some(path)) => {
-            let names = impg::commands::read_list_file(path)?;
-            if names.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{role} list '{path}' names no sequence"),
-                ));
-            }
-            names
+    fn output_format(&self) -> untangle::OutputFormat {
+        match (
+            self.gene_order,
+            self.gggenes_output,
+            self.output_format.as_str(),
+        ) {
+            (true, _, _) => untangle::OutputFormat::GeneOrder,
+            (_, true, _) => untangle::OutputFormat::Gggenes,
+            (_, _, "paf") => untangle::OutputFormat::Paf,
+            _ => untangle::OutputFormat::Bedpe,
         }
-        (None, None) => return Ok((0..seq_index.len() as u32).collect()),
-        (Some(_), Some(_)) => {
-            unreachable!("clap rejects a {role} name together with a {role} list")
-        }
-    };
-    let mut ids = Vec::with_capacity(names.len());
-    let mut seen = rustc_hash::FxHashSet::default();
-    for n in &names {
-        let id = seq_index.get_id(n).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{role} sequence '{n}' is not in the index"),
-            )
-        })?;
-        if !seen.insert(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{role} sequence '{n}' is listed twice"),
-            ));
-        }
-        ids.push(id);
     }
-    Ok(ids)
 }
 
 #[derive(Subcommand, Debug)]
@@ -9225,12 +9187,13 @@ fn run() -> io::Result<()> {
                     "Sequence files (FASTA or AGC) are required for 'untangle' with .1aln/.tpa alignment files to convert tracepoints to CIGAR strings. Use --sequence-files or --sequence-list",
                 ));
             }
+            let format = opts.output_format();
             info!(
                 "Untangle: segmentation {}, -n {}{}, -j {}, --min-result-identity {}, --min-output-length {} bp, --max-self-coverage {}{}, output {}",
                 match (&opts.cut_points_input, opts.window) {
                     (Some(path), _) => format!("from cut points file {path}"),
-                    (None, Some(UntangleWindow::Fixed(w))) => format!("fixed windows of {w} bp, -m {} bp", opts.merge_dist),
-                    (None, Some(UntangleWindow::Auto)) => format!("auto, -m {} bp", opts.merge_dist),
+                    (None, Some(untangle::Window::Fixed(w))) => format!("fixed windows of {w} bp, -m {} bp", opts.merge_dist),
+                    (None, Some(untangle::Window::Auto)) => format!("auto, -m {} bp", opts.merge_dist),
                     (None, None) => unreachable!("clap requires --window or --cut-points-input"),
                 },
                 config.n_best,
@@ -9242,38 +9205,24 @@ fn run() -> io::Result<()> {
                 config.min_output_length,
                 config.max_self_coverage,
                 if config.max_self_coverage == 0.0 { " (off)" } else { "" },
-                if opts.gene_order {
-                    "gene order (-G)"
-                } else if opts.gggenes_output {
-                    "gggenes (-g)"
-                } else {
-                    opts.output_format.as_str()
-                }
+                format.name()
             );
 
+            let sequence_index = sequence.build_sequence_index()?;
             let impg = initialize_index(
                 &common,
                 &alignment,
                 alignment_files.as_slice(),
                 sequence_files,
             )?;
-            let sequence_index = if impg.sequence_files().is_empty() {
-                None
-            } else {
-                info!(
-                    "Building sequence index from {} file(s) for tracepoint alignments",
-                    impg.sequence_files().len()
-                );
-                Some(UnifiedSequenceIndex::from_files(impg.sequence_files())?)
-            };
             let seq_index = impg.seq_index();
-            let queries = untangle_sequence_set(
+            let queries = untangle::sequence_ids(
                 seq_index,
                 opts.query_name.as_deref(),
                 opts.query_list.as_deref(),
                 "query",
             )?;
-            let target_ids = untangle_sequence_set(
+            let target_ids = untangle::sequence_ids(
                 seq_index,
                 opts.target_name.as_deref(),
                 opts.target_list.as_deref(),
@@ -9297,10 +9246,7 @@ fn run() -> io::Result<()> {
             let segmentation = match (&cut_points, opts.window) {
                 (Some(cuts), _) => untangle::Segmentation::CutPoints(cuts),
                 (None, Some(window)) => untangle::Segmentation::Window {
-                    window: match window {
-                        UntangleWindow::Fixed(w) => untangle::Window::Fixed(w as i32),
-                        UntangleWindow::Auto => untangle::Window::Auto,
-                    },
+                    window,
                     merge_dist: opts.merge_dist,
                 },
                 (None, None) => unreachable!("clap requires --window or --cut-points-input"),
@@ -9323,21 +9269,9 @@ fn run() -> io::Result<()> {
                 info!("Wrote {n} cut points to {path}");
             }
             let mut out = BufWriter::new(io::stdout());
-            let format = if opts.gene_order {
-                "gene order"
-            } else if opts.gggenes_output {
-                "gggenes"
-            } else {
-                opts.output_format.as_str()
-            };
-            let rows = match format {
-                "gene order" => untangle::write_gene_order(&mut out, &result, seq_index)?,
-                "gggenes" => untangle::write_gggenes(&mut out, &result, seq_index)?,
-                "paf" => untangle::write_paf(&mut out, &result.segments, seq_index)?,
-                _ => untangle::write_bedpe(&mut out, &result.segments, seq_index)?,
-            };
+            let rows = untangle::write_output(&mut out, format, &result, seq_index)?;
             out.flush()?;
-            info!("Wrote {rows} {format} lines to stdout");
+            info!("Wrote {rows} {} lines to stdout", format.name());
         }
         Args::Stats {
             common,
