@@ -948,17 +948,10 @@ pub fn build_gfa_from_paf_and_sequences(
     );
 
     // Hand off to the shared seqwish induction pipeline.
-    let num_seqs = seqs.len();
-    let num_genomes = seqs
-        .iter()
-        .filter_map(|(n, _)| n.split('#').next())
-        .collect::<std::collections::HashSet<_>>()
-        .len();
     let aln_result = crate::commands::graph::AlignmentResult {
-        combined_fasta,
+        fasta: combined_fasta.path().to_path_buf(),
+        joined: Some(combined_fasta.into_temp_path()),
         filtered_paf,
-        num_sequences: num_seqs,
-        num_genomes,
     };
     let mut gfa_buf: Vec<u8> = Vec::new();
     crate::commands::graph::induce_graph_from_alignment(
@@ -1129,10 +1122,8 @@ mod tests {
             ("sample2#0#chr1:0-12".to_string(), b"ACGTACGTACGT".to_vec()),
             ("sample3#0#chr1:0-12".to_string(), b"ACGTACGTACGT".to_vec()),
         ];
-        let config = crate::commands::graph::GraphBuildConfig {
-            num_threads: 1,
-            ..Default::default()
-        };
+        let mut config = crate::commands::graph::GraphBuildConfig::default();
+        config.aln.num_threads = 1;
         let gfa = build_gfa_syng_native_from_sequences(&seqs, &config).unwrap();
         // Must have H line, at least one S line, and 3 P lines.
         assert!(gfa.contains("H\tVN:Z"), "missing header: {gfa}");
@@ -1157,18 +1148,15 @@ mod tests {
         let seq = b"ACGT".repeat(25);
         let seqs = vec![("q".to_string(), seq.clone()), ("t".to_string(), seq)];
         let paf = "q\t100\t0\t100\t+\tt\t100\t0\t100\t100\t100\t255\tcg:Z:100M\n";
-        let config = crate::commands::graph::GraphBuildConfig {
-            num_threads: 1,
+        let mut config = crate::commands::graph::GraphBuildConfig {
             show_progress: false,
-            no_filter: false,
-            num_mappings: "many:many".to_string(),
-            scaffold_filter: "many:many".to_string(),
-            scaffold_mass: 0,
-            min_map_length: 101,
             min_match_len: 1,
             adaptive_min_match_len: false,
             ..Default::default()
         };
+        config.aln.num_threads = 1;
+        config.aln.scaffold_mass = 0;
+        config.aln.min_map_length = 101;
 
         let gfa = build_gfa_from_paf_and_sequences(&seqs, paf, &config).unwrap();
         let mut support = std::collections::HashMap::<String, usize>::new();

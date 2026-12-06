@@ -27,7 +27,7 @@ fn query_gfa_rejects_ignored_aligner_options() {
     assert!(err.contains("--fastga-frequency is only supported with --aligner fastga"), "{err}");
     let (code, err) = query_gfa(dir.path(), &["--sparsify", "wfmash:auto"]);
     assert_ne!(code, Some(0), "{err}");
-    assert!(err.contains("requires --aligner wfmash"), "{err}");
+    assert!(err.contains("FastGA aligns all pairs in one run"), "{err}");
 }
 
 /// Runs `impg align --format joblist` on 11 haplotypes of 2 contigs each.
@@ -200,10 +200,7 @@ fn graph_fastga_rejects_subset_sparsify() {
             err.contains("FastGA aligns all pairs in one run"),
             "{extra:?}: {err}"
         );
-        assert!(
-            !err.contains("Running fastga alignment"),
-            "{extra:?}: {err}"
-        );
+        assert!(!err.contains("by fastga:"), "{extra:?}: {err}");
         assert!(gfa.is_empty(), "{extra:?}: GFA written");
     }
     let dir = tempfile::tempdir().unwrap();
@@ -219,12 +216,11 @@ fn graph_fastga_none_all_auto_align_all_pairs() {
         let dir = tempfile::tempdir().unwrap();
         let (code, err, gfa) = graph_seqwish(dir.path(), &["--sparsify", sparsify]);
         assert_eq!(code, Some(0), "{sparsify}: {err}");
-        assert_eq!(
-            err.matches("Running fastga alignment").count(),
-            1,
+        assert_eq!(err.matches("by fastga:").count(), 1, "{sparsify}: {err}");
+        assert!(
+            err.contains("none selected 55 of 55 sequence pairs"),
             "{sparsify}: {err}"
         );
-        assert!(!err.contains("Sparsification:"), "{sparsify}: {err}");
         let paths = gfa.lines().filter(|l| l.starts_with("P\t")).count();
         assert_eq!(paths, 11, "{sparsify}: {paths} paths");
     }
@@ -239,6 +235,6 @@ fn graph_wfmash_sparsify_selects_subset() {
         &["--aligner", "wfmash", "--sparsify", "giant:0.99"],
     );
     assert_eq!(code, Some(0), "{err}");
-    assert!(err.contains("Sparsification: giant"), "{err}");
+    assert!(err.contains("giant:0.99 selected"), "{err}");
     assert_eq!(gfa.lines().filter(|l| l.starts_with("P\t")).count(), 11);
 }

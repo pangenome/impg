@@ -9171,26 +9171,28 @@ fn seqwish_replacement_config(
             config.replacement_scaffold_mass,
         )
     };
-    crate::commands::graph::GraphBuildConfig {
-        num_threads: rayon::current_num_threads().max(1),
+    let mut graph = crate::commands::graph::GraphBuildConfig {
         show_progress: false,
-        min_aln_length: 0,
         min_match_len: seqwish_min,
         adaptive_min_match_len,
-        min_map_length,
-        min_identity: if config.sweepga_no_filter {
-            0.0
-        } else {
-            config.replacement_min_identity
-        },
         input_paf: None,
-        no_filter: config.sweepga_no_filter,
-        num_mappings,
-        scaffold_filter,
-        scaffold_mass,
-        sparsify: sweepga::knn_graph::SparsificationStrategy::None,
         ..crate::commands::graph::GraphBuildConfig::default()
-    }
+    };
+    let aln = &mut graph.aln;
+    aln.num_threads = rayon::current_num_threads().max(1);
+    aln.min_aln_length = 0;
+    aln.min_map_length = min_map_length;
+    aln.min_identity = if config.sweepga_no_filter {
+        0.0
+    } else {
+        config.replacement_min_identity
+    };
+    aln.no_filter = config.sweepga_no_filter;
+    aln.num_mappings = num_mappings;
+    aln.scaffold_filter = scaffold_filter;
+    aln.scaffold_mass = scaffold_mass;
+    aln.sparsify = sweepga::knn_graph::SparsificationStrategy::None;
+    graph
 }
 
 fn replacement_sweepga_kmer_frequency(configured: usize, traversal_count: usize) -> usize {
@@ -9659,32 +9661,40 @@ fn build_sweepga_seqwish_replacement_with_tail_mode(
     } else {
         (true, "many:many".to_string(), "many:many".to_string(), 0)
     };
-    let make_align_config = |aligner: String| sweepga::library_api::SweepgaAlignConfig {
-        num_threads: rayon::current_num_threads().max(1),
-        kmer_frequency,
-        min_aln_length: config.sweepga_min_aln_length,
-        // Normal per-bubble sweepga keeps the historical raw all-vs-all PAF
-        // and lets the shared seqwish tail filter it. Top-flubble mode instead
-        // trusts SweepGA's own replacement-tier filter and disables the
-        // seqwish-tail filter below, avoiding a second filtering pass on large
-        // contained regions.
-        no_filter: align_no_filter,
-        num_mappings: num_mappings.clone(),
-        scaffold_filter: scaffold_filter.clone(),
-        scaffold_mass,
-        sparsify: sweepga::knn_graph::SparsificationStrategy::None,
-        map_pct_identity: if aligner.eq_ignore_ascii_case("wfmash") {
-            config.sweepga_map_pct_identity.clone()
-        } else {
-            None
-        },
-        aligner,
-        ..sweepga::library_api::SweepgaAlignConfig::default()
-    };
+    // The impg defaults with the replacement tier's settings
+    let mut align_config = crate::commands::graph::GraphBuildConfig::default().aln;
+    align_config.num_threads = rayon::current_num_threads().max(1);
+    align_config.kmer_frequency = Some(kmer_frequency);
+    align_config.min_aln_length = config.sweepga_min_aln_length;
+    // Normal per-bubble sweepga keeps the historical raw all-vs-all PAF
+    // and lets the shared seqwish tail filter it. Top-flubble mode instead
+    // trusts SweepGA's own replacement-tier filter and disables the
+    // seqwish-tail filter below, avoiding a second filtering pass on large
+    // contained regions.
+    align_config.no_filter = align_no_filter;
+    align_config.num_mappings = num_mappings;
+    align_config.scaffold_filter = scaffold_filter;
+    align_config.scaffold_mass = scaffold_mass;
+    align_config.sparsify = sweepga::knn_graph::SparsificationStrategy::None;
+    align_config.aligner = config.sweepga_aligner.clone();
+    // Bubble-local wfmash maps at -p70 unless the crush stage sets map-pct-identity
+    align_config.map_pct_identity = config
+        .sweepga_map_pct_identity
+        .clone()
+        .or_else(|| Some(LOCAL_WFMASH_REPLACEMENT_MAP_PCT_IDENTITY.to_string()));
     let mut chunk = String::new();
     if named.len() >= 2 {
-        let align_config = make_align_config(config.sweepga_aligner.clone());
-        let paf_file = run_replacement_alignment(&named, &align_config)?;
+        log::debug!(
+            "crush sweepga: {} replacement alignment, map identity {:?}, filter {} over {} sequence(s)",
+            align_config.aligner,
+            align_config.map_pct_identity,
+            !align_config.no_filter,
+            named.len()
+        );
+        let paf_file =
+            sweepga::library_api::sweepga_align(&named, &align_config).map_err(|err| {
+                io::Error::other(format!("SweepGA replacement alignment failed: {err:#}"))
+            })?;
         std::fs::File::open(paf_file.path())?.read_to_string(&mut chunk)?;
     }
     let mut paf_lines = chunk
@@ -9745,7 +9755,7 @@ fn build_sweepga_seqwish_replacement_with_tail_mode(
         // original per-bubble replacements; running a second seqwish-tail
         // filter here would apply hidden wrapper semantics after SweepGA has
         // already made its documented filtering decision.
-        graph_config.no_filter = true;
+        graph_config.aln.no_filter = true;
     }
     let gfa = crate::syng_graph::build_gfa_from_paf_and_sequences(&seqs, &paf, &graph_config)?;
     let replacement =
@@ -9774,65 +9784,7 @@ fn build_sweepga_seqwish_replacement_with_tail_mode(
     Ok((replacement, evidence))
 }
 
-fn run_replacement_alignment(
-    named: &[(String, &[u8])],
-    align_config: &sweepga::library_api::SweepgaAlignConfig,
-) -> io::Result<tempfile::NamedTempFile> {
-    let wfmash = align_config.aligner.eq_ignore_ascii_case("wfmash");
-    // wfmash replacements keep the raw alignments of wfmash -n (no sweepga filter),
-    // as before the shared pipeline; the seqwish tail filters them
-    let config = sweepga::library_api::SweepgaAlignConfig {
-        no_filter: align_config.no_filter || wfmash,
-        map_pct_identity: if wfmash {
-            local_wfmash_map_pct_identity(align_config)
-        } else {
-            align_config.map_pct_identity.clone()
-        },
-        wfmash_num_mappings: wfmash
-            .then(|| local_wfmash_num_mappings(align_config, named.len()))
-            .transpose()?,
-        temp_dir: align_config.temp_dir.clone(),
-        sparsify: align_config.sparsify.clone(),
-        mash_params: align_config.mash_params.clone(),
-        aligner: align_config.aligner.clone(),
-        num_mappings: align_config.num_mappings.clone(),
-        scaffold_filter: align_config.scaffold_filter.clone(),
-        batch_bytes: align_config.batch_bytes.clone(),
-        ..*align_config
-    };
-    log::debug!(
-        "crush sweepga: {} replacement alignment, wfmash -n {:?}, map identity {:?}, filter {} over {} sequence(s)",
-        config.aligner,
-        config.wfmash_num_mappings,
-        config.map_pct_identity.as_deref(),
-        !config.no_filter,
-        named.len()
-    );
-    sweepga::library_api::sweepga_align(named, &config)
-        .map_err(|err| io::Error::other(format!("SweepGA replacement alignment failed: {err:#}")))
-}
-
 const LOCAL_WFMASH_REPLACEMENT_MAP_PCT_IDENTITY: &str = "70";
-
-fn local_wfmash_map_pct_identity(
-    align_config: &sweepga::library_api::SweepgaAlignConfig,
-) -> Option<String> {
-    align_config
-        .map_pct_identity
-        .clone()
-        .or_else(|| Some(LOCAL_WFMASH_REPLACEMENT_MAP_PCT_IDENTITY.to_string()))
-}
-
-fn local_wfmash_num_mappings(
-    align_config: &sweepga::library_api::SweepgaAlignConfig,
-    sequence_count: usize,
-) -> io::Result<usize> {
-    crate::commands::wfmash_num_mappings(
-        &align_config.num_mappings,
-        align_config.no_filter,
-        sequence_count,
-    )
-}
 
 fn sweepga_backend_min_sequence_len(aligner: &str) -> usize {
     if aligner.eq_ignore_ascii_case("wfmash") {
@@ -13674,10 +13626,10 @@ P\talt\t1+,3+,4+\t*
         let graph_config = seqwish_replacement_config(&config);
         assert_eq!(graph_config.min_match_len, 1);
         assert!(!graph_config.adaptive_min_match_len);
-        assert_eq!(graph_config.min_map_length, 1);
-        assert!((graph_config.min_identity - 0.97).abs() < f64::EPSILON);
-        assert_eq!(graph_config.num_mappings, "1:1");
-        assert_eq!(graph_config.scaffold_filter, "1:1");
+        assert_eq!(graph_config.aln.min_map_length, 1);
+        assert!((graph_config.aln.min_identity - 0.97).abs() < f64::EPSILON);
+        assert_eq!(graph_config.aln.num_mappings, "1:1");
+        assert_eq!(graph_config.aln.scaffold_filter, "1:1");
 
         config.replacement_min_map_length = 500;
         config.replacement_num_mappings = "1:many".to_string();
@@ -13685,9 +13637,9 @@ P\talt\t1+,3+,4+\t*
         let graph_config = seqwish_replacement_config(&config);
         assert_eq!(graph_config.min_match_len, 1);
         assert!(!graph_config.adaptive_min_match_len);
-        assert_eq!(graph_config.min_map_length, 500);
-        assert_eq!(graph_config.num_mappings, "1:many");
-        assert_eq!(graph_config.scaffold_filter, "many:many");
+        assert_eq!(graph_config.aln.min_map_length, 500);
+        assert_eq!(graph_config.aln.num_mappings, "1:many");
+        assert_eq!(graph_config.aln.scaffold_filter, "many:many");
     }
 
     #[test]
@@ -14077,18 +14029,14 @@ P\talt\t1+,3+,4+\t*
         }
         let mut paf = paf_lines.join("\n");
         paf.push('\n');
-        let graph_config = crate::commands::graph::GraphBuildConfig {
-            no_filter: false,
-            num_mappings: "many:many".to_string(),
-            scaffold_filter: "many:many".to_string(),
-            scaffold_mass: 0,
-            min_map_length: 1,
-            min_identity: 0.0,
+        let mut graph_config = crate::commands::graph::GraphBuildConfig {
             min_match_len: 1,
             adaptive_min_match_len: false,
             show_progress: false,
             ..crate::commands::graph::GraphBuildConfig::default()
         };
+        graph_config.aln.scaffold_mass = 0;
+        graph_config.aln.min_map_length = 1;
         let gfa = crate::syng_graph::build_gfa_from_paf_and_sequences(&seqs, &paf, &graph_config)
             .expect("compound seqwish induction should build");
         let observed = path_sequences(&gfa)
@@ -14123,7 +14071,7 @@ P\talt\t1+,3+,4+\t*
         };
         let graph_config = seqwish_replacement_config(&config);
         assert_eq!(graph_config.min_match_len, 311);
-        assert_eq!(graph_config.min_map_length, 311);
+        assert_eq!(graph_config.aln.min_map_length, 311);
         assert!(graph_config.adaptive_min_match_len);
     }
 
@@ -14137,7 +14085,7 @@ P\talt\t1+,3+,4+\t*
         };
         let graph_config = seqwish_replacement_config(&config);
         assert_eq!(graph_config.min_match_len, 63);
-        assert_eq!(graph_config.min_map_length, 63);
+        assert_eq!(graph_config.aln.min_map_length, 63);
         assert!(!graph_config.adaptive_min_match_len);
 
         let config = ResolutionConfig {
@@ -14147,7 +14095,7 @@ P\talt\t1+,3+,4+\t*
         };
         let graph_config = seqwish_replacement_config(&config);
         assert_eq!(graph_config.min_match_len, 1);
-        assert_eq!(graph_config.min_map_length, 1);
+        assert_eq!(graph_config.aln.min_map_length, 1);
         assert!(!graph_config.adaptive_min_match_len);
     }
 
@@ -14170,10 +14118,10 @@ P\talt\t1+,3+,4+\t*
         };
         let graph_config = seqwish_replacement_config(&config);
         assert_eq!(graph_config.min_match_len, 1);
-        assert_eq!(graph_config.min_map_length, 1);
+        assert_eq!(graph_config.aln.min_map_length, 1);
         assert!(!graph_config.adaptive_min_match_len);
-        assert!(graph_config.min_identity.abs() < f64::EPSILON);
-        assert!(graph_config.no_filter);
+        assert!(graph_config.aln.min_identity.abs() < f64::EPSILON);
+        assert!(graph_config.aln.no_filter);
     }
 
     #[test]
@@ -14183,7 +14131,7 @@ P\talt\t1+,3+,4+\t*
         let config = ResolutionConfig::default();
         assert_eq!(config.replacement_scaffold_mass, 0);
         let graph_config = seqwish_replacement_config(&config);
-        assert_eq!(graph_config.scaffold_mass, 0);
+        assert_eq!(graph_config.aln.scaffold_mass, 0);
     }
 
     #[test]
@@ -14193,7 +14141,7 @@ P\talt\t1+,3+,4+\t*
             ..ResolutionConfig::default()
         };
         let graph_config = seqwish_replacement_config(&config);
-        assert_eq!(graph_config.scaffold_mass, 500);
+        assert_eq!(graph_config.aln.scaffold_mass, 500);
     }
 
     #[test]
@@ -14212,45 +14160,6 @@ P\talt\t1+,3+,4+\t*
         config.sweepga_kmer_frequency = 0;
         config.sweepga_no_filter = false;
         assert_eq!(resolve_replacement_kmer_frequency(&config, 312), 3_120);
-    }
-
-    #[test]
-    fn local_wfmash_no_filter_raises_raw_mapping_multiplicity() {
-        let mut align_config = sweepga::library_api::SweepgaAlignConfig {
-            aligner: "wfmash".to_string(),
-            no_filter: true,
-            num_mappings: "1:1".to_string(),
-            ..sweepga::library_api::SweepgaAlignConfig::default()
-        };
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 45);
-
-        align_config.no_filter = false;
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 1);
-
-        align_config.num_mappings = "many:many".to_string();
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 45);
-
-        align_config.num_mappings = "3:7".to_string();
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 7);
-    }
-
-    #[test]
-    fn local_wfmash_replacement_uses_explicit_local_identity_default() {
-        let mut align_config = sweepga::library_api::SweepgaAlignConfig {
-            aligner: "wfmash".to_string(),
-            map_pct_identity: None,
-            ..sweepga::library_api::SweepgaAlignConfig::default()
-        };
-        assert_eq!(
-            local_wfmash_map_pct_identity(&align_config).as_deref(),
-            Some(LOCAL_WFMASH_REPLACEMENT_MAP_PCT_IDENTITY)
-        );
-
-        align_config.map_pct_identity = Some("90".to_string());
-        assert_eq!(
-            local_wfmash_map_pct_identity(&align_config).as_deref(),
-            Some("90")
-        );
     }
 
     #[test]

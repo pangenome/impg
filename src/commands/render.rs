@@ -327,7 +327,7 @@ fn build_local_graph(
 ) -> io::Result<()> {
     let fasta_files = vec![fasta.to_string_lossy().to_string()];
     let mut config = render.local_graph.clone();
-    config.num_threads = render.threads.max(1);
+    config.aln.num_threads = render.threads.max(1);
     config.show_progress = false;
 
     let text = match engine {
