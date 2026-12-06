@@ -395,18 +395,18 @@ fn c4_fragment_seqwish_regressions_induce_shared_graphs() {
             fixture.name
         );
 
-        let config = impg::commands::graph::GraphBuildConfig {
-            num_threads: 1,
+        let mut config = impg::commands::graph::GraphBuildConfig {
             min_match_len: 1,
             adaptive_min_match_len: false,
-            min_map_length: 0,
-            no_filter: true,
-            num_mappings: "many:many".to_string(),
-            scaffold_filter: "many:many".to_string(),
-            scaffold_mass: 0,
             show_progress: false,
             ..impg::commands::graph::GraphBuildConfig::default()
         };
+        config.aln.num_threads = 1;
+        config.aln.min_map_length = 0;
+        config.aln.no_filter = true;
+        config.aln.num_mappings = "many:many".to_string();
+        config.aln.scaffold_filter = "many:many".to_string();
+        config.aln.scaffold_mass = 0;
         let gfa = impg::syng_graph::build_gfa_from_paf_and_sequences(&seqs, &paf, &config)
             .unwrap_or_else(|err| panic!("{}: seqwish induction failed: {err}", fixture.name));
         assert_gfa_paths_spell_fasta(&gfa, &seqs, fixture.name);

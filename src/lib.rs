@@ -1015,11 +1015,11 @@ pub fn apply_graph_transforms(mut gfa: String, engine_opts: &EngineOpts) -> std:
             sweepga::pansn::PanSnLevel::Haplotype,
         );
         let smooth_config = smooth::SmoothConfig {
-            num_threads: engine_opts.pipeline.num_threads,
+            num_threads: engine_opts.pipeline.aln.num_threads,
             target_poa_lengths: config.target_poa_lengths.clone(),
             max_node_length: config.max_node_length,
             poa_padding_fraction: config.poa_padding_fraction,
-            temp_dir: engine_opts.pipeline.temp_dir.clone(),
+            temp_dir: engine_opts.pipeline.aln.temp_dir.clone(),
             pre_sorted: false,
             block_source: config.block_source,
             flubble_reference_names: config.flubble_reference_names.clone(),
@@ -1034,13 +1034,14 @@ pub fn apply_graph_transforms(mut gfa: String, engine_opts: &EngineOpts) -> std:
         );
         // gfaffix normalize after smoothing (matches pggb's post-smooth step;
         // sort is left for the optional graph_sort_pipeline below).
-        gfa = graph::run_gfaffix(&smoothed, engine_opts.pipeline.num_threads)?;
+        gfa = graph::run_gfaffix(&smoothed, engine_opts.pipeline.aln.num_threads)?;
     }
 
     if let Some(pipeline) = &engine_opts.graph_sort_pipeline {
         let t0 = std::time::Instant::now();
         let gfa = graph::normalize_self_loop_runs(gfa)?;
-        let sorted = graph::sort_gfa_pipeline(&gfa, pipeline, engine_opts.pipeline.num_threads)?;
+        let sorted =
+            graph::sort_gfa_pipeline(&gfa, pipeline, engine_opts.pipeline.aln.num_threads)?;
         log::info!(
             "gfasort: pipeline '{}' sorted graph in {:.3}s",
             pipeline,
@@ -1088,7 +1089,7 @@ fn dispatch_gfa_engine_inner(
     engine_opts: &EngineOpts,
 ) -> std::io::Result<String> {
     let skip_normalize = engine_opts.partition_size.is_some();
-    let num_threads = engine_opts.pipeline.num_threads;
+    let num_threads = engine_opts.pipeline.aln.num_threads;
     let clipped_query_intervals;
     let query_intervals = if let Some(clip) = engine_opts.pipeline.terminal_n_clip {
         let before_bp = interval_bp(query_intervals);
@@ -1280,7 +1281,7 @@ pub fn partitioned_gfa_pipeline(
     // keeping all inner threads busy across partitions.
     use rayon::prelude::*;
     use std::sync::Arc;
-    let total_threads = engine_opts.pipeline.num_threads.max(1);
+    let total_threads = engine_opts.pipeline.aln.num_threads.max(1);
     let outer_threads = 4.min(total_threads);
     let inner_threads = total_threads;
     // 16 MB stack: default rayon stack (~2 MB on Linux) is too small for
@@ -1352,7 +1353,7 @@ pub fn partitioned_gfa_pipeline(
 
     // 3. Single final gfaffix normalization + sort
     info!("[partitioned] Running final gfaffix normalization");
-    let final_gfa = graph::normalize_and_sort(laced, engine_opts.pipeline.num_threads)?;
+    let final_gfa = graph::normalize_and_sort(laced, engine_opts.pipeline.aln.num_threads)?;
     apply_graph_transforms(final_gfa, engine_opts)
 }
 
@@ -1366,6 +1367,13 @@ mod tests {
         std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
     fn lock_syng() -> std::sync::MutexGuard<'static, ()> {
         SYNG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The default alignment settings, one thread.
+    fn test_aln_config() -> sweepga::library_api::SweepgaAlignConfig {
+        commands::align::AlnOpts::default()
+            .sweepga_config(1, None)
+            .unwrap()
     }
 
     fn make_test_sequence(len: usize, seed: u8) -> Vec<u8> {
@@ -1386,7 +1394,7 @@ mod tests {
             syng_params: None,
             syng_gfa_frequency_mask: commands::syng2gfa::SyngGfaFrequencyMask::disabled(),
             pipeline: commands::graph::GraphBuildConfig {
-                num_threads: 1,
+                aln: test_aln_config(),
                 show_progress: false,
                 ..commands::graph::GraphBuildConfig::default()
             },
@@ -1845,7 +1853,7 @@ P\tHG002#1#chr6:20-25(+)\tstart+,a+,end+\t*
             syng_params: None,
             syng_gfa_frequency_mask: commands::syng2gfa::SyngGfaFrequencyMask::disabled(),
             pipeline: commands::graph::GraphBuildConfig {
-                num_threads: 1,
+                aln: test_aln_config(),
                 show_progress: false,
                 terminal_n_clip,
                 ..commands::graph::GraphBuildConfig::default()
@@ -1945,7 +1953,7 @@ P\tHG002#1#chr6:20-25(+)\tstart+,a+,end+\t*
             }),
             syng_gfa_frequency_mask: commands::syng2gfa::SyngGfaFrequencyMask::disabled(),
             pipeline: commands::graph::GraphBuildConfig {
-                num_threads: 1,
+                aln: test_aln_config(),
                 show_progress: false,
                 ..commands::graph::GraphBuildConfig::default()
             },

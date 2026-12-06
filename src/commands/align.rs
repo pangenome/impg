@@ -15,12 +15,84 @@ use sweepga::align_pipeline::AlignFormat;
 pub use sweepga::knn_graph::SparsificationStrategy;
 use sweepga::library_api::SweepgaAlignConfig;
 
+/// Alignment options of every impg command that aligns: sweepga's `AlnArgs`
+/// plus `--min-map-length`, a post-alignment drop threshold.
+/// [`AlnOpts::sweepga_config`] is the one place they become alignment
+/// settings, so `align`, `graph`, `query`/`partition -o gfa` and the library
+/// defaults ([`AlnOpts::default`]) cannot disagree.
+#[derive(clap::Parser, Debug, Clone)]
+// impg keeps many:many (sweepga's own default is 1:many) and runs wfmash at -p90
+#[command(mut_arg("num_mappings", |a| a.default_value("many:many").help(
+    "n:m-best mappings kept in query:target dimensions. 1:1 (orthogonal), use ∞/many for \
+     unbounded. Default many:many: no mapping-axis filter before scaffolding"
+)))]
+#[command(mut_arg("map_pct_identity", |a| a.default_value("90")))]
+pub struct AlnOpts {
+    #[clap(flatten)]
+    pub sw: sweepga::AlnArgs,
+
+    /// Drop mappings shorter than this before plane-sweep / scaffold filtering. Accepts k/m/g suffixes.
+    #[clap(long = "min-map-length", value_parser = |s: &str| sweepga::parse_metric_number(s.trim()),
+           default_value = "0", help_heading = "Basic filtering")]
+    pub min_map_length: u64,
+}
+
+impl Default for AlnOpts {
+    /// The CLI defaults.
+    fn default() -> Self {
+        <Self as clap::Parser>::parse_from(["impg"])
+    }
+}
+
+impl AlnOpts {
+    /// The alignment settings of these options, after rejecting options the
+    /// selected aligner ignores. FastGA's k-mer frequency and wfmash -n are
+    /// resolved by sweepga's pipeline from the input sequences.
+    pub fn sweepga_config(
+        &self,
+        num_threads: usize,
+        temp_dir: Option<String>,
+    ) -> io::Result<SweepgaAlignConfig> {
+        let sw = &self.sw;
+        let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        if sw.aligner == "wfmash" && sw.frequency.is_some() {
+            return Err(invalid(
+                "--fastga-frequency is only supported with --aligner fastga; wfmash uses its own frequency estimation".into(),
+            ));
+        }
+        Ok(SweepgaAlignConfig {
+            num_threads,
+            kmer_frequency: sw.frequency,
+            kmer_frequency_multiplier: sw.fastga_frequency_multiplier,
+            min_aln_length: sw.block_length.unwrap_or(0),
+            no_filter: sw.no_filter,
+            num_mappings: sw.num_mappings.clone(),
+            scaffold_jump: sw.scaffold_jump,
+            scaffold_mass: sw.scaffold_mass,
+            scaffold_filter: sw.scaffold_filter.clone(),
+            overlap: sw.overlap,
+            // "90" is 0.9; ANI presets need alignments
+            min_identity: sweepga::parse_identity_value(&sw.min_identity, None)
+                .map_err(|e| invalid(format!("--min-aln-identity: {e}")))?,
+            scaffold_dist: sw.scaffold_dist,
+            min_map_length: self.min_map_length,
+            temp_dir,
+            sparsify: resolve_sparsify(&sw.aligner, &sw.sparsify)?,
+            mash_params: sweepga::knn_graph::MashParams {
+                kmer_size: sw.mash_kmer_size,
+                sketch_size: sw.mash_sketch_size,
+            },
+            aligner: sw.aligner.clone(),
+            map_pct_identity: sw.map_pct_identity.clone(),
+            batch_bytes: sw.batch_bytes.clone(),
+        })
+    }
+}
+
 /// Configuration for alignment command
 pub struct AlignConfig {
     /// Aligner, pair selection and filter settings, passed to sweepga unchanged.
     pub sweepga: SweepgaAlignConfig,
-    pub frequency_multiplier: usize,
-    pub frequency: Option<usize>,
     pub output_format: AlignOutputFormat,
     pub show_progress: bool,
 }
@@ -275,9 +347,11 @@ fn write_fastga_joblist<W: Write>(
     );
     let freq_arg = format!(
         "-f{}",
-        config
-            .frequency
-            .unwrap_or((haplotypes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY))
+        sweepga::pansn::fastga_frequency(
+            config.sweepga.kmer_frequency,
+            config.sweepga.kmer_frequency_multiplier,
+            haplotypes
+        )
     );
 
     let mut count = 0usize;
@@ -348,7 +422,7 @@ fn total_unique_pairs(n: usize) -> usize {
 pub fn run_align(
     fasta_files: Vec<String>,
     output_dir: &str,
-    mut config: AlignConfig,
+    config: AlignConfig,
 ) -> io::Result<()> {
     if fasta_files.is_empty() {
         return Err(io::Error::new(
@@ -363,23 +437,16 @@ pub fn run_align(
         .map(|f| std::path::absolute(f).map(|p| p.to_string_lossy().into_owned()))
         .collect::<io::Result<Vec<_>>>()?;
 
-    config.sweepga.sparsify = resolve_sparsify(&config.sweepga.aligner, &config.sweepga.sparsify)?;
     std::fs::create_dir_all(output_dir)?;
 
     let format = match config.output_format {
         AlignOutputFormat::JobList => return write_joblist(&fasta_files, output_dir, &config),
         AlignOutputFormat::Alignments(format) => format,
     };
-    let (_, num_genomes) = crate::commands::count_sequences_and_genomes(&fasta_files)?;
-    config.sweepga.kmer_frequency = config
-        .frequency
-        .unwrap_or((num_genomes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY));
     let output = Path::new(output_dir).join(format!("alignments.{format}"));
     info!(
-        "[align] {} genomes in {} file(s), k-mer frequency {}, writing {}",
-        num_genomes,
+        "[align] {} file(s), writing {}",
         fasta_files.len(),
-        config.sweepga.kmer_frequency,
         output.display()
     );
     let paths: Vec<std::path::PathBuf> = fasta_files.iter().map(std::path::PathBuf::from).collect();

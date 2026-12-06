@@ -2002,6 +2002,7 @@ fn setup_temp_dir(temp_dir: &str) -> io::Result<()> {
     Ok(())
 }
 
+use impg::commands::align::AlnOpts;
 use impg::commands::syng2gfa::{SyngGfaFrequencyMask, SyngGfaMode};
 use impg::graph_pipeline::{GraphPipelineSpec, GraphPipelineStage};
 use impg::{EngineOpts, GfaEngine};
@@ -2035,28 +2036,6 @@ struct CommonOpts {
     /// across runs and thread counts (slower: +21% sort time on yeast chrV)
     #[clap(long, action)]
     deterministic: bool,
-}
-
-/// Alignment options shared by all impg commands that run alignments.
-///
-/// Flattens sweepga's `AlnArgs` and adds one impg-specific filtering
-/// knob, `--min-map-length`, which is a post-alignment drop threshold,
-/// so it lives here rather than in sweepga. Field reads use `aln.sw.<field>`
-/// to avoid collisions with impg-internal configs mirror these names.
-#[derive(Parser, Debug, Clone)]
-// impg keeps many:many; sweepga's own default is 1:many.
-#[command(mut_arg("num_mappings", |a| a.default_value("many:many").help(
-    "n:m-best mappings kept in query:target dimensions. 1:1 (orthogonal), use ∞/many for \
-     unbounded. Default many:many: no mapping-axis filter before scaffolding"
-)))]
-struct AlnOpts {
-    #[clap(flatten)]
-    sw: sweepga::AlnArgs,
-
-    /// Drop mappings shorter than this before plane-sweep / scaffold filtering. Accepts k/m/g suffixes.
-    #[clap(long = "min-map-length", value_parser = parse_size, default_value = "0",
-           help_heading = "Basic filtering")]
-    min_map_length: u64,
 }
 
 /// Seqwish graph induction options shared by the `graph`, `query`, and `partition` commands.
@@ -3955,7 +3934,6 @@ impl EngineCliOpts {
         let mut parsed = self.parse_engine()?;
         let engine = parsed.engine;
         self.validate_engine_params(engine)?;
-        validate_aligner_args(&self.aln.sw)?;
         let crush_has_stage_scoring = engine_raw_has_crush_scoring_param(&self.engine_raw);
         if let Some(config) = parsed.crush_config.as_mut() {
             if let (false, Some(scoring)) = (crush_has_stage_scoring, &self.poa_scoring) {
@@ -3963,24 +3941,15 @@ impl EngineCliOpts {
             }
         }
 
-        let sparsify =
-            impg::commands::align::resolve_sparsify(&self.aln.sw.aligner, &self.aln.sw.sparsify)?;
-        let mash_params = sweepga::knn_graph::MashParams {
-            kmer_size: self.aln.sw.mash_kmer_size,
-            sketch_size: self.aln.sw.mash_sketch_size,
-        };
-        let temp_dir = resolve_temp_dir(self.aln.sw.tempdir.clone())?;
-        setup_temp_dir(&temp_dir)?;
+        if let Some(dir) = &self.debug_dir {
+            std::fs::create_dir_all(dir)?;
+        }
         build_engine_opts(
             engine,
-            num_threads,
-            &self.aln,
-            sparsify,
-            mash_params,
+            aln_config(&self.aln, num_threads)?,
             &self.seqwish,
             &self.smooth,
             self.debug_dir.clone(),
-            Some(temp_dir),
             parsed.partition_size,
             parsed.syng_gfa_mode,
             parsed.syng_params,
@@ -9138,12 +9107,19 @@ fn run() -> io::Result<()> {
             common,
         } => {
             initialize_threads_and_log(&common);
-            let parsed_gfa_engine = engine_cli.parse_engine()?;
-            let parsed_engine = parsed_gfa_engine.engine;
-            let parsed_partition_size = parsed_gfa_engine.partition_size;
-            engine_cli.validate_engine_params(parsed_engine)?;
-            let temp_dir = resolve_temp_dir(engine_cli.aln.sw.tempdir.clone())?;
-            setup_temp_dir(&temp_dir)?;
+            let parsed_engine = engine_cli.parse_engine()?.engine;
+            // Same EngineOpts as query/partition, so pipeline stages run
+            let engine_opts = engine_cli.build(common.threads.get())?;
+            let graph_config = graph::GraphBuildConfig {
+                show_progress: common.verbose > 0,
+                input_paf: paf_file,
+                ..engine_opts.pipeline.clone()
+            };
+            let temp_dir = graph_config
+                .aln
+                .temp_dir
+                .clone()
+                .expect("aln_config sets the temp directory");
 
             let fasta_files = fasta_input.resolve_sequence_files()?;
             if fasta_files.is_empty() {
@@ -9162,55 +9138,27 @@ fn run() -> io::Result<()> {
                 Some(fasta) => vec![fasta.path().to_string_lossy().into_owned()],
                 None => fasta_files,
             };
-
-            validate_aligner_args(&engine_cli.aln.sw)?;
-
             let poa_scoring = engine_cli.parse_poa_scoring()?;
 
-            let show_progress = common.verbose > 0;
-            let num_threads = common.threads.get();
-
-            if let Some(ps) = parsed_partition_size {
+            if let Some(ps) = engine_opts.partition_size {
                 // Partitioned mode: align → IMPG → partition → per-partition engine → lace → gfaffix
                 let merge_distance = require_merge_distance("graph", merge_distance, no_merge)?;
-                let engine_opts = engine_cli.build(num_threads)?;
-                let graph_config = build_graph_config(
-                    &engine_cli,
-                    paf_file,
-                    &temp_dir,
-                    num_threads,
-                    show_progress,
-                    engine_cli.debug_dir.clone(),
-                )?;
-
-                let scoring = Some(poa_scoring);
                 graph::run_graph_build_partitioned(
                     fasta_files,
                     &output,
                     &graph_config,
                     &engine_opts,
-                    scoring,
+                    Some(poa_scoring),
                     ps,
                     merge_distance,
                 )?;
             } else {
-                // Same EngineOpts as query/partition, so pipeline stages run
-                let engine_opts = engine_cli.build(num_threads)?;
                 if engine_opts.pipeline.terminal_n_clip.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "cut-n= clips query intervals: use a window (ENGINE:WINDOW) or impg query/partition -o gfa",
                     ));
                 }
-                let graph_config = build_graph_config(
-                    &engine_cli,
-                    paf_file,
-                    &temp_dir,
-                    num_threads,
-                    show_progress,
-                    engine_cli.debug_dir.clone(),
-                )?;
-
                 let gfa = match parsed_engine {
                     GfaEngine::Poa => {
                         graph::run_graph_build_poa(&fasta_files, poa_scoring, &graph_config)?
@@ -9620,9 +9568,11 @@ fn run() -> io::Result<()> {
             let (render_engine, syng_gfa_mode) = parse_render_engine_spec(&engine)?;
             // Local graphs use impg graph's CLI defaults
             let defaults = EngineCliOpts::parse_from(["impg"]);
-            let mut local_graph =
-                build_graph_config(&defaults, None, ".", common.threads.get(), false, None)?;
-            local_graph.temp_dir = None;
+            let mut local_graph = graph::GraphBuildConfig {
+                show_progress: false,
+                ..graph::GraphBuildConfig::default()
+            };
+            local_graph.aln.num_threads = common.threads.get();
             let config = render::RenderConfig {
                 syng_prefix: &syng_prefix,
                 target_range: &target_range,
@@ -9661,12 +9611,7 @@ fn run() -> io::Result<()> {
                 return Ok(());
             }
 
-            let sparsify =
-                impg::commands::align::resolve_sparsify(&aln.sw.aligner, &aln.sw.sparsify)?;
-
-            let temp_dir = resolve_temp_dir(aln.sw.tempdir.clone())?;
-            setup_temp_dir(&temp_dir)?;
-
+            let sweepga = aln_config(&aln, common.threads.get())?;
             let fasta_files = fasta_input.resolve_sequence_files()?;
             if fasta_files.is_empty() {
                 return Err(io::Error::new(
@@ -9674,8 +9619,6 @@ fn run() -> io::Result<()> {
                     "No sequence files specified. Use --sequence-files or --sequence-list",
                 ));
             }
-
-            validate_aligner_args(&aln.sw)?;
 
             let output_format = match format.to_lowercase().as_str() {
                 "joblist" | "jobs" => impg::commands::align::AlignOutputFormat::JobList,
@@ -9686,40 +9629,8 @@ fn run() -> io::Result<()> {
                 ),
             };
 
-            // Same parsing as impg graph: "90" is 0.9; ANI presets need alignments
-            let min_identity = sweepga::parse_identity_value(&aln.sw.min_identity, None)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
             let config = impg::commands::align::AlignConfig {
-                sweepga: sweepga::library_api::SweepgaAlignConfig {
-                    num_threads: common.threads.get(),
-                    min_aln_length: aln.sw.block_length.unwrap_or(0),
-                    no_filter: aln.sw.no_filter,
-                    num_mappings: aln.sw.num_mappings.clone(),
-                    scaffold_jump: aln.sw.scaffold_jump,
-                    scaffold_mass: aln.sw.scaffold_mass,
-                    scaffold_filter: aln.sw.scaffold_filter.clone(),
-                    overlap: aln.sw.overlap,
-                    min_identity,
-                    scaffold_dist: aln.sw.scaffold_dist,
-                    min_map_length: aln.min_map_length,
-                    temp_dir: Some(temp_dir),
-                    sparsify,
-                    mash_params: sweepga::knn_graph::MashParams {
-                        kmer_size: aln.sw.mash_kmer_size,
-                        sketch_size: aln.sw.mash_sketch_size,
-                    },
-                    aligner: aln.sw.aligner.clone(),
-                    map_pct_identity: aln
-                        .sw
-                        .map_pct_identity
-                        .clone()
-                        .or_else(|| Some("90".to_string())),
-                    batch_bytes: aln.sw.batch_bytes.clone(),
-                    ..Default::default()
-                },
-                frequency_multiplier: aln.sw.fastga_frequency_multiplier,
-                frequency: aln.sw.frequency,
+                sweepga,
                 output_format,
                 show_progress: common.verbose > 0,
             };
@@ -10622,95 +10533,22 @@ fn run() -> io::Result<()> {
 /// impg::graph::POA_SCORING_DEFAULT as a flag value
 const POA_SCORING_DEFAULT: &str = "5,4,6,2,24,1";
 
-/// Reject aligner options that the selected aligner ignores.
-/// One check for graph, align, query and partition.
-fn validate_aligner_args(sw: &sweepga::AlnArgs) -> io::Result<()> {
-    if matches!(sw.sparsify, SparsificationStrategy::WfmashDensity(_)) && sw.aligner != "wfmash" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Wfmash density sparsification ({}) requires --aligner wfmash, but '{}' was specified",
-                sw.sparsify, sw.aligner
-            ),
-        ));
-    }
-    if sw.aligner == "wfmash" && sw.frequency.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--fastga-frequency is only supported with --aligner fastga; wfmash uses its own frequency estimation",
-        ));
-    }
-    impg::commands::align::resolve_sparsify(&sw.aligner, &sw.sparsify)?;
-    Ok(())
-}
-
-fn build_graph_config(
-    engine_cli: &EngineCliOpts,
-    paf_file: Option<String>,
-    temp_dir: &str,
+/// The alignment settings of `aln`, with its temp directory resolved and set up.
+fn aln_config(
+    aln: &AlnOpts,
     num_threads: usize,
-    show_progress: bool,
-    debug_dir: Option<String>,
-) -> io::Result<graph::GraphBuildConfig> {
-    if let Some(dir) = &debug_dir {
-        std::fs::create_dir_all(dir)?;
-    }
-    Ok(graph::GraphBuildConfig {
-        num_threads,
-        frequency_multiplier: engine_cli.aln.sw.fastga_frequency_multiplier,
-        frequency: engine_cli.aln.sw.frequency,
-        min_aln_length: engine_cli.aln.sw.block_length.unwrap_or(0),
-        repeat_max: engine_cli.seqwish.repeat_max,
-        min_repeat_dist: engine_cli.seqwish.min_repeat_dist,
-        min_match_len: engine_cli.seqwish.min_match_len,
-        adaptive_min_match_len: false,
-        sparse_factor: engine_cli.seqwish.sparse_factor,
-        transclose_batch: engine_cli.seqwish.transclose_batch,
-        disk_backed: engine_cli.seqwish.disk_backed,
-        show_progress,
-        temp_dir: Some(temp_dir.to_string()),
-        input_paf: paf_file,
-        aligner: engine_cli.aln.sw.aligner.clone(),
-        no_filter: engine_cli.aln.sw.no_filter,
-        num_mappings: engine_cli.aln.sw.num_mappings.clone(),
-        scaffold_jump: engine_cli.aln.sw.scaffold_jump,
-        scaffold_mass: engine_cli.aln.sw.scaffold_mass,
-        scaffold_filter: engine_cli.aln.sw.scaffold_filter.clone(),
-        overlap: engine_cli.aln.sw.overlap,
-        min_identity: sweepga::parse_identity_value(&engine_cli.aln.sw.min_identity, None)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
-        scaffold_dist: engine_cli.aln.sw.scaffold_dist,
-        min_map_length: engine_cli.aln.min_map_length,
-        debug_dir,
-        sparsify: impg::commands::align::resolve_sparsify(
-            &engine_cli.aln.sw.aligner,
-            &engine_cli.aln.sw.sparsify,
-        )?,
-        mash_params: sweepga::knn_graph::MashParams {
-            kmer_size: engine_cli.aln.sw.mash_kmer_size,
-            sketch_size: engine_cli.aln.sw.mash_sketch_size,
-        },
-        batch_bytes: engine_cli.aln.sw.batch_bytes.clone(),
-        map_pct_identity: engine_cli
-            .aln
-            .sw
-            .map_pct_identity
-            .clone()
-            .or_else(|| Some("90".to_string())),
-        terminal_n_clip: None,
-    })
+) -> io::Result<sweepga::library_api::SweepgaAlignConfig> {
+    let temp_dir = resolve_temp_dir(aln.sw.tempdir.clone())?;
+    setup_temp_dir(&temp_dir)?;
+    aln.sweepga_config(num_threads, Some(temp_dir))
 }
 
 fn build_engine_opts(
     engine: GfaEngine,
-    num_threads: usize,
-    aln: &AlnOpts,
-    sparsify: SparsificationStrategy,
-    mash_params: sweepga::knn_graph::MashParams,
+    aln: sweepga::library_api::SweepgaAlignConfig,
     seqwish: &SeqwishOpts,
     smooth: &SmoothOpts,
     debug_dir: Option<String>,
-    temp_dir: Option<String>,
     partition_size: Option<usize>,
     syng_gfa_mode: Option<SyngGfaMode>,
     syng_params: Option<impg::syng::SyncmerParams>,
@@ -10721,41 +10559,19 @@ fn build_engine_opts(
     graph_sort_pipeline: Option<String>,
 ) -> io::Result<EngineOpts> {
     let pipeline = graph::GraphBuildConfig {
-        num_threads,
-        no_filter: aln.sw.no_filter,
-        debug_dir,
-        sparsify,
-        mash_params,
-        aligner: aln.sw.aligner.clone(),
-        map_pct_identity: aln
-            .sw
-            .map_pct_identity
-            .clone()
-            .or_else(|| Some("90".to_string())),
-        num_mappings: aln.sw.num_mappings.clone(),
-        scaffold_jump: aln.sw.scaffold_jump,
-        scaffold_mass: aln.sw.scaffold_mass,
-        scaffold_filter: aln.sw.scaffold_filter.clone(),
-        overlap: aln.sw.overlap,
-        min_identity: sweepga::parse_identity_value(&aln.sw.min_identity, None)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
-        scaffold_dist: aln.sw.scaffold_dist,
-        min_map_length: aln.min_map_length,
-        min_aln_length: aln.sw.block_length.unwrap_or(0),
-        frequency: aln.sw.frequency,
-        frequency_multiplier: aln.sw.fastga_frequency_multiplier,
+        aln,
         repeat_max: seqwish.repeat_max,
         min_repeat_dist: seqwish.min_repeat_dist,
         min_match_len: seqwish.min_match_len,
+        adaptive_min_match_len: false,
         sparse_factor: seqwish.sparse_factor,
         transclose_batch: seqwish.transclose_batch,
         disk_backed: seqwish.disk_backed,
-        temp_dir,
-        batch_bytes: aln.sw.batch_bytes.clone(),
-        terminal_n_clip,
         // The partitioned pipeline already logs its own progress
         show_progress: false,
-        ..graph::GraphBuildConfig::default()
+        input_paf: None,
+        debug_dir,
+        terminal_n_clip,
     };
 
     Ok(EngineOpts {
