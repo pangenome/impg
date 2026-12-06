@@ -10,81 +10,26 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Instant;
 
-// Import sweepga for direct alignment execution
-use sweepga::aligner::Aligner;
-
-use sweepga::library_api::create_aligner_adaptive;
-
+use sweepga::align_pipeline::AlignFormat;
 pub use sweepga::knn_graph::SparsificationStrategy;
+use sweepga::library_api::SweepgaAlignConfig;
 
 /// Configuration for alignment command
 pub struct AlignConfig {
-    pub num_threads: usize,
-    pub sparsify: SparsificationStrategy,
-    pub mash_params: sweepga::knn_graph::MashParams,
+    /// Aligner, pair selection and filter settings, passed to sweepga unchanged.
+    pub sweepga: SweepgaAlignConfig,
     pub frequency_multiplier: usize,
     pub frequency: Option<usize>,
-    pub min_aln_length: u64,
     pub output_format: AlignOutputFormat,
     pub show_progress: bool,
-    /// Aligner backend: "wfmash" or "fastga"
-    pub aligner: String,
-    /// Directory for temporary files
-    pub temp_dir: Option<String>,
-    /// Batch alignment: max resource usage per batch (e.g., "2G", "500M")
-    pub batch_bytes: Option<String>,
-    // Sweepga filtering options
-    pub no_filter: bool,
-    pub num_mappings: String,
-    pub scaffold_jump: u64,
-    pub scaffold_mass: u64,
-    pub scaffold_filter: String,
-    pub overlap: f64,
-    pub min_identity: f64,
-    pub scaffold_dist: u64,
-    pub min_map_length: u64,
-    /// wfmash -p value
-    pub map_pct_identity: Option<String>,
-}
-
-impl Default for AlignConfig {
-    fn default() -> Self {
-        AlignConfig {
-            num_threads: 4,
-            sparsify: SparsificationStrategy::Connectivity(0.99),
-            mash_params: sweepga::knn_graph::MashParams::default(),
-            frequency_multiplier: 10,
-            frequency: None,
-            min_aln_length: 0,
-            output_format: AlignOutputFormat::Paf,
-            show_progress: true,
-            aligner: "wfmash".to_string(),
-            temp_dir: None,
-            batch_bytes: None,
-            // Filtering defaults - must match GraphBuildConfig and CLI defaults
-            no_filter: false,
-            num_mappings: "many:many".to_string(),
-            scaffold_jump: 50_000,
-            scaffold_mass: 10_000,
-            scaffold_filter: "many:many".to_string(),
-            overlap: 0.95,
-            min_identity: 0.0,
-            scaffold_dist: 0,
-            min_map_length: 0,
-            map_pct_identity: Some("90".to_string()),
-        }
-    }
 }
 
 /// Output format for alignments
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AlignOutputFormat {
-    /// PAF format (standard)
-    Paf,
-    /// 1aln format (compact, for impg)
-    OneAln,
+    /// PAF, .1aln or TPA, written by sweepga's alignment pipeline
+    Alignments(AlignFormat),
     /// Job list (commands only, for cluster execution)
     JobList,
 }
@@ -121,66 +66,10 @@ pub fn resolve_sparsify(
     }
 }
 
-/// Whether `strategy` selects pairs from Mash distances (and so needs sketches).
-fn needs_sketches(strategy: &SparsificationStrategy) -> bool {
-    !matches!(
-        strategy,
-        SparsificationStrategy::None
-            | SparsificationStrategy::Random(_)
-            | SparsificationStrategy::WfmashDensity(_)
-    )
-}
-
 /// PanSN `SAMPLE#HAPLOTYPE` of a sequence name, or the whole name for non-PanSN names.
 fn haplotype_key(name: &str) -> String {
     sweepga::pansn::extract_pansn_key(name, sweepga::pansn::PanSnLevel::Haplotype)
         .unwrap_or_else(|| name.to_string())
-}
-
-/// Generate alignment pairs from named in-memory sequences.
-///
-/// Thin wrapper over [`sweepga::knn_graph::select_pairs_haplotype_aware`]
-/// (distance-based strategies) and
-/// [`sweepga::knn_graph::select_pairs_haplotype_aware_no_sketch`] (the
-/// `None` / `Random(_)` / `WfmashDensity(_)` strategies) — both group by
-/// PanSN `SAMPLE#HAPLOTYPE` prefix and fall back transparently to
-/// contig-level selection for non-PanSN inputs.
-pub fn generate_pairs_for_sequences(
-    sequences: &[(String, &[u8])],
-    strategy: &SparsificationStrategy,
-    mash_params: &sweepga::knn_graph::MashParams,
-) -> Vec<(usize, usize)> {
-    let n = sequences.len();
-    if n <= 1 {
-        return vec![];
-    }
-    let names: Vec<&str> = sequences.iter().map(|(name, _)| name.as_str()).collect();
-
-    match strategy {
-        SparsificationStrategy::None
-        | SparsificationStrategy::Random(_)
-        | SparsificationStrategy::WfmashDensity(_) => {
-            sweepga::knn_graph::select_pairs_haplotype_aware_no_sketch(
-                &names,
-                strategy,
-                mash_params,
-            )
-        }
-        _ => {
-            let raw_seqs: Vec<Vec<u8>> = sequences.iter().map(|(_, s)| s.to_vec()).collect();
-            let sketches = sweepga::mash::compute_sketches_parallel(
-                &raw_seqs,
-                mash_params.kmer_size,
-                mash_params.sketch_size,
-            );
-            sweepga::knn_graph::select_pairs_haplotype_aware(
-                &names,
-                &sketches,
-                strategy,
-                mash_params.sketch_size,
-            )
-        }
-    }
 }
 
 /// Generate pairs from pre-loaded `SequenceInfo` (with pre-computed sketches),
@@ -289,7 +178,7 @@ fn write_job_list<W: Write>(
     writer: &mut W,
     config: &AlignConfig,
 ) -> io::Result<usize> {
-    match config.aligner.as_str() {
+    match config.sweepga.aligner.as_str() {
         "wfmash" => write_wfmash_joblist(pairs, sequences, output_dir, writer, config),
         _ => write_fastga_joblist(pairs, sequences, output_dir, writer, config),
     }
@@ -363,8 +252,8 @@ fn write_wfmash_joblist<W: Write>(
     let out_dir = std::path::Path::new(output_dir);
     let cfg = sweepga::joblist::WfmashPansnEmitConfig {
         output_dir: out_dir,
-        threads: config.num_threads,
-        block_length: config.min_aln_length,
+        threads: config.sweepga.num_threads,
+        block_length: config.sweepga.min_aln_length,
     };
     sweepga::joblist::write_wfmash_pansn_commands(&jobs, &cfg, writer)
         .map_err(|e| io::Error::other(format!("wfmash joblist emit failed: {e}")))?;
@@ -386,9 +275,9 @@ fn write_fastga_joblist<W: Write>(
     );
     let freq_arg = format!(
         "-f{}",
-        config.frequency.unwrap_or(
-            (haplotypes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY)
-        )
+        config
+            .frequency
+            .unwrap_or((haplotypes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY))
     );
 
     let mut count = 0usize;
@@ -413,7 +302,12 @@ fn write_fastga_joblist<W: Write>(
         writeln!(
             writer,
             "FastGA {} -T{} -l{} {} {} > {}",
-            freq_arg, config.num_threads, config.min_aln_length, file_i, file_j, output_path,
+            freq_arg,
+            config.sweepga.num_threads,
+            config.sweepga.min_aln_length,
+            file_i,
+            file_j,
+            output_path,
         )?;
         count += 1;
     }
@@ -445,315 +339,16 @@ fn collect_file_pairs(
     result
 }
 
-/// Run sweepga alignments for selected pairs and write output.
-///
-/// For each unique file pair, runs FastGA alignment, applies filtering (unless --no-filter),
-/// and writes results to the output directory. For PAF format, produces a combined
-/// output.paf file. For 1aln format, produces individual .1aln files per pair.
-fn run_alignments(
-    pairs: &[(usize, usize)],
-    sequences: &[SequenceInfo],
-    output_dir: &str,
-    config: &AlignConfig,
-) -> io::Result<()> {
-    let start_time = Instant::now();
-
-    // Collect unique FASTA file paths for genome counting
-    let unique_files: Vec<String> = {
-        let mut files: HashSet<String> = HashSet::new();
-        for seq in sequences {
-            files.insert(seq.path.clone());
-        }
-        files.into_iter().collect()
-    };
-
-    // Determine k-mer frequency
-    let (_num_sequences, num_genomes) = crate::commands::count_sequences_and_genomes(&unique_files)?;
-    let kmer_frequency = config
-        .frequency
-        .unwrap_or((num_genomes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY));
-
-    if config.show_progress {
-        info!(
-            "[align] {:.3}s {} genomes, using k-mer frequency {}",
-            start_time.elapsed().as_secs_f64(),
-            num_genomes,
-            kmer_frequency
-        );
-    }
-
-    // Check if pairs are a proper subset (sparsified) vs all-vs-all
-    let total_possible = total_unique_pairs(sequences.len());
-    let is_sparsified = pairs.len() < total_possible;
-
-    // Collect unique file pairs
-    let file_pairs = collect_file_pairs(pairs, sequences);
-
-    // Compute average sequence length for adaptive wfmash parameters
-    let avg_len: Option<u64> = {
-        let mut total_len: u64 = 0;
-        let mut count: u64 = 0;
-        for path in unique_files.iter() {
-            if let Ok(fai) = crate::faidx::open_reader(path) {
-                let n = fai.n_seqs();
-                for i in 0..n {
-                    if let Ok(name) = fai.seq_name(i as i32) {
-                        total_len += fai.fetch_seq_len(&name);
-                        count += 1;
-                    }
-                }
-            }
-        }
-        if count > 0 {
-            Some(total_len / count)
-        } else {
-            None
-        }
-    };
-
-    // Resolve wfmash mapping density from the strategy
-    // Density scales with haplotypes, as in impg graph
-    let wfmash_density =
-        sweepga::orchestrator::resolve_wfmash_density(&config.sparsify, num_genomes);
-
-    // When sparsified and using wfmash, write a pairs TSV so wfmash filters at L1
-    // instead of running unfiltered all-vs-all per file pair.
-    let pairs_file: Option<tempfile::NamedTempFile> = if is_sparsified && config.aligner == "wfmash"
-    {
-        let mut pairs_tsv = tempfile::Builder::new().suffix(".pairs.tsv").tempfile()?;
-        {
-            let mut writer = BufWriter::new(&mut pairs_tsv);
-            writeln!(writer, "# query_name\ttarget_name")?;
-            for &(i, j) in pairs {
-                writeln!(writer, "{}\t{}", sequences[i].name, sequences[j].name)?;
-                writeln!(writer, "{}\t{}", sequences[j].name, sequences[i].name)?;
-            }
-            writer.flush()?;
-        }
-        Some(pairs_tsv)
-    } else {
-        None
-    };
-
-    let pairs_file_path = pairs_file.as_ref().map(|f| f.path().to_path_buf());
-
-    if config.show_progress {
-        info!(
-            "[align] {:.3}s Running {} pairwise alignments ({} unique file pairs{})",
-            start_time.elapsed().as_secs_f64(),
-            pairs.len(),
-            file_pairs.len(),
-            if pairs_file.is_some() {
-                ", using --pairs-file"
-            } else {
-                ""
-            },
-        );
-    }
-
-    // Create aligner with adaptive parameters
-    let aligner: Box<dyn Aligner> = create_aligner_adaptive(
-        &config.aligner,
-        kmer_frequency,
-        config.num_threads,
-        config.min_aln_length,
-        config.map_pct_identity.clone(),
-        config.temp_dir.clone(),
-        None, // segment_length: let sweepga adapt from avg_len
-        avg_len,
-        wfmash_density,
-        None, // num_mappings: use wfmash default
-        pairs_file_path.clone(),
-    )
-    .map_err(io::Error::other)?;
-
-    // Run alignments for each unique file pair
-    let paf_output_path = format!("{}/alignments.paf", output_dir);
-    let paf_output = matches!(config.output_format, AlignOutputFormat::Paf);
-    let mut combined_writer = if paf_output {
-        Some(BufWriter::new(File::create(&paf_output_path)?))
-    } else {
-        None
-    };
-
-    // PAF self-alignment (single file pair, query==target): delegate entirely to
-    // sweepga::align_self_paf() which handles both batched and unbatched paths.
-    // A .1aln self-alignment goes through the per-pair loop below.
-    let is_self_alignment =
-        paf_output && file_pairs.len() == 1 && file_pairs[0].0 == file_pairs[0].1;
-
-    if is_self_alignment {
-        let fasta_path = Path::new(&file_pairs[0].0);
-        if config.show_progress {
-            info!(
-                "[align] {:.3}s Self-aligning {}",
-                start_time.elapsed().as_secs_f64(),
-                fasta_path.file_name().unwrap_or_default().to_string_lossy(),
-            );
-        }
-
-        let paf_temp = match config.batch_bytes.as_deref() {
-            None => sweepga::align_self_paf_direct(aligner.as_ref(), fasta_path),
-            Some(batch_bytes) => sweepga::align_self_paf_batched(
-                fasta_path,
-                &config.aligner,
-                kmer_frequency,
-                config.num_threads,
-                config.min_aln_length,
-                config.map_pct_identity.clone(),
-                config.temp_dir.clone(),
-                wfmash_density,
-                pairs_file_path.clone(),
-                batch_bytes,
-                !config.show_progress,
-            ),
-        }
-        .map_err(|e| io::Error::other(format!("{} alignment failed: {}", config.aligner, e)))?;
-
-        // Apply filtering unless --no-filter and stream to combined output
-        let writer = combined_writer.as_mut().expect("PAF output has a writer");
-        append_filtered_paf(paf_temp, config, avg_len, writer)?;
-    } else {
-        for (pair_idx, (query_path, target_path)) in file_pairs.iter().enumerate() {
-            if config.show_progress {
-                info!(
-                    "[align] {:.3}s Aligning pair {}/{}: {} vs {}",
-                    start_time.elapsed().as_secs_f64(),
-                    pair_idx + 1,
-                    file_pairs.len(),
-                    Path::new(query_path)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                    Path::new(target_path)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                );
-            }
-
-            match config.output_format {
-                AlignOutputFormat::OneAln => {
-                    // For 1aln format, use align_to_temp_1aln and copy to output
-                    let temp_aln = aligner
-                        .align_to_temp_1aln(Path::new(query_path), Path::new(target_path))
-                        .map_err(|e| {
-                            io::Error::other(format!(
-                                "{} alignment failed for {} vs {}: {}",
-                                config.aligner, query_path, target_path, e
-                            ))
-                        })?;
-
-                    let query_stem = Path::new(query_path)
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy();
-                    let target_stem = Path::new(target_path)
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy();
-                    let output_name = format!("{}_vs_{}.1aln", query_stem, target_stem);
-                    let output_path = format!("{}/{}", output_dir, output_name);
-                    std::fs::copy(temp_aln.path(), &output_path)?;
-                }
-                AlignOutputFormat::Paf => {
-                    // Run alignment to temp PAF
-                    let paf_temp = aligner
-                        .align_to_temp_paf(Path::new(query_path), Path::new(target_path))
-                        .map_err(|e| {
-                            io::Error::other(format!(
-                                "{} alignment failed for {} vs {}: {}",
-                                config.aligner, query_path, target_path, e
-                            ))
-                        })?;
-
-                    // Apply filtering unless --no-filter and stream to combined output
-                    let writer = combined_writer.as_mut().expect("PAF output has a writer");
-                    append_filtered_paf(paf_temp, config, avg_len, writer)?;
-                }
-                AlignOutputFormat::JobList => unreachable!(),
-            }
-        }
-
-        // Keep pairs_file alive until all alignments are done
-        drop(pairs_file);
-    }
-
-    if let Some(mut writer) = combined_writer {
-        writer.flush()?;
-    }
-
-    if config.show_progress {
-        match config.output_format {
-            AlignOutputFormat::Paf => {
-                info!(
-                    "[align] {:.3}s Alignments complete, wrote {}",
-                    start_time.elapsed().as_secs_f64(),
-                    paf_output_path,
-                );
-            }
-            AlignOutputFormat::OneAln => {
-                info!(
-                    "[align] {:.3}s Alignments complete, wrote {} .1aln files to {}",
-                    start_time.elapsed().as_secs_f64(),
-                    file_pairs.len(),
-                    output_dir,
-                );
-            }
-            AlignOutputFormat::JobList => unreachable!(),
-        }
-    }
-
-    Ok(())
-}
-
 #[inline]
 fn total_unique_pairs(n: usize) -> usize {
     n.saturating_mul(n.saturating_sub(1)) / 2
-}
-
-fn append_filtered_paf(
-    paf_temp: tempfile::NamedTempFile,
-    config: &AlignConfig,
-    avg_len: Option<u64>,
-    combined_writer: &mut impl Write,
-) -> io::Result<()> {
-    let result_paf = if config.no_filter {
-        paf_temp
-    } else {
-        apply_paf_filter(paf_temp, config, avg_len.unwrap_or(0))?
-    };
-    let mut reader = File::open(result_paf.path())?;
-    io::copy(&mut reader, combined_writer)?;
-    Ok(())
-}
-
-/// Apply the sweepga PAF filter, as impg graph does.
-fn apply_paf_filter(
-    paf_temp: tempfile::NamedTempFile,
-    config: &AlignConfig,
-    avg_seq_len: u64,
-) -> io::Result<tempfile::NamedTempFile> {
-    let cfg = sweepga::library_api::SweepgaAlignConfig {
-        num_mappings: config.num_mappings.clone(),
-        scaffold_jump: config.scaffold_jump,
-        scaffold_mass: config.scaffold_mass,
-        scaffold_filter: config.scaffold_filter.clone(),
-        overlap: config.overlap,
-        min_identity: config.min_identity,
-        scaffold_dist: config.scaffold_dist,
-        min_map_length: config.min_map_length,
-        ..Default::default()
-    };
-    let filter_config = sweepga::library_api::filter_config_from_align_cfg(&cfg, avg_seq_len);
-    sweepga::library_api::apply_paf_filter(paf_temp, filter_config).map_err(io::Error::other)
 }
 
 /// Run alignment command
 pub fn run_align(
     fasta_files: Vec<String>,
     output_dir: &str,
-    config: AlignConfig,
+    mut config: AlignConfig,
 ) -> io::Result<()> {
     if fasta_files.is_empty() {
         return Err(io::Error::new(
@@ -768,15 +363,49 @@ pub fn run_align(
         .map(|f| std::path::absolute(f).map(|p| p.to_string_lossy().into_owned()))
         .collect::<io::Result<Vec<_>>>()?;
 
-    let config = AlignConfig {
-        sparsify: resolve_sparsify(&config.aligner, &config.sparsify)?,
-        ..config
-    };
-
-    // Create output directory
+    config.sweepga.sparsify = resolve_sparsify(&config.sweepga.aligner, &config.sweepga.sparsify)?;
     std::fs::create_dir_all(output_dir)?;
 
-    let sketch = needs_sketches(&config.sparsify);
+    let format = match config.output_format {
+        AlignOutputFormat::JobList => return write_joblist(&fasta_files, output_dir, &config),
+        AlignOutputFormat::Alignments(format) => format,
+    };
+    let (_, num_genomes) = crate::commands::count_sequences_and_genomes(&fasta_files)?;
+    config.sweepga.kmer_frequency = config
+        .frequency
+        .unwrap_or((num_genomes * config.frequency_multiplier).max(super::MIN_FASTGA_FREQUENCY));
+    let output = Path::new(output_dir).join(format!("alignments.{format}"));
+    info!(
+        "[align] {} genomes in {} file(s), k-mer frequency {}, writing {}",
+        num_genomes,
+        fasta_files.len(),
+        config.sweepga.kmer_frequency,
+        output.display()
+    );
+    let paths: Vec<std::path::PathBuf> = fasta_files.iter().map(std::path::PathBuf::from).collect();
+    let report = sweepga::library_api::align_files(&paths, &config.sweepga, format, &output, None)
+        .map_err(|e| {
+            io::Error::other(format!(
+                "{} alignment failed: {e:#}",
+                config.sweepga.aligner
+            ))
+        })?;
+    info!(
+        "[align] kept {} of {} {} records, wrote {}",
+        report.kept_records,
+        report.raw_records,
+        report.native,
+        output.display()
+    );
+    Ok(())
+}
+
+/// Write the job list of `--format joblist`.
+fn write_joblist(fasta_files: &[String], output_dir: &str, config: &AlignConfig) -> io::Result<()> {
+    let sparsify = &config.sweepga.sparsify;
+    let mash_params = &config.sweepga.mash_params;
+
+    let sketch = sweepga::align_pipeline::needs_sketches(sparsify);
     if config.show_progress {
         info!(
             "Loading sequences{}...",
@@ -787,12 +416,7 @@ pub fn run_align(
             }
         );
     }
-    let sequences = load_sequences(
-        &fasta_files,
-        config.show_progress,
-        &config.mash_params,
-        sketch,
-    )?;
+    let sequences = load_sequences(fasta_files, config.show_progress, mash_params, sketch)?;
 
     let n = sequences.len();
     let total_pairs = total_unique_pairs(n);
@@ -801,10 +425,10 @@ pub fn run_align(
     if config.show_progress {
         info!(
             "Generating alignment pairs using {}...",
-            config.sparsify.description()
+            sparsify.description()
         );
     }
-    let pairs = generate_pairs(&sequences, &config.sparsify, &config.mash_params);
+    let pairs = generate_pairs(&sequences, sparsify, mash_params);
 
     if config.show_progress {
         let haps: Vec<String> = sequences.iter().map(|s| haplotype_key(&s.name)).collect();
@@ -840,19 +464,10 @@ pub fn run_align(
         );
     }
 
-    // Write output based on format
-    match config.output_format {
-        AlignOutputFormat::JobList => {
-            let job_file = format!("{}/align_jobs.txt", output_dir);
-            let mut writer = BufWriter::new(File::create(&job_file)?);
-            let written = write_job_list(&pairs, &sequences, output_dir, &mut writer, &config)?;
-            info!("Wrote {} alignment jobs to {}", written, job_file);
-        }
-        AlignOutputFormat::Paf | AlignOutputFormat::OneAln => {
-            run_alignments(&pairs, &sequences, output_dir, &config)?;
-        }
-    }
-
+    let job_file = format!("{}/align_jobs.txt", output_dir);
+    let mut writer = BufWriter::new(File::create(&job_file)?);
+    let written = write_job_list(&pairs, &sequences, output_dir, &mut writer, config)?;
+    info!("Wrote {} alignment jobs to {}", written, job_file);
     Ok(())
 }
 

@@ -5321,7 +5321,11 @@ fn build_bubble_candidate(
         .sum::<usize>();
     let mut unique_steps = FxHashSet::default();
     for range in &ranges {
-        let path = must_index(&graph.paths, range.path_idx, "build_bubble_candidate: graph paths");
+        let path = must_index(
+            &graph.paths,
+            range.path_idx,
+            "build_bubble_candidate: graph paths",
+        );
         let steps = path
             .steps
             .get(range.begin_step..range.end_step)
@@ -7913,13 +7917,19 @@ fn discover_local_subbubble_keys(
             );
             continue;
         }
-        let local_ref_bp_begin = *checked_index(local_ref_positions, site.reference_start_step, what)?;
-        let local_ref_bp_end = *checked_index(local_ref_positions, site.reference_end_step + 1, what)?;
+        let local_ref_bp_begin =
+            *checked_index(local_ref_positions, site.reference_start_step, what)?;
+        let local_ref_bp_end =
+            *checked_index(local_ref_positions, site.reference_end_step + 1, what)?;
         let parent_ref_range = &parent.ranges[local_ref_idx];
         let what = "discover_local_subbubble_keys: parent pre-apply reference positions";
-        let parent_ref_path_pos =
-            checked_index(parent_pre_apply_path_positions, parent_ref_range.path_idx, what)?;
-        let parent_ref_bp_begin = *checked_index(parent_ref_path_pos, parent_ref_range.begin_step, what)?;
+        let parent_ref_path_pos = checked_index(
+            parent_pre_apply_path_positions,
+            parent_ref_range.path_idx,
+            what,
+        )?;
+        let parent_ref_bp_begin =
+            *checked_index(parent_ref_path_pos, parent_ref_range.begin_step, what)?;
         let global_ref_name = checked_index(
             global_path_names,
             global_ref_path_idx,
@@ -7943,8 +7953,10 @@ fn discover_local_subbubble_keys(
             )?;
             let global_path_idx = parent_range.path_idx;
             let what = "discover_local_subbubble_keys: parent pre-apply path positions";
-            let parent_path_pos = checked_index(parent_pre_apply_path_positions, global_path_idx, what)?;
-            let parent_path_bp_begin = *checked_index(parent_path_pos, parent_range.begin_step, what)?;
+            let parent_path_pos =
+                checked_index(parent_pre_apply_path_positions, global_path_idx, what)?;
+            let parent_path_bp_begin =
+                *checked_index(parent_path_pos, parent_range.begin_step, what)?;
             let global_name = checked_index(
                 global_path_names,
                 global_path_idx,
@@ -9766,71 +9778,41 @@ fn run_replacement_alignment(
     named: &[(String, &[u8])],
     align_config: &sweepga::library_api::SweepgaAlignConfig,
 ) -> io::Result<tempfile::NamedTempFile> {
-    if align_config.aligner.eq_ignore_ascii_case("wfmash") {
-        return run_local_wfmash_replacement_alignment(named, align_config);
-    }
-    sweepga::library_api::sweepga_align(named, align_config)
-        .map_err(|err| io::Error::other(format!("SweepGA replacement alignment failed: {err}")))
+    let wfmash = align_config.aligner.eq_ignore_ascii_case("wfmash");
+    // wfmash replacements keep the raw alignments of wfmash -n (no sweepga filter),
+    // as before the shared pipeline; the seqwish tail filters them
+    let config = sweepga::library_api::SweepgaAlignConfig {
+        no_filter: align_config.no_filter || wfmash,
+        map_pct_identity: if wfmash {
+            local_wfmash_map_pct_identity(align_config)
+        } else {
+            align_config.map_pct_identity.clone()
+        },
+        wfmash_num_mappings: wfmash
+            .then(|| local_wfmash_num_mappings(align_config, named.len()))
+            .transpose()?,
+        temp_dir: align_config.temp_dir.clone(),
+        sparsify: align_config.sparsify.clone(),
+        mash_params: align_config.mash_params.clone(),
+        aligner: align_config.aligner.clone(),
+        num_mappings: align_config.num_mappings.clone(),
+        scaffold_filter: align_config.scaffold_filter.clone(),
+        batch_bytes: align_config.batch_bytes.clone(),
+        ..*align_config
+    };
+    log::debug!(
+        "crush sweepga: {} replacement alignment, wfmash -n {:?}, map identity {:?}, filter {} over {} sequence(s)",
+        config.aligner,
+        config.wfmash_num_mappings,
+        config.map_pct_identity.as_deref(),
+        !config.no_filter,
+        named.len()
+    );
+    sweepga::library_api::sweepga_align(named, &config)
+        .map_err(|err| io::Error::other(format!("SweepGA replacement alignment failed: {err:#}")))
 }
 
 const LOCAL_WFMASH_REPLACEMENT_MAP_PCT_IDENTITY: &str = "70";
-
-fn run_local_wfmash_replacement_alignment(
-    named: &[(String, &[u8])],
-    align_config: &sweepga::library_api::SweepgaAlignConfig,
-) -> io::Result<tempfile::NamedTempFile> {
-    let mut combined_fasta = tempfile::Builder::new().suffix(".fa").tempfile()?;
-    {
-        let mut writer = std::io::BufWriter::new(&mut combined_fasta);
-        for (name, seq) in named {
-            writeln!(writer, ">{name}")?;
-            writer.write_all(seq)?;
-            writeln!(writer)?;
-        }
-        writer.flush()?;
-    }
-
-    crate::faidx::open_reader(combined_fasta.path()).map_err(|err| {
-        io::Error::other(format!(
-            "failed to create FASTA index for local wfmash: {err}"
-        ))
-    })?;
-
-    let avg_len = if named.is_empty() {
-        None
-    } else {
-        Some(named.iter().map(|(_, seq)| seq.len() as u64).sum::<u64>() / named.len() as u64)
-    };
-    let wfmash_density =
-        sweepga::orchestrator::resolve_wfmash_density(&align_config.sparsify, named.len());
-    let num_mappings = local_wfmash_num_mappings(align_config, named.len());
-    let map_pct_identity = local_wfmash_map_pct_identity(align_config);
-    log::debug!(
-        "crush sweepga: local wfmash replacement alignment uses upstream -n{} and map identity {:?} over {} sequence(s)",
-        num_mappings,
-        map_pct_identity.as_deref(),
-        named.len()
-    );
-    let aligner = sweepga::library_api::create_aligner_adaptive(
-        &align_config.aligner,
-        align_config.kmer_frequency,
-        align_config.num_threads,
-        align_config.min_aln_length,
-        map_pct_identity,
-        align_config.temp_dir.clone(),
-        None,
-        avg_len,
-        wfmash_density,
-        Some(num_mappings),
-        None,
-    )
-    .map_err(|err| io::Error::other(format!("failed to create local wfmash aligner: {err}")))?;
-    aligner
-        .align_to_temp_paf(combined_fasta.path(), combined_fasta.path())
-        .map_err(|err| {
-            io::Error::other(format!("local wfmash replacement alignment failed: {err}"))
-        })
-}
 
 fn local_wfmash_map_pct_identity(
     align_config: &sweepga::library_api::SweepgaAlignConfig,
@@ -9844,7 +9826,7 @@ fn local_wfmash_map_pct_identity(
 fn local_wfmash_num_mappings(
     align_config: &sweepga::library_api::SweepgaAlignConfig,
     sequence_count: usize,
-) -> usize {
+) -> io::Result<usize> {
     crate::commands::wfmash_num_mappings(
         &align_config.num_mappings,
         align_config.no_filter,
@@ -10006,7 +9988,9 @@ fn run_abpoa_to_exact_graph(
         .arg("3")
         .arg(input.path())
         .output()
-        .map_err(|err| io::Error::other(format!("failed to run abPOA binary '{abpoa_bin}': {err}")))?;
+        .map_err(|err| {
+            io::Error::other(format!("failed to run abPOA binary '{abpoa_bin}': {err}"))
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
@@ -14238,16 +14222,16 @@ P\talt\t1+,3+,4+\t*
             num_mappings: "1:1".to_string(),
             ..sweepga::library_api::SweepgaAlignConfig::default()
         };
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 45);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 45);
 
         align_config.no_filter = false;
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 1);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 1);
 
         align_config.num_mappings = "many:many".to_string();
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 45);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 45);
 
         align_config.num_mappings = "3:7".to_string();
-        assert_eq!(local_wfmash_num_mappings(&align_config, 45), 7);
+        assert_eq!(local_wfmash_num_mappings(&align_config, 45).unwrap(), 7);
     }
 
     #[test]
@@ -16994,7 +16978,9 @@ P\tp\t1+,2+\t*
     }
 
     #[test]
-    #[should_panic(expected = "collect_unique_anchor_ranges: path positions: index 4 out of range (len 1)")]
+    #[should_panic(
+        expected = "collect_unique_anchor_ranges: path positions: index 4 out of range (len 1)"
+    )]
     fn candidate_from_root_interval_panics_on_short_positions() {
         let graph = incomplete_homologous_fixture_graph();
         let (_, path_step_indexes) = fixture_positions_and_indexes(&graph);
@@ -17003,7 +16989,9 @@ P\tp\t1+,2+\t*
     }
 
     #[test]
-    #[should_panic(expected = "build_bubble_candidate: root path positions: index 4 out of range (len 1)")]
+    #[should_panic(
+        expected = "build_bubble_candidate: root path positions: index 4 out of range (len 1)"
+    )]
     fn build_bubble_candidate_panics_on_short_root_positions() {
         let graph = incomplete_homologous_fixture_graph();
         let ranges = homologous_candidate_for_paths(&graph, &[0, 1], "c").ranges;
@@ -17058,7 +17046,10 @@ P\tp\t1+,2+\t*
             .err()
             .expect("a graph without paths must be an error");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), "build_initial_bubble_tree: graph has no paths");
+        assert_eq!(
+            err.to_string(),
+            "build_initial_bubble_tree: graph has no paths"
+        );
     }
 
     #[test]
@@ -17145,11 +17136,20 @@ P\tp\t1+,2+\t*
             paths: vec![Path {
                 name: "p".to_string(),
                 steps: vec![
-                    Step { node: 0, rev: true },  // rc("AACGT") = "ACGTT"
-                    Step { node: 1, rev: false }, // "TTAG"
-                    Step { node: 2, rev: false }, // "CC" (target step 2..3)
-                    Step { node: 3, rev: true },  // rc("GACTA") = "TAGTC"
-                    Step { node: 0, rev: false }, // "AACGT"
+                    Step { node: 0, rev: true }, // rc("AACGT") = "ACGTT"
+                    Step {
+                        node: 1,
+                        rev: false,
+                    }, // "TTAG"
+                    Step {
+                        node: 2,
+                        rev: false,
+                    }, // "CC" (target step 2..3)
+                    Step { node: 3, rev: true }, // rc("GACTA") = "TAGTC"
+                    Step {
+                        node: 0,
+                        rev: false,
+                    }, // "AACGT"
                 ],
             }],
         };
@@ -17159,26 +17159,38 @@ P\tp\t1+,2+\t*
         assert_eq!(left_partial.sequence_canonical, b"TTTTAG");
         assert_eq!(left_partial.path_step_range, Some((0, 2)));
         assert_eq!(left_partial.path_bp_range, Some((3, 9)));
-        assert_eq!(left_partial.truncation, FlankTruncationReason::RequestedLength);
+        assert_eq!(
+            left_partial.truncation,
+            FlankTruncationReason::RequestedLength
+        );
 
         let left_boundary = collect_flank_left(&graph, 0, 2, 50);
         assert_eq!(left_boundary.sequence_canonical, b"ACGTTTTAG");
         assert_eq!(left_boundary.path_step_range, Some((0, 2)));
         assert_eq!(left_boundary.path_bp_range, Some((0, 9)));
-        assert_eq!(left_boundary.truncation, FlankTruncationReason::PathBoundary);
+        assert_eq!(
+            left_boundary.truncation,
+            FlankTruncationReason::PathBoundary
+        );
 
         // Full right sequence after step 3 is "TAGTC" + "AACGT" = "TAGTCAACGT".
         let right_partial = collect_flank_right(&graph, 0, 3, 7);
         assert_eq!(right_partial.sequence_canonical, b"TAGTCAA");
         assert_eq!(right_partial.path_step_range, Some((3, 5)));
         assert_eq!(right_partial.path_bp_range, Some((11, 18)));
-        assert_eq!(right_partial.truncation, FlankTruncationReason::RequestedLength);
+        assert_eq!(
+            right_partial.truncation,
+            FlankTruncationReason::RequestedLength
+        );
 
         let right_boundary = collect_flank_right(&graph, 0, 3, 50);
         assert_eq!(right_boundary.sequence_canonical, b"TAGTCAACGT");
         assert_eq!(right_boundary.path_step_range, Some((3, 5)));
         assert_eq!(right_boundary.path_bp_range, Some((11, 21)));
-        assert_eq!(right_boundary.truncation, FlankTruncationReason::PathBoundary);
+        assert_eq!(
+            right_boundary.truncation,
+            FlankTruncationReason::PathBoundary
+        );
     }
 
     #[test]
@@ -17191,18 +17203,22 @@ P\tp\t1+,2+\t*
         let mut cache = FxHashMap::default();
         let rc_full = reverse_complement(&segs[0].seq);
 
-        let fwd_idx = slice_replacement_segment(&segs, &mut out, &mut cache, 0, false, 2, 6).unwrap();
+        let fwd_idx =
+            slice_replacement_segment(&segs, &mut out, &mut cache, 0, false, 2, 6).unwrap();
         assert_eq!(out[fwd_idx].seq, &segs[0].seq[2..6]);
 
-        let rev_idx = slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
+        let rev_idx =
+            slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
         assert_eq!(out[rev_idx].seq, &rc_full[1..5]);
 
-        let rev_cached = slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
+        let rev_cached =
+            slice_replacement_segment(&segs, &mut out, &mut cache, 0, true, 1, 5).unwrap();
         assert_eq!(rev_idx, rev_cached);
 
         let mut poasta_out = Vec::new();
         let mut poasta_cache = FxHashMap::default();
-        let p_idx = poasta_slice_node(&segs, &mut poasta_out, &mut poasta_cache, 0, true, 0, 4).unwrap();
+        let p_idx =
+            poasta_slice_node(&segs, &mut poasta_out, &mut poasta_cache, 0, true, 0, 4).unwrap();
         assert_eq!(poasta_out[p_idx].seq, &rc_full[0..4]);
     }
 
@@ -17232,13 +17248,26 @@ P\tp\t1+,2+\t*
             ],
         };
         let (full_positions, _) = fixture_positions_and_indexes(&graph);
-        let global_names = graph.paths.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let global_names = graph
+            .paths
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
         let config = ResolutionConfig::default();
         // Full positions: the site yields a key.
-        let keys =
-            discover_local_subbubble_keys(&parent, &replacement, &full_positions, &global_names, &config)
-                .unwrap();
-        assert_eq!(keys.len(), 1, "fixture must reach the position lookups: {keys:?}");
+        let keys = discover_local_subbubble_keys(
+            &parent,
+            &replacement,
+            &full_positions,
+            &global_names,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            keys.len(),
+            1,
+            "fixture must reach the position lookups: {keys:?}"
+        );
 
         let truncated_positions = vec![vec![0]; graph.paths.len()];
         let err = discover_local_subbubble_keys(
