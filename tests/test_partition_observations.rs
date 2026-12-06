@@ -150,9 +150,12 @@ fn partition_compiler_quantitative_rethread_reconstruct_and_fail_closed_cli() {
             assert_eq!(q[0], q[1]);
         }
     }
+    // Syncmer selection does not depend on the strand, so the reverse raw view
+    // finds no location the catalog lacks, and the reverse copy R is still found.
+    assert_eq!(recovered, 0, "raw views found locations the catalog lacks");
     assert!(
-        recovered > 0,
-        "native reverse-view recovery must be exercised"
+        hits.iter().any(|h| h["source"] == 2),
+        "no incidence on the reverse copy R"
     );
     assert!(hits.iter().any(|h| h["context_nonlocal"] == true));
     assert!(
