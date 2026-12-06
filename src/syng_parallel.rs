@@ -71,7 +71,11 @@ struct SeqhashGuard(*mut syng_ffi::Seqhash);
 impl SeqhashGuard {
     fn new(params: SyncmerParams) -> io::Result<Self> {
         let seqhash = unsafe {
-            syng_ffi::impg_seqhashCreateSafe(params.k as i32, params.w as i32, params.seed as i32)
+            syng_ffi::impg_seqhashCreateSafe(
+                params.k as i32,
+                params.selection_window(),
+                params.seed as i32,
+            )
         };
         if seqhash.is_null() {
             return Err(io::Error::other("seqhashCreate returned null"));
@@ -289,5 +293,41 @@ mod tests {
         }
         let manual = sort_dedup_packed_syncmers(manual);
         assert_eq!(parallel, manual);
+    }
+
+    #[test]
+    fn reverse_complement_selects_the_same_syncmers() {
+        // 10 kb: bases 10000-20000 of the 20 kb test sequence (seed 42)
+        let mut state = 42u32;
+        let a: Vec<u8> = (0..20_000)
+            .map(|_| {
+                state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                b"ACGT"[((state >> 16) % 4) as usize]
+            })
+            .collect();
+        let a = &a[10_000..];
+        let params = SyncmerParams::default();
+        let forward = sort_dedup_packed_syncmers(extract_packed_syncmers(params, a).unwrap());
+        let reverse = sort_dedup_packed_syncmers(
+            extract_packed_syncmers(params, &crate::graph::reverse_complement(a)).unwrap(),
+        );
+        let shared = forward
+            .iter()
+            .filter(|s| reverse.binary_search(s).is_ok())
+            .count();
+        eprintln!(
+            "syncmers: forward {} reverse {} shared {}",
+            forward.len(),
+            reverse.len(),
+            shared
+        );
+        assert!(forward.len() > 300, "forward selected {}", forward.len());
+        assert!(
+            forward == reverse,
+            "forward {} reverse {} shared {}",
+            forward.len(),
+            reverse.len(),
+            shared
+        );
     }
 }

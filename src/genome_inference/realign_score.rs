@@ -2173,7 +2173,7 @@ fn build_window_folds_live(
 // builder, and the serve's uncovered-position fallback all run THE
 // SAME code — no second spelling of the derivation exists anywhere.
 // The step value at a position P is a function of the panel's stored
-// walk entry at P, the path bytes in [P-(w-1), P+(w-1)+syncmer_len)
+// walk entry at P, the path bytes in [P-w, P+w+syncmer_len)
 // clamped to the path (the reverse-strand syncmer window's own k-mer
 // span; the canonical orientation check is local), and the panel
 // dictionary — the LOCALITY LEMMA the serve's served band is derived
@@ -2217,7 +2217,7 @@ fn canonical_steps_over_range(
 
 /// THE SERVED BAND of one derivation range `[lo, hi)` (the locality
 /// lemma's own predicate, every constant derived from the syncmer
-/// window's parameters: `reach` = w-1, `syncmer_len` = w+smer): the
+/// window's parameters: `reach` = selection window - 1 = w, `syncmer_len` = w+smer): the
 /// position's decision context — the path bytes
 /// `[P-reach, P+reach+syncmer_len)` clamped to the path — must lie
 /// inside the range's fetch `[lo-syncmer_len, hi+syncmer_len)` (the
@@ -2256,7 +2256,7 @@ fn build_bind_scaffold(
     k: u64,
     member_rows: impl Iterator<Item = (usize, u64, u64)>,
 ) -> io::Result<Vec<BindScaffoldPathAsset>> {
-    let reach = panel.params.w as u64 - 1;
+    let reach = panel.params.selection_window() as u64 - 1;
     let mut by_path: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
     for (path, start, end) in member_rows {
         let path_len = panel.name_map.path_to_length[path];
@@ -2848,7 +2848,7 @@ impl BindScaffoldServe {
         }
         Ok(BindScaffoldServe {
             by_path,
-            reach: panel.params.w as u64 - 1,
+            reach: panel.params.selection_window() as u64 - 1,
             syncmer_len: panel.syncmer_length_bp() as u64,
             served: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
@@ -16780,7 +16780,7 @@ mod tests {
                                     hi,
                                     position,
                                     path_len,
-                                    panel.params.w as u64 - 1,
+                                    panel.params.selection_window() as u64 - 1,
                                     panel.syncmer_length_bp() as u64,
                                 )
                             })
