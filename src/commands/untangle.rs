@@ -19,7 +19,7 @@ use crate::genome_inference::reconstruction::union;
 use crate::impg::{cigar_counts, AdjustedInterval, CigarCounts};
 use crate::impg_index::ImpgIndex;
 use crate::seqidx::SequenceIndex;
-use crate::sequence_index::UnifiedSequenceIndex;
+use crate::sequence_index::{SequenceIndex as _, UnifiedSequenceIndex};
 
 use log::{debug, info, warn};
 use rayon::prelude::*;
@@ -312,9 +312,12 @@ pub fn project_points(r: &AdjustedInterval, points: &[i32]) -> io::Result<Vec<i3
 }
 
 /// Sequence ids named by `name`, by the list file `list`, or every indexed
-/// sequence. Unknown and duplicated names are errors.
+/// sequence. A name with no alignment record that is in the sequence files
+/// (`sequences`) is skipped with one warning; a name in neither is an error,
+/// as are duplicated names and a list whose names are all skipped.
 pub fn sequence_ids(
     seq_index: &SequenceIndex,
+    sequences: Option<&UnifiedSequenceIndex>,
     name: Option<&str>,
     list: Option<&str>,
     role: &str,
@@ -339,22 +342,48 @@ pub fn sequence_ids(
             ))
         }
     };
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
     let mut ids = Vec::with_capacity(names.len());
+    let mut skipped = Vec::new();
     let mut seen = FxHashSet::default();
     for n in &names {
-        let id = seq_index.get_id(n).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{role} sequence '{n}' is not in the index"),
-            )
-        })?;
-        if !seen.insert(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{role} sequence '{n}' is listed twice"),
-            ));
+        if !seen.insert(n.as_str()) {
+            return Err(invalid(format!("{role} sequence '{n}' is listed twice")));
         }
-        ids.push(id);
+        if let Some(id) = seq_index.get_id(n) {
+            ids.push(id);
+            continue;
+        }
+        match sequences.map(|s| s.get_sequence_length(n)) {
+            Some(Ok(_)) => skipped.push(n.as_str()),
+            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(invalid(format!(
+                    "{role} sequence '{n}' is in neither the alignments nor the sequence files"
+                )))
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Err(invalid(format!(
+                    "{role} sequence '{n}' is not in the alignments; give its sequence file \
+                     (--sequence-files or --sequence-list) to skip sequences without records"
+                )))
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        warn!(
+            "Skipped {} of {} {role} sequences without alignment records: {}{}",
+            skipped.len(),
+            names.len(),
+            skipped[..skipped.len().min(5)].join(", "),
+            if skipped.len() > 5 { ", ..." } else { "" }
+        );
+    }
+    if ids.is_empty() {
+        return Err(invalid(format!(
+            "none of the {} {role} sequences has an alignment record",
+            names.len()
+        )));
     }
     Ok(ids)
 }

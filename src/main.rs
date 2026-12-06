@@ -5159,6 +5159,10 @@ cuts closer than -m keeps its most supported position. --cut-points-output
 writes the boundaries, --cut-points-input reads them back as they are, so
 several runs (for example one per target) share the same segments.
 
+Names: a -q, -Q, -r or -R name without alignment records is skipped with a
+warning if it is in the sequence files (--sequence-files or --sequence-list),
+and is an error otherwise. A name list whose names are all skipped is an error.
+
 Target intervals: the records of a segment on one target sequence whose
 target-side spans overlap or touch form one target interval, on either strand
 (as impg query -d 0 merges BED output); disjoint projections onto the same
@@ -9218,12 +9222,14 @@ fn run() -> io::Result<()> {
             let seq_index = impg.seq_index();
             let queries = untangle::sequence_ids(
                 seq_index,
+                sequence_index.as_ref(),
                 opts.query_name.as_deref(),
                 opts.query_list.as_deref(),
                 "query",
             )?;
             let target_ids = untangle::sequence_ids(
                 seq_index,
+                sequence_index.as_ref(),
                 opts.target_name.as_deref(),
                 opts.target_list.as_deref(),
                 "target",
