@@ -885,17 +885,24 @@ fn merge_intervals(mut intervals: Vec<SampleInterval>, merge_distance: i32) -> V
     merged
 }
 
+/// Two intervals of the same sequence merge when they overlap, or when the gap
+/// between them is at most `merge_distance`, on the query or the target axis.
+/// A negative `merge_distance` disables merging.
 fn should_merge(a: &SampleInterval, b: &SampleInterval, merge_distance: i32) -> bool {
     if merge_distance < 0 {
         return false;
     }
-    // Endpoint adjacency; abs_diff cannot overflow
-    let distance = merge_distance as u32;
-    let adjacent = |a0: i32, a1: i32, b0: i32, b1: i32| {
-        a1.abs_diff(b0).min(a0.abs_diff(b1)) <= distance
-    };
-    adjacent(a.query_start, a.query_end, b.query_start, b.query_end)
-        || adjacent(a.target_start, a.target_end, b.target_start, b.target_end)
+    let distance = i64::from(merge_distance);
+    interval_gap(a.query_start, a.query_end, b.query_start, b.query_end) <= distance
+        || interval_gap(a.target_start, a.target_end, b.target_start, b.target_end) <= distance
+}
+
+/// Gap in bp between `[a0, a1)` and `[b0, b1)`: 0 when they overlap or touch.
+/// Computed in i64 so extreme i32 coordinates cannot overflow.
+fn interval_gap(a0: i32, a1: i32, b0: i32, b1: i32) -> i64 {
+    (i64::from(b0) - i64::from(a1))
+        .max(i64::from(a0) - i64::from(b1))
+        .max(0)
 }
 
 fn build_flanks(max_extension: i32, step: i32) -> Vec<i32> {
@@ -1026,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn should_merge_needs_endpoints_within_distance() {
+    fn should_merge_joins_overlaps_and_gaps_within_distance() {
         let interval = |s, e| SampleInterval {
             query_start: s,
             query_end: e,
@@ -1034,15 +1041,53 @@ mod tests {
             target_end: 10_000 + e,
             target_pieces: vec![(10_000 + s, 10_000 + e)],
         };
-        // Adjacent endpoints merge, in both orders
-        assert!(should_merge(&interval(0, 1_000), &interval(1_100, 2_000), 100));
-        assert!(should_merge(&interval(1_100, 2_000), &interval(0, 1_000), 100));
-        assert!(!should_merge(&interval(0, 1_000), &interval(1_200, 2_000), 100));
-        // Overlap with far endpoints does not merge
-        assert!(!should_merge(&interval(0, 10_000), &interval(5_000, 15_000), 100));
+        let merges = |a: (i32, i32), b: (i32, i32), d: i32| {
+            let (a, b) = (interval(a.0, a.1), interval(b.0, b.1));
+            let forward = should_merge(&a, &b, d);
+            assert_eq!(forward, should_merge(&b, &a, d), "merge must not depend on order");
+            forward
+        };
+        // Overlap larger than the merge distance merges
+        assert!(merges((0, 10_000), (5_000, 15_000), 100));
+        assert!(merges((0, 10_000), (5_000, 15_000), 0));
+        // Containment merges
+        assert!(merges((0, 10_000), (2_000, 3_000), 100));
+        assert!(merges((0, 10_000), (0, 10_000), 0));
+        // A gap up to the merge distance merges, touching intervals have gap 0
+        assert!(merges((0, 1_000), (1_100, 2_000), 100));
+        assert!(merges((0, 1_000), (1_000, 2_000), 0));
+        // A gap beyond the merge distance does not merge
+        assert!(!merges((0, 1_000), (1_200, 2_000), 100));
+        assert!(!merges((0, 1_000), (1_001, 2_000), 0));
         // Extreme coordinates do not overflow
-        assert!(!should_merge(&interval(i32::MIN + 20_000, 0), &interval(i32::MAX - 20_000, i32::MAX - 10_001), 100));
-        assert!(!should_merge(&interval(0, 1_000), &interval(1_000, 2_000), -1));
+        assert!(!merges((i32::MIN + 20_000, 0), (i32::MAX - 20_000, i32::MAX - 10_001), 100));
+        // A negative merge distance disables merging, even for overlaps
+        assert!(!merges((0, 10_000), (5_000, 15_000), -1));
+    }
+
+    #[test]
+    fn merge_intervals_joins_pieces_that_overlap_by_more_than_distance() {
+        // Two alignments of one sequence across a tandem array with one copy
+        // fewer than the target: the pieces overlap by about 15 kb on both axes.
+        let piece = |qs, qe, ts, te| SampleInterval {
+            query_start: qs,
+            query_end: qe,
+            target_start: ts,
+            target_end: te,
+            target_pieces: vec![(ts, te)],
+        };
+        let merged = merge_intervals(
+            vec![
+                piece(532_455, 552_503, 531_119, 551_182),
+                piece(527_577, 547_546, 522_366, 542_331),
+            ],
+            10_000,
+        );
+        assert_eq!(merged.len(), 1);
+        let m = &merged[0];
+        assert_eq!((m.query_start, m.query_end), (527_577, 552_503));
+        assert_eq!((m.target_start, m.target_end), (522_366, 551_182));
+        assert!(covers_boundaries(m, 522_366, 551_182, 1_000));
     }
 
     #[test]
