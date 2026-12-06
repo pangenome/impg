@@ -69,7 +69,7 @@ zstd = { version = "0.13.3", features = ["zstdmt"] }
 gzp = "1.0.1"
 
 # Dependencies for graph building (sweepga + seqwish integration)
-sweepga = { git = "https://github.com/pangenome/sweepga", rev = "95447ceff4da6326311d65aaf70c2d256345c15b", default-features = false }
+sweepga = { git = "https://github.com/pangenome/sweepga", rev = "60202ed04bef8cb0d0af7d023ded85c03edcebbe", default-features = false }
 # build.rs copies wfmash and the FastGA utilities next to the impg binary. Both
 # crates export their binary directory as `links` metadata, which cargo passes
 # only to direct dependents (DEP_WFMASH_BINDIR, DEP_FASTGA_BINDIR), so they are

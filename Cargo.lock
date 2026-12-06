@@ -3087,7 +3087,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=95447ceff4da6326311d65aaf70c2d256345c15b#95447ceff4da6326311d65aaf70c2d256345c15b"
+source = "git+https://github.com/pangenome/sweepga?rev=60202ed04bef8cb0d0af7d023ded85c03edcebbe#60202ed04bef8cb0d0af7d023ded85c03edcebbe"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3108,6 +3108,7 @@ dependencies = [
  "rayon",
  "rust-htslib",
  "tempfile",
+ "tpa",
  "wfmash-rs",
 ]
 
