@@ -6264,8 +6264,6 @@ const UNUSED_SWEEPGA_ARGS: &[&str] = &[
     "all_pairs",
     "batch_size",
     "max_disk",
-    "zstd_compress",
-    "zstd_level",
     "scoring",
     "keep_self",
     "group_by",

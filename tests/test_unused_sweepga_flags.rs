@@ -14,7 +14,6 @@ fn unused_sweepga_flags_are_hidden_and_rejected() {
     let help = String::from_utf8_lossy(&impg(&["graph", "--help"]).stdout).to_string();
     for flag in [
         "--self ",
-        "--zstd ",
         "--scaffolds-only",
         "--max-pairs",
         "--group-by",
