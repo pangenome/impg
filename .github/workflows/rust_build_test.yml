@@ -71,8 +71,11 @@ jobs:
           prefix-key: v2-rust-${{ steps.cpu_sig.outputs.sig }}
           cache-bin: false
 
+      # One compile for build and tests: dev-dependencies change the feature
+      # set of shared crates, so a plain `cargo build` here made `cargo test`
+      # recompile 52 crates and impg again (4m37s on ubuntu-latest).
       - name: Build
-        run: cargo build --release
+        run: cargo test --release --config 'profile.release.package.impg.overflow-checks=true' --lib --bins --tests --no-run
 
       - name: Verify companion binaries
         run: |
