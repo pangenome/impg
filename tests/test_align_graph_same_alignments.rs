@@ -1,6 +1,7 @@
 //! `impg align` and `impg graph` resolve their alignment settings in one
 //! place (`AlnOpts::sweepga_config`), so with default settings they keep the
-//! same alignments, for FastGA and wfmash, from one FASTA or several.
+//! same alignments, for FastGA and wfmash, from one FASTA or several. With
+//! the default `--num-mappings many:many`, both run wfmash with its default -n.
 //!
 //! Input: the first 100 kb of each yeast chrV sequence in
 //! tests/test_data/yeast.chrV.fa.gz, in one file or one file per sequence.
@@ -45,7 +46,7 @@ fn inputs(dir: &Path, split: bool) -> Vec<PathBuf> {
     }
 }
 
-fn run(args: &[&str], fastas: &[PathBuf]) {
+fn run(args: &[&str], fastas: &[PathBuf]) -> String {
     let res = Command::new(env!("CARGO_BIN_EXE_impg"))
         .args(args)
         .arg("--sequence-files")
@@ -58,6 +59,7 @@ fn run(args: &[&str], fastas: &[PathBuf]) {
         "impg {args:?} failed:\n{}",
         String::from_utf8_lossy(&res.stderr)
     );
+    String::from_utf8_lossy(&res.stderr).into_owned()
 }
 
 fn check(aligner: &str, split: bool) {
@@ -66,7 +68,7 @@ fn check(aligner: &str, split: bool) {
     let align_dir = dir.path().join("align");
     let debug_dir = dir.path().join("graph");
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    run(
+    let align_log = run(
         &[
             "align",
             "--aligner",
@@ -78,7 +80,7 @@ fn check(aligner: &str, split: bool) {
         ],
         &fastas,
     );
-    run(
+    let graph_log = run(
         &[
             "graph",
             "--aligner",
@@ -95,6 +97,12 @@ fn check(aligner: &str, split: bool) {
     let align = alignment_keys(&align_dir.join("alignments.paf"), AlignFormat::Paf).unwrap();
     let graph = alignment_keys(&debug_dir.join("filtered.paf"), AlignFormat::Paf).unwrap();
     assert!(!align.is_empty(), "{aligner}: no alignments");
+    for log in [&align_log, &graph_log] {
+        assert!(
+            aligner != "wfmash" || log.contains("wfmash -n None"),
+            "wfmash must run with its default -n:\n{log}"
+        );
+    }
     assert!(
         align == graph,
         "{aligner} (split={split}): impg align kept {} alignments, impg graph {}",
