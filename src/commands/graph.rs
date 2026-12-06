@@ -837,9 +837,17 @@ fn read_fasta_sequences(
 pub struct AlignmentResult {
     /// One FASTA with every sequence: the input file itself, or `joined`.
     pub fasta: std::path::PathBuf,
-    /// The FASTA the aligner joined several input files into.
-    pub joined: Option<tempfile::TempPath>,
+    /// Temp files removed with the result: the FASTA several input files
+    /// were joined into, and its `.fai` (see [`temp_fasta`]).
+    pub temps: Vec<tempfile::TempPath>,
     pub filtered_paf: tempfile::NamedTempFile,
+}
+
+/// A temp FASTA and the `.fai` that wfmash or a reader writes next to it,
+/// both removed on drop.
+pub fn temp_fasta(fasta: tempfile::TempPath) -> io::Result<Vec<tempfile::TempPath>> {
+    let fai = tempfile::TempPath::try_from_path(format!("{}.fai", fasta.display()))?;
+    Ok(vec![fasta, fai])
 }
 
 /// Apply the shared SweepGA PAF filter to alignments produced by any backend.
@@ -914,8 +922,8 @@ pub fn align_sequences(
     let gzipped = |p: &std::path::PathBuf| {
         matches!(p.extension().and_then(|e| e.to_str()), Some("gz" | "bgz"))
     };
-    let joined = (paths.len() > 1 || gzipped(&paths[0]))
-        .then(|| {
+    let temps = if paths.len() > 1 || gzipped(&paths[0]) {
+        temp_fasta(
             tempfile::Builder::new()
                 .prefix(".impg-joined-")
                 .suffix(".fa")
@@ -925,13 +933,14 @@ pub fn align_sequences(
                         .temp_dir
                         .as_deref()
                         .map_or_else(std::env::temp_dir, Into::into),
-                )
-                .map(tempfile::NamedTempFile::into_temp_path)
-        })
-        .transpose()?;
-    let fasta = joined
-        .as_ref()
-        .map_or_else(|| paths[0].clone(), |p| p.to_path_buf());
+                )?
+                .into_temp_path(),
+        )?
+    } else {
+        Vec::new()
+    };
+    let joined = temps.first().map(|p| p.to_path_buf());
+    let fasta = joined.clone().unwrap_or_else(|| paths[0].clone());
 
     // Alignments: a given PAF, or sweepga's pipeline
     let (raw, avg_seq_len) = if let Some(ref input_paf) = config.input_paf {
@@ -1007,7 +1016,7 @@ pub fn align_sequences(
 
     Ok(AlignmentResult {
         fasta,
-        joined,
+        temps,
         filtered_paf,
     })
 }

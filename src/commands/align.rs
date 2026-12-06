@@ -24,7 +24,8 @@ use sweepga::library_api::SweepgaAlignConfig;
 // impg keeps many:many (sweepga's own default is 1:many) and runs wfmash at -p90
 #[command(mut_arg("num_mappings", |a| a.default_value("many:many").help(
     "n:m-best mappings kept in query:target dimensions. 1:1 (orthogonal), use ∞/many for \
-     unbounded. Default many:many: no mapping-axis filter before scaffolding"
+     unbounded. Default many:many: no mapping-axis filter before scaffolding. A bounded n:m \
+     also sets wfmash -n to the larger side; else wfmash keeps its default -n 1"
 )))]
 #[command(mut_arg("map_pct_identity", |a| a.default_value("90")))]
 pub struct AlnOpts {

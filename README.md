@@ -639,7 +639,7 @@ with a `wfmash:` density, is rejected at parse time.
 `impg align`, `impg graph` and `-o gfa` resolve these settings in one place, so
 with the same settings they keep the same alignments. wfmash `-n` (mappings
 kept per query and target pair) is the larger side of a bounded
-`--num-mappings` (1 for `1:1`), else the number of input sequences.
+`--num-mappings` (1 for `1:1`), else wfmash's default, 1.
 
 What the `--sparsify` rules do:
 

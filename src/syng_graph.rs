@@ -950,7 +950,7 @@ pub fn build_gfa_from_paf_and_sequences(
     // Hand off to the shared seqwish induction pipeline.
     let aln_result = crate::commands::graph::AlignmentResult {
         fasta: combined_fasta.path().to_path_buf(),
-        joined: Some(combined_fasta.into_temp_path()),
+        temps: crate::commands::graph::temp_fasta(combined_fasta.into_temp_path())?,
         filtered_paf,
     };
     let mut gfa_buf: Vec<u8> = Vec::new();
