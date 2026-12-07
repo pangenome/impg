@@ -159,7 +159,9 @@ fn set_executable(path: &Path) {
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) {}
 
-/// Compile syng C files into libsyng.a and link it.
+/// Compile syng C files into libsyng.a and link it. ONElib.c is not among
+/// them: the onecode crate compiles the one ONElib that impg, fastga-rs and
+/// sweepga link, with the patches syng's copy carries.
 fn compile_syng() {
     let syng_dir = PathBuf::from("vendor/syng");
 
@@ -170,7 +172,6 @@ fn compile_syng() {
         "seqhash.c",
         "syncmerset.c",
         "seqio.c",
-        "ONElib.c",
         "utils.c",
         "array.c",
         "hash.c",
