@@ -353,6 +353,22 @@ canonical form, and the forward part is verified complete against the
 stored walk. The before-record stays reproducible under
 `IMPG_REALIGN_STORED_WALK_SKELETON` (the identity gate).
 
+**Removed (2026-12).** Since syncmers are selected on w + 1 s-mers
+(impg #363), both strands of a sequence select the same syncmers, so
+the canonical-scheme skeleton equals the stored walk: on yeast chrV
+and yeast11 every row, every bind-scaffolding range and every live
+bind position had 0 steps added, replaced or dropped inside the
+walk's own range. The canonical scheme also kept the syncmer at the
+one position just outside each end of a bind-scaffolding range
+(`lo - k` and `hi`) when its reverse complement was the canonical
+form; no lookup reads those positions. The pin skeleton and the bind
+scaffolding are now the stored walk (`walk_path_range`).
+`IMPG_REALIGN_STORED_WALK_SKELETON`, `--skeleton-out`,
+`--frame-audit-only`, the receipt `skeleton` object and the rows'
+frame tags are gone; the model strings end in `-walk` instead of
+`-frame`, and the precompute asset format is
+`impg-panel-precompute-loci/3`.
+
 **The diagnosis (all axis-partition rows, both components):** EVERY row
 is affected — chrI 4,472 rows (added 678,789 rc-frame-only anchors,
 dropped 735,805 stored positions whose canonical frame did not

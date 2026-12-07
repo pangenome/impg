@@ -31,8 +31,9 @@ impl AnchorScheme {
         match value {
             "syng" => Ok(AnchorScheme::Syng),
             "canonical" => Ok(AnchorScheme::Canonical),
-            _ => Err(io::Error::other(
-                "IMPG_ANCHOR_SCHEME must be 'syng' or 'canonical'",
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("IMPG_ANCHOR_SCHEME must be 'syng' or 'canonical', not {value:?}"),
             )),
         }
     }
@@ -40,15 +41,20 @@ impl AnchorScheme {
 
 /// The process-wide anchor scheme. Default: `canonical` (the collapsed
 /// production path). Set IMPG_ANCHOR_SCHEME=syng to run the historical
-/// extraction (the transition oracle; the strandfix-era baseline).
-pub fn anchor_scheme() -> AnchorScheme {
-    static SCHEME: std::sync::OnceLock<AnchorScheme> = std::sync::OnceLock::new();
-    *SCHEME.get_or_init(|| {
-        std::env::var("IMPG_ANCHOR_SCHEME")
-            .ok()
-            .and_then(|value| AnchorScheme::parse(&value).ok())
-            .unwrap_or(AnchorScheme::Canonical)
-    })
+/// extraction (the transition oracle; the strandfix-era baseline). Any
+/// other value is an error.
+pub fn anchor_scheme() -> io::Result<AnchorScheme> {
+    static SCHEME: std::sync::OnceLock<Result<AnchorScheme, String>> = std::sync::OnceLock::new();
+    SCHEME
+        .get_or_init(|| match std::env::var("IMPG_ANCHOR_SCHEME") {
+            Err(std::env::VarError::NotPresent) => Ok(AnchorScheme::Canonical),
+            Err(std::env::VarError::NotUnicode(value)) => Err(format!(
+                "IMPG_ANCHOR_SCHEME must be 'syng' or 'canonical', not {value:?}"
+            )),
+            Ok(value) => AnchorScheme::parse(&value).map_err(|e| e.to_string()),
+        })
+        .clone()
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
 /// Is the window's forward spelling its own canonical form (the same
@@ -88,7 +94,7 @@ pub fn window_is_canonical_forward(window: &[u8]) -> bool {
 /// should derive node-to-node subwalk keys from these records rather than
 /// `observed_pairs`.
 pub fn canonical_mem_records(panel: &SyngIndex, sequence: &[u8]) -> io::Result<Vec<Vec<u64>>> {
-    let tagged = match anchor_scheme() {
+    let tagged = match anchor_scheme()? {
         AnchorScheme::Syng => super::sample::collect_tagged_read(panel, sequence)?,
         AnchorScheme::Canonical => own_orientation_mem_records(panel, sequence)?,
     };
@@ -108,7 +114,7 @@ pub fn tagged_mem_records(
     panel: &SyngIndex,
     sequence: &[u8],
 ) -> io::Result<Vec<Vec<(i32, u64)>>> {
-    tagged_mem_records_scheme(panel, sequence, anchor_scheme())
+    tagged_mem_records_scheme(panel, sequence, anchor_scheme()?)
 }
 
 /// `tagged_mem_records` with an explicit scheme: every production record

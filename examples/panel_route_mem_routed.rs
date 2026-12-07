@@ -8932,7 +8932,7 @@ fn main() -> io::Result<()> {
     // legitimately differs (canonical qualification -> different MEM
     // boundaries/multiplicities), so the guard applies to the syng scheme
     // only (the reads-count identity is checked inside derive_read_chains).
-    if mem_records::anchor_scheme() == mem_records::AnchorScheme::Syng {
+    if mem_records::anchor_scheme()? == mem_records::AnchorScheme::Syng {
         let mut spot_checked = 0usize;
         for (record, &multiplicity) in records.iter() {
             if spot_checked >= 512 {
@@ -10834,8 +10834,8 @@ fn main() -> io::Result<()> {
                 "reads": sample_index.stats.reads,
                 "mem_records": sample_index.stats.mem_records,
                 "distinct_mems": sample_index.stats.distinct_mems,
-                "anchor_scheme": format!("{:?}", mem_records::anchor_scheme()),
-                "spot_checked_against_index": if mem_records::anchor_scheme()
+                "anchor_scheme": format!("{:?}", mem_records::anchor_scheme()?),
+                "spot_checked_against_index": if mem_records::anchor_scheme()?
                     == mem_records::AnchorScheme::Syng
                 {
                     records.len().min(512)

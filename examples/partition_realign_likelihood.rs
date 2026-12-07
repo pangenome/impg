@@ -1091,7 +1091,7 @@ fn main() -> io::Result<()> {
     // (the census's zero-gap measurement, asserted below) and carry
     // their own bases beyond it.
     let derive_started = Instant::now();
-    let scheme = impg::genome_inference::mem_records::anchor_scheme();
+    let scheme = impg::genome_inference::mem_records::anchor_scheme()?;
     // The derivation cache (assessment-side convenience only: the
     // derivation is a pure function of the FASTQ and the panel).
     fn write_derive_cache(

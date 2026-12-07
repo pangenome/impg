@@ -56,7 +56,7 @@ record; verified at the translation gate):
 ```json
 {
   "locus": 2, "partition": 2, "component": "S288C#0#chrMT",
-  "model": "anchor-realign-v2-marginal-frame-territory-locality",
+  "model": "anchor-realign-v2-marginal-walk-territory-locality",
   "diplotype": {
     "fold_indices": [0, 102],
     "paths": [

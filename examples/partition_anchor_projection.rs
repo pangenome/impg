@@ -1057,7 +1057,7 @@ fn main() -> io::Result<()> {
         )?;
         (tokens, lists, seqs, mults, records)
     } else {
-        let scheme = impg::genome_inference::mem_records::anchor_scheme();
+        let scheme = impg::genome_inference::mem_records::anchor_scheme()?;
         let mut key_index: BTreeMap<Vec<u64>, u32> = BTreeMap::new();
         let mut key_tokens: Vec<Vec<u64>> = Vec::new();
         let mut key_reads: Vec<Vec<usize>> = Vec::new();
