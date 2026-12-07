@@ -790,8 +790,26 @@ fn refine_ends_only(
         return None;
     }
 
-    // Interior anchors are trusted: refinement never cuts into them.
-    Some((refined_ts.min(hit.start), refined_te.max(hit.end)))
+    // Interior anchors are trusted: refinement never cuts into the
+    // anchored span inside the query region. Anchor parts outside the
+    // query region (padding, a syncmer crossing the region end) do not
+    // count: they would push the edge beyond the projected query end.
+    let mut anchored: Option<(u64, u64)> = None;
+    for a in &hit.anchors {
+        let q_lo = a.query_pos.max(query_region_start);
+        let q_hi = a.query_pos.saturating_add(syncmer_len).min(query_region_end);
+        if q_hi <= q_lo {
+            continue;
+        }
+        let t1 = project_query_to_target(q_lo, *a, hit.strand, syncmer_len, target_len);
+        let t2 = project_query_to_target(q_hi, *a, hit.strand, syncmer_len, target_len);
+        let (lo, hi) = (t1.min(t2), t1.max(t2));
+        anchored = Some(anchored.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
+    }
+    match anchored {
+        Some((lo, hi)) => Some((refined_ts.min(lo), refined_te.max(hi))),
+        None => Some((refined_ts, refined_te)),
+    }
 }
 
 /// Per-path strand dedupe: if a `+` and a `-` interval on the same
