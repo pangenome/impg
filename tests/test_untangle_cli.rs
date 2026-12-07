@@ -360,7 +360,8 @@ fn errors_are_reported() {
         &["untangle", "-a", "small.paf", "-q", "Z", "-w", "5k"],
     );
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("query sequence 'Z' is not in the index"));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("query sequence 'Z' is not in the alignments"));
 
     let out = run(tmp.path(), &["untangle", "-a", "small.paf", "-q", "A"]);
     assert!(!out.status.success(), "a segmentation is required");
@@ -400,6 +401,94 @@ fn errors_are_reported() {
         &["untangle", "-a", "small.paf", "-w", "5k", "-j", "1.5"],
     );
     assert!(!out.status.success());
+}
+
+/// `small.paf` plus a FASTA of A, B, C and of D, E, F, G, H, I without records.
+fn write_small_with_fasta(dir: &Path) {
+    write_small(dir);
+    let fasta: String = ["A", "B", "C", "D", "E", "F", "G", "H", "I"]
+        .iter()
+        .map(|n| format!(">{n}\n{}\n", "ACGT".repeat(2500)))
+        .collect();
+    fs::write(dir.join("small.fa"), fasta).unwrap();
+}
+
+#[test]
+fn names_without_records_are_skipped_with_one_warning() {
+    let tmp = TempDir::new().unwrap();
+    write_small_with_fasta(tmp.path());
+    fs::write(tmp.path().join("q.txt"), "D\nA\nE\n").unwrap();
+    fs::write(tmp.path().join("r.txt"), "D\nE\nF\nB\nG\nH\nI\n").unwrap();
+    let base = [
+        "untangle",
+        "-a",
+        "small.paf",
+        "--sequence-files",
+        "small.fa",
+        "-w",
+        "5k",
+    ];
+    let out = run(
+        tmp.path(),
+        &[&base[..], &["-Q", "q.txt", "-R", "r.txt"]].concat(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Skipped 2 of 3 query sequences without alignment records: D, E\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Skipped 6 of 7 target sequences without alignment records: D, E, F, G, H, ...\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        run_ok(tmp.path(), &[&base[..], &["-q", "A", "-r", "B"]].concat())
+    );
+}
+
+#[test]
+fn unknown_names_and_all_skipped_queries_are_errors() {
+    let tmp = TempDir::new().unwrap();
+    write_small_with_fasta(tmp.path());
+    let base = [
+        "untangle",
+        "-a",
+        "small.paf",
+        "--sequence-files",
+        "small.fa",
+        "-w",
+        "5k",
+    ];
+    let fails = |extra: &[&str], message: &str| {
+        let out = run(tmp.path(), &[&base[..], extra].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{extra:?} must fail");
+        assert!(stderr.contains(message), "{extra:?}: {stderr}");
+    };
+    // a typo is in neither the alignments nor the sequence files
+    fs::write(tmp.path().join("r.txt"), "B\nD\nZ\n").unwrap();
+    fails(
+        &["-R", "r.txt"],
+        "target sequence 'Z' is in neither the alignments nor the sequence files",
+    );
+    fails(
+        &["-q", "Z"],
+        "query sequence 'Z' is in neither the alignments nor the sequence files",
+    );
+    // every query skipped: nothing to do
+    fs::write(tmp.path().join("q.txt"), "D\nE\n").unwrap();
+    fails(
+        &["-Q", "q.txt"],
+        "none of the 2 query sequences has an alignment record",
+    );
+    fails(
+        &["-q", "D"],
+        "none of the 1 query sequences has an alignment record",
+    );
 }
 
 /// 24 sequences of 40 kb with 300 pseudo-random records (=, X and I/D ops).
