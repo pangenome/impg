@@ -307,18 +307,35 @@ pub fn chain_anchors_with_sweepga_scaffold_mass(
     out
 }
 
+/// A zero scaffold gap turns off SweepGA scaffold chaining altogether.
+fn check_max_chain_gap(max_chain_gap: u64) -> io::Result<()> {
+    if max_chain_gap == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "syng max chain gap must be at least 1 bp",
+        ));
+    }
+    Ok(())
+}
+
+/// The chain gap scales with the query, capped at `max_chain_gap`: on a
+/// long query, an uncapped gap joins dispersed repeat copies (Ty
+/// elements, subtelomeres) hundreds of kb apart into one chain.
+/// `drift_budget` and `target_span_cap` only feed the profile log.
 fn query_scaled_chain_limits(
     query_range_len: u64,
     extend_budget: u64,
     syncmer_len: u64,
     merge_distance: i32,
+    max_chain_gap: u64,
 ) -> (u64, u64, u64) {
     let merge_gap = merge_distance.max(0) as u64;
     let chain_slop = extend_budget.max(merge_gap);
     let chain_gap = query_range_len
         .saturating_add(chain_slop)
         .max(extend_budget.saturating_mul(3))
-        .max(syncmer_len);
+        .max(syncmer_len)
+        .min(max_chain_gap);
     let drift_budget = query_range_len
         .saturating_add(chain_slop)
         .max(chain_slop)
@@ -1022,6 +1039,7 @@ pub fn one_hop_ext_visited(
         visited_nodes,
         SyngSeedFilter::default(),
         -1,
+        DEFAULT_MAX_CHAIN_GAP_BP,
         sequence_index,
     )
 }
@@ -1041,9 +1059,11 @@ pub fn one_hop_ext_visited_with_seed_filter(
     visited_nodes: Option<&mut FxHashSet<u32>>,
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
+    max_chain_gap: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<HomologousInterval>> {
     use std::time::Instant;
+    check_max_chain_gap(max_chain_gap)?;
     let prof = std::env::var("SYNG_PROFILE").is_ok();
     let t0 = Instant::now();
     let hits = syng_index.query_region_with_anchors_ext_visited_seed_filtered(
@@ -1062,8 +1082,13 @@ pub fn one_hop_ext_visited_with_seed_filter(
     let query_range_len = query_end.saturating_sub(query_start);
     let t1 = Instant::now();
     let total_anchors: usize = hits.iter().map(|h| h.anchors.len()).sum();
-    let (chain_gap, drift_budget, target_span_cap) =
-        query_scaled_chain_limits(query_range_len, extend_budget, syncmer_len, merge_distance);
+    let (chain_gap, drift_budget, target_span_cap) = query_scaled_chain_limits(
+        query_range_len,
+        extend_budget,
+        syncmer_len,
+        merge_distance,
+        max_chain_gap,
+    );
     // Filter chains by a length-scaled anchor-count model. The default
     // estimates how many exact syncmers should survive at high identity and
     // requires a fraction of that, so short queries stay sensitive while
@@ -1263,6 +1288,11 @@ fn attach_target_neighbors(
 /// `--syng-extend-budget`.
 pub const DEFAULT_EXTEND_BUDGET_BP: u64 = 1_000;
 
+/// Default cap (bp) on the query and target gap between syncmer blocks
+/// chained in syng queries. Matches the default on the CLI's
+/// `--syng-max-chain-gap`.
+pub const DEFAULT_MAX_CHAIN_GAP_BP: u64 = 50_000;
+
 /// Run a multihop syng-seeded homology query.
 pub fn query_transitive(
     syng_index: &SyngIndex,
@@ -1387,6 +1417,7 @@ pub fn query_transitive_ext(
         min_chain_fraction,
         SyngSeedFilter::default(),
         merge_distance,
+        DEFAULT_MAX_CHAIN_GAP_BP,
         sequence_index,
     )
 }
@@ -1407,8 +1438,10 @@ pub fn query_transitive_ext_with_seed_filter(
     min_chain_fraction: f64,
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
+    max_chain_gap: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<HomologousInterval>> {
+    check_max_chain_gap(max_chain_gap)?;
     let mut visited: FxHashSet<(String, u64, u64, char)> = FxHashSet::default();
     visited.insert((query_name.to_string(), query_start, query_end, '+'));
     // Shared across all hops: any syncmer node consumed at an earlier hop
@@ -1445,6 +1478,7 @@ pub fn query_transitive_ext_with_seed_filter(
                 Some(&mut visited_nodes),
                 seed_filter,
                 merge_distance,
+                max_chain_gap,
                 sequence_index,
             ) {
                 Ok(h) => h,
@@ -1899,8 +1933,16 @@ mod tests {
     fn query_scaled_chain_limits_do_not_treat_alignment_budget_as_sv_budget() {
         let query_len = 83_361;
         let extend_budget = 1_000;
-        let (_gap, _drift, span_cap) =
-            query_scaled_chain_limits(query_len, extend_budget, TEST_SYNCMER_LEN, 10_000);
+        // Large CNV/SV alleles, such as C4, are kept in one chain by raising
+        // the chain gap cap above the default.
+        let max_chain_gap = 1_000_000;
+        let (_gap, _drift, span_cap) = query_scaled_chain_limits(
+            query_len,
+            extend_budget,
+            TEST_SYNCMER_LEN,
+            10_000,
+            max_chain_gap,
+        );
         assert!(
             span_cap > query_len + 100_000,
             "C4-scale queries need enough target span to retain local CNV/SV alleles"
@@ -1916,8 +1958,14 @@ mod tests {
         let query_len = 1_000;
         let extend_budget = 100;
         let merge_distance = 10_000;
-        let (gap, drift, span_cap) =
-            query_scaled_chain_limits(query_len, extend_budget, TEST_SYNCMER_LEN, merge_distance);
+        let max_chain_gap = 1_000_000;
+        let (gap, drift, span_cap) = query_scaled_chain_limits(
+            query_len,
+            extend_budget,
+            TEST_SYNCMER_LEN,
+            merge_distance,
+            max_chain_gap,
+        );
         assert!(
             gap >= query_len + merge_distance as u64,
             "-d should widen the pre-refinement chain gap"
