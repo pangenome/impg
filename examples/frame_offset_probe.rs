@@ -1,7 +1,7 @@
 //! THE FRAME-OFFSET PROBE (the global-panel call mode's convention
 //! oracle): does the AGC slice fetched at the record header's interval
 //! align with the global panel's own walk over that interval? The
-//! canonical anchor walk of the fetched content must place its anchors
+//! anchor walk of the fetched content must place its anchors
 //! at exactly the panel walk's steps (position + node) — any constant
 //! offset names the convention, fail-closed.
 use clap::Parser;
@@ -55,7 +55,7 @@ fn main() -> std::io::Result<()> {
             eprintln!("{label}: fetched {} bases (expected {length})", content.len());
             continue;
         }
-        let walk = mem_records::canonical_anchor_walk(&panel, &content)?;
+        let walk = mem_records::raw_matched_syncmers(&panel, &content)?;
         let steps: BTreeMap<u64, i32> = panel
             .walk_path_range(path_idx, s, s + length)?
             .into_iter()

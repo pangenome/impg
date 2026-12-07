@@ -17,7 +17,9 @@ use std::io;
 /// position the syng selection of the frame that spells the canonical
 /// form forward — which is frame-free (the same physical k-mer gets the
 /// same decision in both frames), so one index serves both strands and
-/// the read side needs no orientation selection at all.
+/// the read side needs no orientation selection at all. Since syncmers are
+/// selected on w + 1 s-mers, both frames select the same syncmers, so the
+/// canonical anchors are the raw own-frame anchors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorScheme {
     Syng,
@@ -80,108 +82,6 @@ pub fn window_is_canonical_forward(window: &[u8]) -> bool {
     }
 }
 
-/// The canonical scheme's matched anchor walk of one sequence in its OWN
-/// frame: every position whose 63-mer qualifies under the canonical rule
-/// (its canonical form qualifies — the syng selection of the frame that
-/// spells the canonical form forward) AND is present in the panel's syncmer
-/// dictionary. Node signs are the dictionary's own (spelled in THIS frame);
-/// positions increase. Frame-free by construction: the reverse complement
-/// view yields exactly the mirrored, negated walk.
-pub fn canonical_anchor_walk(panel: &SyngIndex, sequence: &[u8]) -> io::Result<Vec<(i32, u64)>> {
-    let k = panel.syncmer_length_bp() as usize;
-    if sequence.len() < k {
-        return Ok(Vec::new());
-    }
-    let length = sequence.len() as u64;
-    let k_u64 = k as u64;
-    let forward = raw_matched_syncmers(panel, sequence)?;
-    let reverse_sequence = crate::graph::reverse_complement(sequence);
-    let reverse = raw_matched_syncmers(panel, &reverse_sequence)?;
-
-    let Some(max_q) = length.checked_sub(k_u64) else {
-        return Ok(Vec::new());
-    };
-    // `raw_matched_syncmers` emits ascending query positions. Reversing `reverse`
-    // yields ascending forward-frame positions `length - k - q`, so a single
-    // two-pointer merge selects every canonical position without BTree allocations.
-    let mut out = Vec::with_capacity(forward.len().max(reverse.len()));
-    let mut fi = 0usize;
-    let mut ri = reverse.len();
-    if let Some(&(_, q)) = reverse.iter().find(|&&(_, q)| q > max_q) {
-        return Err(io::Error::other(format!(
-            "reverse syncmer position {q} exceeds {max_q}"
-        )));
-    }
-    while fi < forward.len() || ri > 0 {
-        let f_pos = forward.get(fi).map(|&(_, p)| p);
-        let r_pos = if ri > 0 {
-            Some(max_q - reverse[ri - 1].1)
-        } else {
-            None
-        };
-        let position = match (f_pos, r_pos) {
-            (Some(fp), Some(rp)) => fp.min(rp),
-            (Some(fp), None) => fp,
-            (None, Some(rp)) => rp,
-            (None, None) => break,
-        };
-        let mut f_node = None;
-        while fi < forward.len() && forward[fi].1 == position {
-            f_node = Some(forward[fi].0);
-            fi += 1;
-        }
-        let mut r_node = None;
-        while ri > 0 && max_q - reverse[ri - 1].1 == position {
-            // Keep the last occurrence in `reverse` forward order, matching `BTreeMap`.
-            if r_node.is_none() {
-                r_node = Some(-reverse[ri - 1].0);
-            }
-            ri -= 1;
-        }
-        let start = position as usize;
-        let Some(window) = sequence.get(start..start + k) else {
-            continue;
-        };
-        let chosen = if window_is_canonical_forward(window) {
-            f_node
-        } else {
-            r_node
-        };
-        if let Some(node) = chosen {
-            out.push((node, position));
-        }
-    }
-    Ok(out)
-}
-
-/// The canonical scheme's maximal-MEM records of one sequence in its own
-/// frame: GBWT walks over the canonical anchor walk (the same chaining
-/// `collect_tagged_read` applies, without any orientation selection — the
-/// canonical anchors are frame-free, so both orientation views yield the
-/// same records up to mirroring, measured zero additions on real reads).
-pub fn canonical_tagged_mem_records(
-    panel: &SyngIndex,
-    sequence: &[u8],
-) -> io::Result<Vec<super::sample::TaggedWalk>> {
-    let walk: Vec<crate::syng::SyngWalkStep> = canonical_anchor_walk(panel, sequence)?
-        .into_iter()
-        .map(|(signed_node, bp_pos)| crate::syng::SyngWalkStep {
-            signed_node,
-            bp_pos,
-        })
-        .collect();
-    let mut records = Vec::new();
-    for mem in panel.gbwt_mems_for_walk(&walk)? {
-        records.push(
-            walk[mem.step_start..mem.step_end]
-                .iter()
-                .map(|step| (step.signed_node, step.bp_pos))
-                .collect(),
-        );
-    }
-    Ok(records)
-}
-
 /// Return the complete canonical maximal-MEM records retained for one read.
 /// Coordinates and read identity are intentionally absent, matching
 /// `WeightedBwt` construction exactly. Experimental variable-length scorers
@@ -190,7 +90,7 @@ pub fn canonical_tagged_mem_records(
 pub fn canonical_mem_records(panel: &SyngIndex, sequence: &[u8]) -> io::Result<Vec<Vec<u64>>> {
     let tagged = match anchor_scheme() {
         AnchorScheme::Syng => super::sample::collect_tagged_read(panel, sequence)?,
-        AnchorScheme::Canonical => canonical_tagged_mem_records(panel, sequence)?,
+        AnchorScheme::Canonical => own_orientation_mem_records(panel, sequence)?,
     };
     tagged
         .iter()
@@ -223,7 +123,7 @@ pub fn tagged_mem_records_scheme(
 ) -> io::Result<Vec<Vec<(i32, u64)>>> {
     match scheme {
         AnchorScheme::Syng => super::sample::collect_tagged_read(panel, sequence),
-        AnchorScheme::Canonical => canonical_tagged_mem_records(panel, sequence),
+        AnchorScheme::Canonical => own_orientation_mem_records(panel, sequence),
     }
 }
 
@@ -281,22 +181,7 @@ pub fn own_orientation_mem_records(
     panel: &crate::syng::SyngIndex,
     sequence: &[u8],
 ) -> io::Result<Vec<Vec<(i32, u64)>>> {
-    own_orientation_mem_records_scheme(panel, sequence, anchor_scheme())
-}
-
-/// `own_orientation_mem_records` with an explicit scheme: under
-/// `Canonical` the anchors are the canonical scheme's own-frame walk (the
-/// records the candidate predicted-profile machinery must simulate to stay
-/// coherent with the per-run re-derived evidence records).
-pub fn own_orientation_mem_records_scheme(
-    panel: &crate::syng::SyngIndex,
-    sequence: &[u8],
-    scheme: AnchorScheme,
-) -> io::Result<Vec<Vec<(i32, u64)>>> {
-    let raw = match scheme {
-        AnchorScheme::Syng => panel.raw_syncmers_in_sequence(sequence)?,
-        AnchorScheme::Canonical => canonical_anchor_walk(panel, sequence)?,
-    };
+    let raw = panel.raw_syncmers_in_sequence(sequence)?;
     let walk: Vec<crate::syng::SyngWalkStep> = raw
         .iter()
         .map(|&(signed_node, bp_pos)| crate::syng::SyngWalkStep {
@@ -322,7 +207,7 @@ mod tests {
     use crate::syng::SyncmerParams;
 
     #[test]
-    fn short_sequences_do_not_underflow_and_canonical_walk_mirrors() {
+    fn short_sequences_do_not_underflow() {
         let mut seed = 42u64;
         let seq: Vec<u8> = (0..180)
             .map(|_| {
@@ -339,17 +224,5 @@ mod tests {
             raw_mem_anchor_positions(&panel, &seq[..k - 1]).unwrap(),
             [Vec::<u64>::new(), Vec::<u64>::new()]
         );
-        assert!(canonical_anchor_walk(&panel, &seq[..k - 1]).unwrap().is_empty());
-
-        let fwd = canonical_anchor_walk(&panel, &seq).unwrap();
-        assert!(!fwd.is_empty());
-        let rc = crate::graph::reverse_complement(&seq);
-        let rev = canonical_anchor_walk(&panel, &rc).unwrap();
-        let expected_rev: Vec<(i32, u64)> = fwd
-            .iter()
-            .rev()
-            .map(|&(node, pos)| (-node, seq.len() as u64 - k as u64 - pos))
-            .collect();
-        assert_eq!(rev, expected_rev);
     }
 }

@@ -10,8 +10,8 @@
 //! "conserved-elsewhere k-mer" class). This probe receipts that
 //! difference at the exact band, against any panel:
 //!
-//!   - the canonical anchor walk (the expressibility map's own rule —
-//!     `mem_records::canonical_anchor_walk`) over a stated slice, and
+//!   - the anchor walk (the expressibility map's own rule —
+//!     `mem_records::raw_matched_syncmers`) over a stated slice, and
 //!   - the raw dictionary membership of every k-mer in a stated band
 //!     (both orientations, with the node id the dictionary returns).
 //!
@@ -73,15 +73,15 @@ fn main() -> std::io::Result<()> {
         seq.len()
     );
 
-    // (a) The canonical anchor walk over the slice — the expressibility
+    // (a) The anchor walk over the slice — the expressibility
     // map's own extraction rule, verbatim.
-    let walk = mem_records::canonical_anchor_walk(&panel, &seq)?;
+    let walk = mem_records::raw_matched_syncmers(&panel, &seq)?;
     let band: Vec<(i32, u64)> = walk
         .iter()
         .filter(|&(_, pos)| *pos >= lo && *pos < hi)
         .copied()
         .collect();
-    println!("## canonical_anchor_walk anchors in [{lo},{hi}): {}", band.len());
+    println!("## anchor walk anchors in [{lo},{hi}): {}", band.len());
     for (node, pos) in band {
         println!("walk\t{pos}\t{node}");
     }
