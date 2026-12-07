@@ -3087,7 +3087,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=97e40722a8aa2f246ebb58fdec85840fc0e8d968#97e40722a8aa2f246ebb58fdec85840fc0e8d968"
+source = "git+https://github.com/pangenome/sweepga?rev=38c9580f0f94bf1a6738ff38e1f5799033280dd4#38c9580f0f94bf1a6738ff38e1f5799033280dd4"
 dependencies = [
  "anyhow",
  "byteorder",
