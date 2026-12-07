@@ -574,3 +574,156 @@ fn partition_compiler_quantitative_rethread_reconstruct_and_fail_closed_cli() {
         hits.len()
     );
 }
+#[test]
+fn partition_compiler_boundary_support_absent_from_catalog_invalidates_local_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let panel_path = root.join("panel.syng");
+    let a = dna(2400, 17);
+    let mut b = dna(2400, 29);
+    b[1125..1275].copy_from_slice(&a[450..600]);
+    let sequences = vec![("A#0#chr1".into(), a.clone()), ("B#0#chr1".into(), b)];
+    SyngIndex::build(SyncmerParams::default(), sequences.clone().into_iter())
+        .save(p(&panel_path))
+        .unwrap();
+    let sources = root.join("sources.fa");
+    let text: String = sequences
+        .iter()
+        .map(|(name, dna)| format!(">{name}\n{}\n", String::from_utf8_lossy(dna)))
+        .collect();
+    fs::write(&sources, text).unwrap();
+    let i = |name, start, end| json!({"path":name,"start":start,"end":end,"strand":null});
+    let groups = root.join("groups.json");
+    genome::write_json(&groups,&json!({"version":1,"groups":[
+        {"id":"g0","scaffold":null,"occurrences":[i("A#0#chr1",0,1200),i("B#0#chr1",0,1200)]},
+        {"id":"g1","scaffold":null,"occurrences":[i("A#0#chr1",1200,2400),i("B#0#chr1",1200,2400)]}]})).unwrap();
+    let catalog = root.join("catalog");
+    run(
+        &[
+            "genome-infer",
+            "build-catalog",
+            "--panel",
+            p(&panel_path),
+            "--groups",
+            p(&groups),
+            "--out-dir",
+            p(&catalog),
+        ],
+        true,
+    );
+    // A stale catalog lacks B's copies across the g0/g1 boundary at 1200, so it
+    // gives g0 the features whose only other copy lies inside A's g0 occurrence.
+    let mut stale = genome::load_catalog(&catalog.join("catalog.json")).unwrap();
+    let occurrences = &stale.occurrences;
+    let mut owned = Vec::new();
+    for (f, feature) in stale.features.iter_mut().enumerate() {
+        let (inside, crossing): (Vec<_>, Vec<_>) = feature
+            .locations
+            .iter()
+            .partition(|l| !l.containing_occurrences.is_empty());
+        if feature.exclusion_reasons == ["boundary-crossing"]
+            && !crossing.is_empty()
+            && !inside.is_empty()
+            && inside
+                .iter()
+                .flat_map(|l| &l.containing_occurrences)
+                .all(|&o| occurrences[o].group == 0)
+        {
+            feature
+                .locations
+                .retain(|l| !l.containing_occurrences.is_empty());
+            feature.owning_group = Some(0);
+            feature.exclusion_reasons.clear();
+            owned.push(f);
+        }
+    }
+    assert!(
+        !owned.is_empty(),
+        "fixture has no g0 feature crossing the boundary in B"
+    );
+    let legacy = root.join("stale-catalog.json");
+    genome::save_catalog(&legacy, &stale).unwrap();
+    let observations = root.join("observations");
+    run(
+        &[
+            "genome-infer",
+            "build-partition-observations",
+            "--panel",
+            p(&panel_path),
+            "--catalog",
+            p(&legacy),
+            "--sources",
+            p(&sources),
+            "--read-lengths",
+            "150",
+            "--out-dir",
+            p(&observations),
+        ],
+        true,
+    );
+    let hits = rows(&observations.join("incidences.jsonl"));
+    for f in &owned {
+        assert!(
+            hits.iter()
+                .any(|h| h["feature"] == *f && h["group"].is_null()),
+            "the raw scan missed the boundary-crossing copy of feature {f}"
+        );
+    }
+    let reads = root.join("reads.fa");
+    let text: String = (0..=a.len() - 150)
+        .map(|s| format!(">r\n{}\n", String::from_utf8_lossy(&a[s..s + 150])))
+        .collect();
+    fs::write(&reads, text).unwrap();
+    let sample = root.join("sample");
+    run(
+        &[
+            "genome-infer",
+            "build-sample",
+            "--panel",
+            p(&panel_path),
+            "--reads",
+            p(&reads),
+            "--out-dir",
+            p(&sample),
+        ],
+        true,
+    );
+    let calls = root.join("calls");
+    run(
+        &[
+            "genome-infer",
+            "genotype-partitions",
+            "--panel",
+            p(&panel_path),
+            "--observations",
+            p(&observations),
+            "--sample",
+            p(&sample.join("sample.membwt")),
+            "--haploid-depth",
+            "150",
+            "--background",
+            "0.1",
+            "--max-mean-deviance",
+            "10",
+            "--allow-unvalidated-catalog",
+            "--out-dir",
+            p(&calls),
+        ],
+        true,
+    );
+    let ledger = rows(&calls.join("factor-ledger.jsonl"));
+    for f in &owned {
+        let row = ledger.iter().find(|r| r["feature"] == *f).unwrap();
+        assert!(
+            row["original_owner"] == 0
+                && row["owner"].is_null()
+                && row["exclusion_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "boundary-crossing"),
+            "boundary support absent from the catalog must invalidate the original local owner: {row}"
+        );
+    }
+    eprintln!("stale g0 features invalidated by boundary support: {owned:?}");
+}
