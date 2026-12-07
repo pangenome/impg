@@ -297,12 +297,14 @@ mod tests {
 
     #[test]
     fn reverse_complement_selects_the_same_syncmers() {
-        let mut state = 42u32;
+        let mut state = 42u64;
         let mut dna = |len: usize| -> Vec<u8> {
             (0..len)
                 .map(|_| {
-                    state = state.wrapping_mul(1103515245).wrapping_add(12345);
-                    b"ACGT"[((state >> 16) % 4) as usize]
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    b"ACGT"[(state >> 62) as usize]
                 })
                 .collect()
         };

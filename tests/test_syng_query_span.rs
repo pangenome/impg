@@ -8,11 +8,13 @@
 
 fn mk_seq(len: usize, seed: u32) -> Vec<u8> {
     let bases = [b'A', b'C', b'G', b'T'];
-    let mut state = seed;
+    let mut state = seed as u64;
     (0..len)
         .map(|_| {
-            state = state.wrapping_mul(1103515245).wrapping_add(12345);
-            bases[((state >> 16) % 4) as usize]
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            bases[(state >> 62) as usize]
         })
         .collect()
 }

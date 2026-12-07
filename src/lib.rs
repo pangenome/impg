@@ -1379,10 +1379,12 @@ mod tests {
     fn make_test_sequence(len: usize, seed: u8) -> Vec<u8> {
         let bases = [b'A', b'C', b'G', b'T'];
         let mut seq = Vec::with_capacity(len);
-        let mut state: u32 = seed as u32;
+        let mut state: u64 = seed as u64;
         for _ in 0..len {
-            state = state.wrapping_mul(1103515245).wrapping_add(12345);
-            seq.push(bases[((state >> 16) % 4) as usize]);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seq.push(bases[(state >> 62) as usize]);
         }
         seq
     }
