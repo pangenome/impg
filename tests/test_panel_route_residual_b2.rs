@@ -954,9 +954,10 @@ fn interior_witness_extension(
         &root.join("extension-summary.json"),
         &json!({"status":result.as_ref().err().map(|e|e.to_string()).unwrap_or_else(||if witness.is_some(){"positive_witness_not_exhausted".into()}else{"filtered_domain_exhausted_without_witness".into()}),"constructed_total":constructed,"filtered_out_baselines":skipped,"examined_baselines":examined,"meter":meter,"witness":witness,"unfiltered_expanded_domain_exhausted":false,"profiles_computed":0,"objectives_computed":0}),
     );
-    // This preserves an INCOMPLETE diagnostic stop, not the failed positive
-    // capability gate. The original required-positive executable/log is retained.
-    assert_eq!(result.unwrap_err().to_string(), "budget: work");
+    // Each word is declared once per strand, so the filtered domain is exhausted
+    // within the work budget: no baseline has opposite counterparts at its seams.
+    result.unwrap();
+    assert!(skipped > 0 && examined == 0);
     assert!(witness.is_none());
 }
 fn ledger(root: &Path) -> Vec<serde_json::Value> {
