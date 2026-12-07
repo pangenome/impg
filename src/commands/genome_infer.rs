@@ -1075,14 +1075,13 @@ pub fn run(command: Command) -> io::Result<()> {
             // precompute step. An existing asset of the CURRENT format is
             // REUSED loudly, never rebuilt per invocation (the
             // routes-inventory precedent: a panel-side asset is built once;
-            // remove it to rebuild). A format-/1 asset (slice 1's, without
-            // the bind-scaffolding section) is UPGRADED loudly — rebuilt
-            // in place so the bind scaffolding is keyed and served.
+            // remove it to rebuild). An asset of an older format is
+            // UPGRADED loudly — rebuilt in place.
             let out_dir = out_dir
                 .unwrap_or_else(|| partition_graphs.join("panel-precompute-loci"));
             if out_dir.join("manifest.json").is_file() {
                 let manifest_format = panel_precompute_format(&out_dir);
-                if manifest_format.as_deref() == Some("impg-panel-precompute-loci/2") {
+                if manifest_format.as_deref() == Some(realign_score::PANEL_PRECOMPUTE_FORMAT) {
                     println!(
                         "=== panel-precompute: the per-locus precompute asset {} exists — REUSED \
                          (built once per panel; remove it to rebuild)",
@@ -1091,10 +1090,11 @@ pub fn run(command: Command) -> io::Result<()> {
                     return Ok(());
                 }
                 println!(
-                    "=== panel-precompute: the existing asset {} is format {:?} (slice 1's) — \
-                     REBUILDING with the bind-scaffolding section (the once-per-panel price)",
+                    "=== panel-precompute: the existing asset {} is format {:?}, not {:?} — \
+                     REBUILDING (the once-per-panel price)",
                     out_dir.display(),
-                    manifest_format.unwrap_or_else(|| "unreadable".to_string())
+                    manifest_format.unwrap_or_else(|| "unreadable".to_string()),
+                    realign_score::PANEL_PRECOMPUTE_FORMAT
                 );
             } else {
                 println!(
@@ -1176,12 +1176,7 @@ pub fn run(command: Command) -> io::Result<()> {
                     out: out_dir.join("instrument-receipt.jsonl"),
                     exactness_out: out_dir.join("instrument-receipt.exactness.jsonl"),
                     exactness_sample: 100,
-                    // The committed runner's artifact set verbatim: the
-                    // skeleton sidecar is part of the receipt-of-record
-                    // layout the checker consumes.
-                    skeleton_out: Some(out_dir.join("instrument-receipt.skeleton.jsonl")),
                     anatomy_out: None,
-                    frame_audit_only: false,
                     rss_budget_gib,
                     selection,
                     product_calls: Some(out_dir.join("calls.jsonl")),
@@ -2164,13 +2159,12 @@ pub fn run(command: Command) -> io::Result<()> {
             // <partition-graphs>/panel-precompute-loci — the
             // once-per-panel price the CALL step's serve amortizes to
             // zero per sample. An asset of the CURRENT format is REUSED
-            // loudly (the routes-inventory precedent); a slice-1 /1
-            // asset is UPGRADED loudly (rebuilt with the
-            // bind-scaffolding section); the call falls back to the
-            // live path loudly on any content-key mismatch.
+            // loudly (the routes-inventory precedent); an asset of an
+            // older format is UPGRADED loudly (rebuilt); the call falls
+            // back to the live path loudly on any content-key mismatch.
             let precompute_dir = partition_graphs.join("panel-precompute-loci");
             let precompute_format = panel_precompute_format(&precompute_dir);
-            if precompute_format.as_deref() == Some("impg-panel-precompute-loci/2") {
+            if precompute_format.as_deref() == Some(realign_score::PANEL_PRECOMPUTE_FORMAT) {
                 println!(
                     "=== panel-prep: the per-locus precompute asset {} exists — REUSED \
                      (built once per panel)",
@@ -2179,10 +2173,11 @@ pub fn run(command: Command) -> io::Result<()> {
             } else {
                 if precompute_format.is_some() {
                     println!(
-                        "=== panel-prep: the existing asset {} is format {:?} (slice 1's) — \
-                         REBUILDING with the bind-scaffolding section",
+                        "=== panel-prep: the existing asset {} is format {:?}, not {:?} — \
+                         REBUILDING",
                         precompute_dir.display(),
-                        precompute_format.unwrap()
+                        precompute_format.unwrap(),
+                        realign_score::PANEL_PRECOMPUTE_FORMAT
                     );
                 } else {
                     println!(

@@ -155,7 +155,7 @@ pub fn derive_read_chains(
     expected: &sample::SampleStats,
     rss: &mut genome::PeriodicRssGuard,
 ) -> io::Result<ReadChains> {
-    derive_read_chains_scheme(panel, reads, expected, rss, mem_records::anchor_scheme())
+    derive_read_chains_scheme(panel, reads, expected, rss, mem_records::anchor_scheme()?)
 }
 
 /// `derive_read_chains` with an explicit anchor scheme. Under `Syng` the
