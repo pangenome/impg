@@ -607,25 +607,28 @@ fn public_reverse_shared_counts_and_unready_inventory_exploration() {
         search::geometry::reciprocal(&base, 0, lo, hi, &donor, 1).unwrap(),
         search::geometry::Reciprocal::UnsupportedOppositeStrand
     ));
-    // Keep the coincidentally valid opposite-strand example: unsupported is NOT
-    // a declaration of infeasibility under the unchanged public model.
-    let (lo, hi, donor, parent) = patch(
+    // Selection does not depend on the strand, so the opposite-strand swap that
+    // was valid by coincidence (twin ports one base apart) now misses a port.
+    let (lo, hi, donor, _) = patch(
         &mut evaluator,
         &base,
         length / 4,
         3 * length / 4,
         &mut meter,
     );
-    let valid = old_swap(&base, lo, hi, &donor);
-    evaluator.validate_assignment(&valid).unwrap();
+    let swap = old_swap(&base, lo, hi, &donor);
+    assert_eq!(
+        evaluator
+            .validate_assignment(&swap)
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("undeclared outgoing switch")
+    );
     assert!(matches!(
         search::geometry::reciprocal(&base, 0, lo, hi, &donor, 1).unwrap(),
         search::geometry::Reciprocal::UnsupportedOppositeStrand
     ));
-    write(
-        &f.root.join("valid-opposite-strand-deferred.json"),
-        &json!({"parent_task":parent,"assignment":valid,"public_feasible":true,"b1_constructor_support":false,"k":graph.k}),
-    );
     // Additional positive case, NOT a replacement for the failed paired case:
     // RC-derived donor belongs to a separate inventory and is unoccupied.
     let f = setup_variant(&root.join("reverse-single"), true, true, true);

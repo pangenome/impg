@@ -8,7 +8,8 @@
 //! 1. frame-freeness: the canonical anchor walk of rc(S) is exactly the
 //!    mirrored, negated walk of S (the rule is content-determined);
 //! 2. the canonical anchor set is a subset of the two frames' raw union
-//!    with single-frame-scale density (the twin index's collapse);
+//!    with single-frame-scale density; with strand-independent selection
+//!    both frames, their union and the canonical set are one set;
 //! 3. both orientation views of a record verify against a canonical step
 //!    index (a step set built by the canonical rule), where the syng-era
 //!    best-orientation record anchors could not (positions differ between
@@ -126,12 +127,11 @@ fn canonical_anchors_are_single_frame_subset_of_twin_union() {
             fwd.len(),
             rev.len()
         );
-        assert!(
-            canonical.len() * 2 <= union.len() + 16,
-            "the canonical selection must collapse the twin union: {} vs union {}",
-            canonical.len(),
-            union.len()
-        );
+        // Selection does not depend on the strand: both frames match the same
+        // anchors, so the union and the canonical walk are that one set.
+        assert_eq!(fwd, rev, "the two frames matched different anchors");
+        let canonical: std::collections::BTreeSet<(i32, u64)> = canonical.into_iter().collect();
+        assert_eq!(canonical, fwd);
     }
 }
 

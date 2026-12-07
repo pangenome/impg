@@ -71,7 +71,11 @@ struct SeqhashGuard(*mut syng_ffi::Seqhash);
 impl SeqhashGuard {
     fn new(params: SyncmerParams) -> io::Result<Self> {
         let seqhash = unsafe {
-            syng_ffi::impg_seqhashCreateSafe(params.k as i32, params.w as i32, params.seed as i32)
+            syng_ffi::impg_seqhashCreateSafe(
+                params.k as i32,
+                params.selection_window(),
+                params.seed as i32,
+            )
         };
         if seqhash.is_null() {
             return Err(io::Error::other("seqhashCreate returned null"));
@@ -289,5 +293,58 @@ mod tests {
         }
         let manual = sort_dedup_packed_syncmers(manual);
         assert_eq!(parallel, manual);
+    }
+
+    #[test]
+    fn reverse_complement_selects_the_same_syncmers() {
+        let mut state = 42u32;
+        let mut dna = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                    b"ACGT"[((state >> 16) % 4) as usize]
+                })
+                .collect()
+        };
+        let params = SyncmerParams::default();
+        let selected = |seq: &[u8]| {
+            let forward = sort_dedup_packed_syncmers(extract_packed_syncmers(params, seq).unwrap());
+            let reverse = sort_dedup_packed_syncmers(
+                extract_packed_syncmers(params, &crate::graph::reverse_complement(seq)).unwrap(),
+            );
+            (forward, reverse)
+        };
+        // 10 kb: bases 10000-20000 of the 20 kb test sequence (seed 42)
+        let (forward, reverse) = selected(&dna(20_000)[10_000..]);
+        let shared = forward
+            .iter()
+            .filter(|s| reverse.binary_search(s).is_ok())
+            .count();
+        eprintln!(
+            "syncmers: forward {} reverse {} shared {}",
+            forward.len(),
+            reverse.len(),
+            shared
+        );
+        assert!(forward.len() > 300, "forward selected {}", forward.len());
+        assert!(
+            forward == reverse,
+            "forward {} reverse {} shared {}",
+            forward.len(),
+            reverse.len(),
+            shared
+        );
+        // Short sequences, where a syncmer can start at the first base or end at the last
+        let differ = (63..=200)
+            .flat_map(|len| std::iter::repeat_n(len, 10))
+            .filter(|&len| {
+                let (forward, reverse) = selected(&dna(len));
+                forward != reverse
+            })
+            .count();
+        assert_eq!(
+            differ, 0,
+            "of 1380 short sequences, {differ} select other syncmers on the reverse strand"
+        );
     }
 }

@@ -150,9 +150,12 @@ fn partition_compiler_quantitative_rethread_reconstruct_and_fail_closed_cli() {
             assert_eq!(q[0], q[1]);
         }
     }
+    // Syncmer selection does not depend on the strand, so the reverse raw view
+    // finds no location the catalog lacks, and the reverse copy R is still found.
+    assert_eq!(recovered, 0, "raw views found locations the catalog lacks");
     assert!(
-        recovered > 0,
-        "native reverse-view recovery must be exercised"
+        hits.iter().any(|h| h["source"] == 2),
+        "no incidence on the reverse copy R"
     );
     assert!(hits.iter().any(|h| h["context_nonlocal"] == true));
     assert!(
@@ -243,17 +246,26 @@ fn partition_compiler_quantitative_rethread_reconstruct_and_fail_closed_cli() {
     let call_rows = read(&calls.join("calls.json"));
     assert_eq!(call_rows["model"], genome::observations::MODEL);
     assert_eq!(call_rows["catalog_payload_checksum"], Value::Null);
+    // The catalog already holds every boundary-crossing location (no strand-only
+    // features), so those features have no local owner and none is invalidated.
     assert!(
-        rows(&calls.join("factor-ledger.jsonl"))
+        hits.iter()
+            .filter(|h| h["group"].is_null())
+            .all(|h| old.features[h["feature"].as_u64().unwrap() as usize]
+                .owning_group
+                .is_none()),
+        "a boundary-crossing location kept a local owner"
+    );
+    assert!(
+        !rows(&calls.join("factor-ledger.jsonl"))
             .iter()
             .any(|f| f["original_owner"] == 0
-                && f["owner"].is_null()
                 && f["exclusion_reasons"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|r| r == "boundary-crossing")),
-        "new global boundary support must invalidate the original local owner"
+        "boundary support absent from the catalog invalidated a local owner"
     );
     let g0 = &call_rows["calls"][0];
     let bundles = g0["bundles"].as_array().unwrap();

@@ -4,7 +4,7 @@
 //! S and of rc(S), mirrors the rc positions (q -> L - 63 - q), and reports
 //! the symmetric difference. Also reports the content-only prediction: a
 //! 63-mer K (and its rc) should be selected iff the minimal canonical 8-mer
-//! hash over K's 8-mer offsets 0..55 is at offset 0 or 54 — computed
+//! hash over K's 8-mer offsets 0..56 is at offset 0 or 55 — computed
 //! independently in Rust from the same syng hash function.
 //!
 //! Usage: syncmer_mirror_probe [len] [seed]
@@ -55,8 +55,11 @@ fn raw_syncmer_positions(seq: &[u8], params: SyncmerParams) -> Vec<i32> {
 
     let mut positions = Vec::new();
     unsafe {
-        let sh =
-            syng_ffi::impg_seqhashCreateSafe(params.k as i32, params.w as i32, params.seed as i32);
+        let sh = syng_ffi::impg_seqhashCreateSafe(
+            params.k as i32,
+            params.selection_window(),
+            params.seed as i32,
+        );
         let sit = syng_ffi::syncmerIterator(
             sh,
             seq_buf.as_mut_ptr() as *mut std::os::raw::c_char,

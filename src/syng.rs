@@ -1592,6 +1592,19 @@ impl Default for SyncmerParams {
     }
 }
 
+impl SyncmerParams {
+    /// s-mers per closed-syncmer selection window: `w + 1`, as syng creates
+    /// its Seqhash (syng.c, syngmap.c: `params.w+1`). The window then spans
+    /// the whole `w + k` syncmer, so a sequence and its reverse complement
+    /// select the same syncmers.
+    pub fn selection_window(&self) -> i32 {
+        self.w
+            .checked_add(1)
+            .and_then(|window| i32::try_from(window).ok())
+            .unwrap_or_else(|| panic!("syncmer w {} does not fit a C int window", self.w))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SyngMetadata {
     version: u32,
@@ -1611,6 +1624,7 @@ impl SyngMetadata {
         writeln!(writer, "syncmer_k\t{}", self.params.k)?;
         writeln!(writer, "syncmer_w\t{}", self.params.w)?;
         writeln!(writer, "syncmer_seed\t{}", self.params.seed)?;
+        writeln!(writer, "syncmer_window\t{}", self.params.selection_window())?;
         writeln!(writer, "syncmer_length\t{}", self.params.k + self.params.w)?;
         writeln!(writer, "smer_length\t{}", self.params.k)?;
         writer.flush()
@@ -1636,6 +1650,7 @@ impl SyngMetadata {
         let mut syncmer_k = None;
         let mut syncmer_w = None;
         let mut syncmer_seed = None;
+        let mut syncmer_window = None;
 
         for (line_no, line) in reader.lines().enumerate() {
             let line = line?;
@@ -1663,6 +1678,9 @@ impl SyngMetadata {
                 "syncmer_k" => syncmer_k = Some(parse_metadata_u32(key, value, line_no + 1)?),
                 "syncmer_w" => syncmer_w = Some(parse_metadata_u32(key, value, line_no + 1)?),
                 "syncmer_seed" => syncmer_seed = Some(parse_metadata_u32(key, value, line_no + 1)?),
+                "syncmer_window" => {
+                    syncmer_window = Some(parse_metadata_u32(key, value, line_no + 1)?)
+                }
                 "syncmer_length" | "smer_length" => {}
                 _ => {
                     return Err(io::Error::new(
@@ -1719,6 +1737,29 @@ impl SyngMetadata {
                 io::ErrorKind::InvalidData,
                 "syng metadata syncmer length overflowed u32",
             ));
+        }
+        // Indexes without syncmer_window selected syncmers on w s-mers, so
+        // their syncmers differ between the two strands of a sequence.
+        let w = params.w;
+        match syncmer_window {
+            Some(window) if u64::from(window) == u64::from(w) + 1 => {}
+            Some(window) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{path}: syng metadata syncmer_window {window} is not syncmer_w {w} + 1"
+                    ),
+                ))
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{path}: syng index selected syncmers on {w} s-mers, not {w} + 1, so they \
+                         depend on the strand; rebuild it with `impg syng`"
+                    ),
+                ))
+            }
         }
 
         Ok(Self { version, params })
@@ -2272,7 +2313,11 @@ impl SyngMatcher {
         let params = metadata.params;
         let kmer_hash = read_kmer_hash_from_prefix(prefix)?;
         let seqhash = unsafe {
-            syng_ffi::impg_seqhashCreateSafe(params.k as i32, params.w as i32, params.seed as i32)
+            syng_ffi::impg_seqhashCreateSafe(
+                params.k as i32,
+                params.selection_window(),
+                params.seed as i32,
+            )
         };
         if seqhash.is_null() {
             unsafe { syng_ffi::kmerHashDestroy(kmer_hash) };
@@ -2299,7 +2344,7 @@ impl SyngMatcher {
         let seqhash = unsafe {
             syng_ffi::impg_seqhashCreateSafe(
                 self.params.k as i32,
-                self.params.w as i32,
+                self.params.selection_window(),
                 self.params.seed as i32,
             )
         };
@@ -2416,7 +2461,11 @@ impl SyngIndex {
             panic!("kmerHashCreate returned null");
         }
         let seqhash = unsafe {
-            syng_ffi::impg_seqhashCreateSafe(params.k as i32, params.w as i32, params.seed as i32)
+            syng_ffi::impg_seqhashCreateSafe(
+                params.k as i32,
+                params.selection_window(),
+                params.seed as i32,
+            )
         };
         if seqhash.is_null() {
             unsafe {
@@ -3067,7 +3116,11 @@ impl SyngIndex {
 
         // Create seqhash for future use (queries, incremental adds)
         let seqhash = unsafe {
-            syng_ffi::impg_seqhashCreateSafe(params.k as i32, params.w as i32, params.seed as i32)
+            syng_ffi::impg_seqhashCreateSafe(
+                params.k as i32,
+                params.selection_window(),
+                params.seed as i32,
+            )
         };
         if seqhash.is_null() {
             unsafe {
@@ -5875,7 +5928,7 @@ mod tests {
         unsafe {
             let sh = syng_ffi::impg_seqhashCreateSafe(
                 params.k as i32,
-                params.w as i32,
+                params.selection_window(),
                 params.seed as i32,
             );
             let it =
@@ -6895,6 +6948,7 @@ mod tests {
         assert!(meta.contains("syncmer_k\t6"));
         assert!(meta.contains("syncmer_w\t31"));
         assert!(meta.contains("syncmer_seed\t42"));
+        assert!(meta.contains("syncmer_window\t32"));
 
         let loaded = SyngIndex::load(prefix_str, SyncmerParams::default()).unwrap();
         assert_eq!(
@@ -6906,6 +6960,19 @@ mod tests {
             !matches.is_empty(),
             "loaded index should query with the saved non-default params"
         );
+
+        // Indexes selected on w s-mers (no syncmer_window) must be rebuilt.
+        let meta_path = format!("{}.syng.meta", prefix_str);
+        std::fs::write(&meta_path, meta.replace("syncmer_window\t32\n", "")).unwrap();
+        let error = SyngIndex::load(prefix_str, params).err().unwrap();
+        assert!(error.to_string().contains("rebuild"), "{error}");
+        std::fs::write(
+            &meta_path,
+            meta.replace("syncmer_window\t32", "syncmer_window\t31"),
+        )
+        .unwrap();
+        let error = SyngIndex::load(prefix_str, params).err().unwrap();
+        assert!(error.to_string().contains("syncmer_window 31"), "{error}");
 
         std::fs::remove_dir_all(&dir).ok();
     }
