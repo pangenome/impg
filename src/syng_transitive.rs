@@ -552,6 +552,19 @@ fn refine_ends_only(
     if hit.anchors.is_empty() {
         return None;
     }
+    // Neighbors bound extension beyond this chain's anchored span. A
+    // neighbor chain that overlaps this chain on the target (tandem
+    // copies) is not beyond it, so it bounds nothing.
+    let prev_target_end = if prev_target_end > hit.start {
+        0
+    } else {
+        prev_target_end
+    };
+    let next_target_start = if next_target_start < hit.end {
+        u64::MAX
+    } else {
+        next_target_start
+    };
     let mut a_first = hit.anchors[0];
     let mut a_last = hit.anchors[0];
     for &a in &hit.anchors {
@@ -777,7 +790,8 @@ fn refine_ends_only(
         return None;
     }
 
-    Some((refined_ts, refined_te))
+    // Interior anchors are trusted: refinement never cuts into them.
+    Some((refined_ts.min(hit.start), refined_te.max(hit.end)))
 }
 
 /// Per-path strand dedupe: if a `+` and a `-` interval on the same
