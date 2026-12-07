@@ -552,6 +552,19 @@ fn refine_ends_only(
     if hit.anchors.is_empty() {
         return None;
     }
+    // Neighbors bound extension beyond this chain's anchored span. A
+    // neighbor chain that overlaps this chain on the target (tandem
+    // copies) is not beyond it, so it bounds nothing.
+    let prev_target_end = if prev_target_end > hit.start {
+        0
+    } else {
+        prev_target_end
+    };
+    let next_target_start = if next_target_start < hit.end {
+        u64::MAX
+    } else {
+        next_target_start
+    };
     let mut a_first = hit.anchors[0];
     let mut a_last = hit.anchors[0];
     for &a in &hit.anchors {
@@ -594,12 +607,13 @@ fn refine_ends_only(
             .max(syncmer_len)
     };
     let small_slop = |query_gap: u64| -> u64 { (query_gap / 20).max(32).min(extend_budget) };
-    // Parallel-walk projection: for each edge, do BiWFA on at most
-    // `extend_budget` bp of query closest to the anchor (where drift is
-    // informative and alignment is cheap), then linearly extrapolate
-    // the remainder of the gap along the anchor's diagonal. BiWFA
-    // cost per call is bounded; long edges get the BiWFA refinement at
-    // the near edge plus colinear extension for the far reach.
+    // For each edge, do BiWFA on at most `extend_budget` bp of query
+    // closest to the anchor. The edge never moves further: query
+    // sequence beyond `extend_budget` from the outermost anchor has no
+    // syncmer or alignment support on this chain, and extrapolating
+    // along the anchor diagonal turned short repeat chains (Ty
+    // elements, subtelomeres, tandem copies) into chromosome-scale
+    // intervals. Raise `extend_budget` to reach further.
     //
     // Tiny gaps (< SKIP_BIWFA_MIN_GAP) skip BiWFA entirely — linear
     // drift over <64 bp is negligible.
@@ -610,10 +624,8 @@ fn refine_ends_only(
         '-' => Outer::Right,
         _ => return None,
     };
-    // BiWFA covers the last `biwfa_back_gap` bp before A_first; the
-    // remaining `linear_back_ext` bp are linear-extrapolated to qs.
+    // BiWFA covers the last `biwfa_back_gap` bp before A_first.
     let biwfa_back_gap = back_query_gap.min(extend_budget);
-    let linear_back_ext = back_query_gap - biwfa_back_gap;
     let back_biwfa_q_lo = a_first
         .query_pos
         .saturating_sub(biwfa_back_gap)
@@ -640,20 +652,6 @@ fn refine_ends_only(
                     .min(target_len),
             ),
             _ => (0, 0),
-        }
-    };
-    let linear_back_from = |anchor_t: u64| -> u64 {
-        // Linearly extend anchor_t by linear_back_ext along the
-        // a_first diagonal, then clip to neighbor/target bounds.
-        match hit.strand {
-            '+' => anchor_t
-                .saturating_sub(linear_back_ext)
-                .max(prev_target_end),
-            '-' => anchor_t
-                .saturating_add(linear_back_ext)
-                .min(next_target_start)
-                .min(target_len),
-            _ => anchor_t,
         }
     };
     let pure_linear_back = || -> u64 {
@@ -690,12 +688,11 @@ fn refine_ends_only(
             sequence_index,
             false,
         )?;
-        let t_at_biwfa_lo = match hit.strand {
-            '+' => ts + skip,
-            '-' => te.saturating_sub(skip),
-            _ => return None,
-        };
-        Some(linear_back_from(t_at_biwfa_lo))
+        match hit.strand {
+            '+' => Some(ts + skip),
+            '-' => Some(te.saturating_sub(skip)),
+            _ => None,
+        }
     };
     let back_result = try_back(small_slop(biwfa_back_gap)).or_else(|| try_back(extend_budget));
 
@@ -708,7 +705,6 @@ fn refine_ends_only(
         _ => return None,
     };
     let biwfa_fwd_gap = fwd_query_gap.min(extend_budget);
-    let linear_fwd_ext = fwd_query_gap - biwfa_fwd_gap;
     let fwd_biwfa_q_lo = a_last.query_pos.max(query_region_start);
     let fwd_biwfa_q_hi = a_last
         .query_pos
@@ -731,16 +727,6 @@ fn refine_ends_only(
                 a_last.target_pos.saturating_add(syncmer_len).min(target_len),
             ),
             _ => (0, 0),
-        }
-    };
-    let linear_fwd_from = |anchor_t: u64| -> u64 {
-        match hit.strand {
-            '+' => anchor_t
-                .saturating_add(linear_fwd_ext)
-                .min(next_target_start)
-                .min(target_len),
-            '-' => anchor_t.saturating_sub(linear_fwd_ext).max(prev_target_end),
-            _ => anchor_t,
         }
     };
     let pure_linear_fwd = || -> u64 {
@@ -777,12 +763,11 @@ fn refine_ends_only(
             sequence_index,
             false,
         )?;
-        let t_at_biwfa_hi = match hit.strand {
-            '+' => te.saturating_sub(skip),
-            '-' => ts + skip,
-            _ => return None,
-        };
-        Some(linear_fwd_from(t_at_biwfa_hi))
+        match hit.strand {
+            '+' => Some(te.saturating_sub(skip)),
+            '-' => Some(ts + skip),
+            _ => None,
+        }
     };
     let fwd_result = try_fwd(small_slop(biwfa_fwd_gap)).or_else(|| try_fwd(extend_budget));
 
@@ -805,7 +790,26 @@ fn refine_ends_only(
         return None;
     }
 
-    Some((refined_ts, refined_te))
+    // Interior anchors are trusted: refinement never cuts into the
+    // anchored span inside the query region. Anchor parts outside the
+    // query region (padding, a syncmer crossing the region end) do not
+    // count: they would push the edge beyond the projected query end.
+    let mut anchored: Option<(u64, u64)> = None;
+    for a in &hit.anchors {
+        let q_lo = a.query_pos.max(query_region_start);
+        let q_hi = a.query_pos.saturating_add(syncmer_len).min(query_region_end);
+        if q_hi <= q_lo {
+            continue;
+        }
+        let t1 = project_query_to_target(q_lo, *a, hit.strand, syncmer_len, target_len);
+        let t2 = project_query_to_target(q_hi, *a, hit.strand, syncmer_len, target_len);
+        let (lo, hi) = (t1.min(t2), t1.max(t2));
+        anchored = Some(anchored.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
+    }
+    match anchored {
+        Some((lo, hi)) => Some((refined_ts.min(lo), refined_te.max(hi))),
+        None => Some((refined_ts, refined_te)),
+    }
 }
 
 /// Per-path strand dedupe: if a `+` and a `-` interval on the same
