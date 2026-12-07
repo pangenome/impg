@@ -39,7 +39,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "allwave"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/allwave?rev=a145a311f2d341b0a7d3747c46fd197bb34177d4#a145a311f2d341b0a7d3747c46fd197bb34177d4"
+source = "git+https://github.com/pangenome/allwave?rev=19ef2ce59a5805ddf704cb43ebc716fa6f5b7033#19ef2ce59a5805ddf704cb43ebc716fa6f5b7033"
 dependencies = [
  "atty",
  "bio",
@@ -1738,7 +1738,7 @@ dependencies = [
 [[package]]
 name = "lib_wfa2"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/lib_wfa2?rev=787093a7880a26b1b9b25bdb038b899784e01c81#787093a7880a26b1b9b25bdb038b899784e01c81"
+source = "git+https://github.com/AndreaGuarracino/lib_wfa2?rev=b46edf73b0ae81aca02f55786a307f106509624e#b46edf73b0ae81aca02f55786a307f106509624e"
 
 [[package]]
 name = "libc"
@@ -3087,7 +3087,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=01ddbf11c9f3ac98518a09b45245863ffb1bd537#01ddbf11c9f3ac98518a09b45245863ffb1bd537"
+source = "git+https://github.com/pangenome/sweepga?rev=f27a9ec5a4192a39e31d864241c36912e889371d#f27a9ec5a4192a39e31d864241c36912e889371d"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3307,7 +3307,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 [[package]]
 name = "tpa"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/tpa?rev=f21b0127c46646d0e73657ddd3162d0417e5c3c1#f21b0127c46646d0e73657ddd3162d0417e5c3c1"
+source = "git+https://github.com/AndreaGuarracino/tpa?rev=c92dbfbbb610fd28f2d265338bdbaddd455d4983#c92dbfbbb610fd28f2d265338bdbaddd455d4983"
 dependencies = [
  "bgzip",
  "env_logger",
@@ -3323,7 +3323,7 @@ dependencies = [
 [[package]]
 name = "tracepoints"
 version = "0.1.0"
-source = "git+https://github.com/GuarracinoLab/tracepoints?rev=2aa427e774e66adab6e2a864f2ed2e865ca16f71#2aa427e774e66adab6e2a864f2ed2e865ca16f71"
+source = "git+https://github.com/GuarracinoLab/tracepoints?rev=a90d83cfaa0d1e6459911c4ab7966a41b180fc5e#a90d83cfaa0d1e6459911c4ab7966a41b180fc5e"
 dependencies = [
  "lib_wfa2",
 ]
