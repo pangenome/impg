@@ -53,12 +53,12 @@ ragc-core = { git = "https://github.com/AndreaGuarracino/ragc", rev = "ebfa5eb24
 onecode = { git = "https://github.com/pangenome/onecode-rs", rev = "e535096d12704e55487be51eacf2ec4e20289d85" }
 # Dependencies for TPA format (for alignments) support
 #tpa = { path = "/home/guarracino/git/tpa" }
-tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "f21b0127c46646d0e73657ddd3162d0417e5c3c1" }
+tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "c92dbfbbb610fd28f2d265338bdbaddd455d4983" }
 # Dependencies for 1ALN and TPA formats (for alignments) support
-lib_wfa2 = { git = "https://github.com/AndreaGuarracino/lib_wfa2", rev = "787093a7880a26b1b9b25bdb038b899784e01c81" }
+lib_wfa2 = { git = "https://github.com/AndreaGuarracino/lib_wfa2", rev = "b46edf73b0ae81aca02f55786a307f106509624e" }
 #lib_wfa2 = { path = "/home/guarracino/Dropbox/git//lib_wfa2"}
 #tracepoints = { path = "/home/guarracino/Dropbox/git/tracepoints"}
-tracepoints = { git = "https://github.com/GuarracinoLab/tracepoints", rev = "2aa427e774e66adab6e2a864f2ed2e865ca16f71" }
+tracepoints = { git = "https://github.com/GuarracinoLab/tracepoints", rev = "a90d83cfaa0d1e6459911c4ab7966a41b180fc5e" }
 
 # Dependencies for lace functionality
 handlegraph = { git = "https://github.com/chfi/rs-handlegraph", rev = "3ac575e4216ce16a16667503a8875e469a40a97a" }
@@ -69,7 +69,7 @@ zstd = { version = "0.13.3", features = ["zstdmt"] }
 gzp = "1.0.1"
 
 # Dependencies for graph building (sweepga + seqwish integration)
-sweepga = { git = "https://github.com/pangenome/sweepga", rev = "01ddbf11c9f3ac98518a09b45245863ffb1bd537", default-features = false }
+sweepga = { git = "https://github.com/pangenome/sweepga", rev = "f27a9ec5a4192a39e31d864241c36912e889371d", default-features = false }
 # build.rs copies wfmash and the FastGA utilities next to the impg binary. Both
 # crates export their binary directory as `links` metadata, which cargo passes
 # only to direct dependents (DEP_WFMASH_BINDIR, DEP_FASTGA_BINDIR), so they are
@@ -78,7 +78,7 @@ sweepga = { git = "https://github.com/pangenome/sweepga", rev = "01ddbf11c9f3ac9
 wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "072d07cccea3b16095e291c33cb0694c490a456a" }
 fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "0a0a2b9aba5833ca0d5c009cec7b4374f45bd54c" }
 seqwish = { git = "https://github.com/pangenome/seqwish", branch = "rust-3" }
-allwave = { git = "https://github.com/pangenome/allwave", rev = "a145a311f2d341b0a7d3747c46fd197bb34177d4", default-features = false }
+allwave = { git = "https://github.com/pangenome/allwave", rev = "19ef2ce59a5805ddf704cb43ebc716fa6f5b7033", default-features = false }
 
 # Dependencies for graph sorting
 gfasort = { git = "https://github.com/pangenome/gfasort", rev = "bd91280b23bfdbe0cb5db0bcfab326194159c109" }
