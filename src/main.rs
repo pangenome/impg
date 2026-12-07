@@ -5025,6 +5025,19 @@ GFA engine shorthand:
         #[clap(long, value_parser, default_value_t = 1_000)]
         syng_extend_budget: u64,
 
+        /// Maximum gap (bp), on the query and on the target, between
+        /// syncmer blocks joined into one syng chain. Without this cap
+        /// the gap grows with the query length, so on long queries
+        /// dispersed repeat copies (Ty elements, subtelomeric Y'
+        /// elements) hundreds of kb apart join into one chain that
+        /// spans all the sequence between them. Raise it above the
+        /// largest insertion or deletion expected between the query and
+        /// its homologs to keep large CNV/SV alleles, such as C4 copy
+        /// number variants, in one chain. Must be at least 1.
+        #[arg(help_heading = "Syng input")]
+        #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MAX_CHAIN_GAP_BP)]
+        syng_max_chain_gap: u64,
+
         /// Maximum adaptive minimum anchor count for a syng scaffold chain
         /// to be emitted. The effective threshold is estimated from query
         /// span, syncmer density, and 95% identity, then capped by this
@@ -6939,6 +6952,7 @@ fn run() -> io::Result<()> {
             syng_padding,
             syng_extension,
             syng_extend_budget,
+            syng_max_chain_gap,
             syng_min_chain_anchors,
             syng_min_chain_fraction,
             syng_seed_drop_top_fraction,
@@ -7222,6 +7236,7 @@ fn run() -> io::Result<()> {
                                     syng_min_chain_fraction,
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
+                                    syng_max_chain_gap,
                                     sequence_index.as_ref().unwrap(),
                                 )?
                             } else {
@@ -7300,6 +7315,7 @@ fn run() -> io::Result<()> {
                                         syng_min_chain_fraction,
                                         syng_seed_filter,
                                         query.effective_merge_distance(),
+                                        syng_max_chain_gap,
                                         seq_idx,
                                     )?
                                 } else {
@@ -7395,6 +7411,7 @@ fn run() -> io::Result<()> {
                                             syng_min_chain_fraction,
                                             syng_seed_filter,
                                             query.effective_merge_distance(),
+                                            syng_max_chain_gap,
                                             sequence_index.as_ref().unwrap(),
                                         )?
                                         } else {
@@ -7488,6 +7505,7 @@ fn run() -> io::Result<()> {
                                         syng_min_chain_fraction,
                                         syng_seed_filter,
                                         query.effective_merge_distance(),
+                                        syng_max_chain_gap,
                                         sequence_index.as_ref().unwrap(),
                                     )?
                                 } else {
@@ -7570,6 +7588,7 @@ fn run() -> io::Result<()> {
                                     syng_min_chain_fraction,
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
+                                    syng_max_chain_gap,
                                     seq_idx,
                                 )?
                             } else {
@@ -7616,6 +7635,7 @@ fn run() -> io::Result<()> {
                                     syng_min_chain_fraction,
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
+                                    syng_max_chain_gap,
                                     seq_idx,
                                 )?
                             } else {
