@@ -1694,7 +1694,7 @@ fn build_global_identity_node_map(
                 content.len()
             ),
         )?;
-        let walk = mem_records::canonical_anchor_walk(global, &content)?;
+        let walk = mem_records::raw_matched_syncmers(global, &content)?;
         for &(node, _position) in &walk {
             if node_map.insert(node, node)? {
                 expressibility_pairs += 1;
@@ -2901,8 +2901,8 @@ fn map_locus_sources(
         *offset_variants
             .entry(format!("delta={delta}"))
             .or_insert(0) += 1;
-        let local_walk = mem_records::canonical_anchor_walk(panel, record)?;
-        let global_walk = mem_records::canonical_anchor_walk(global, &global_seq)?;
+        let local_walk = mem_records::raw_matched_syncmers(panel, record)?;
+        let global_walk = mem_records::raw_matched_syncmers(global, &global_seq)?;
         if let Some(nodes) = slice_global_nodes.as_deref_mut() {
             for &(gnode, _pos) in &global_walk {
                 nodes.insert(gnode.unsigned_abs());
@@ -5777,8 +5777,8 @@ mod global_frame_tests {
             params,
             vec![("A#0#chr1:400-1400".to_string(), record.clone())].into_iter(),
         );
-        let local_walk = mem_records::canonical_anchor_walk(&local, &record).unwrap();
-        let global_walk = mem_records::canonical_anchor_walk(&global, &record).unwrap();
+        let local_walk = mem_records::raw_matched_syncmers(&local, &record).unwrap();
+        let global_walk = mem_records::raw_matched_syncmers(&global, &record).unwrap();
         let mut node_map = NodeMap::default();
         assert!(node_map.pair_walks(&local_walk, &global_walk).unwrap() > 0);
         let territory: HashSet<u32> =

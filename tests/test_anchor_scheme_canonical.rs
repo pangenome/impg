@@ -5,19 +5,15 @@
 //! The scheme: a k-mer qualifies iff its canonical form min(K, rc(K))
 //! qualifies — per position, the syng closed-syncmer selection of the frame
 //! that spells the canonical form forward. Consequences under test:
-//! 1. frame-freeness: the canonical anchor walk of rc(S) is exactly the
-//!    mirrored, negated walk of S (the rule is content-determined);
-//! 2. the canonical anchor set is a subset of the two frames' raw union
-//!    with single-frame-scale density; with strand-independent selection
-//!    both frames, their union and the canonical set are one set;
-//! 3. both orientation views of a record verify against a canonical step
+//! 1. syncmers are selected on w + 1 s-mers, so both frames match the same
+//!    anchors and the raw own-frame walk is the canonical anchor walk;
+//! 2. both orientation views of a record verify against a canonical step
 //!    index (a step set built by the canonical rule), where the syng-era
 //!    best-orientation record anchors could not (positions differ between
 //!    frames by the measured one-base shift).
 
 use impg::genome_inference::mem_records::{
-    anchor_scheme, canonical_anchor_walk, raw_matched_syncmers, window_is_canonical_forward,
-    AnchorScheme,
+    anchor_scheme, raw_matched_syncmers, window_is_canonical_forward, AnchorScheme,
 };
 use impg::graph::reverse_complement;
 use impg::syng::{SyncmerParams, SyngIndex};
@@ -68,31 +64,9 @@ fn window_canonicality_matches_lexicographic_convention() {
 }
 
 #[test]
-fn canonical_anchor_walk_is_frame_free() {
+fn both_frames_match_the_same_anchors() {
     let panel = test_panel(&[11, 17, 29]);
     let k = panel.syncmer_length_bp() as u64;
-    for seed in [101u64, 202, 303] {
-        let seq = dna(2000, seed);
-        let rc = reverse_complement(&seq);
-        let length = seq.len() as u64;
-        let forward = canonical_anchor_walk(&panel, &seq).unwrap();
-        let reverse = canonical_anchor_walk(&panel, &rc).unwrap();
-        // Mirror: rc position q maps to forward length - k - q, node negates.
-        let mirrored: Vec<(i32, u64)> = reverse
-            .iter()
-            .map(|&(node, q)| (-node, length - k - q))
-            .collect();
-        assert_eq!(
-            forward, mirrored,
-            "the canonical anchor walk must be frame-free (mirrored rc walk identical)"
-        );
-    }
-}
-
-#[test]
-fn canonical_anchors_are_single_frame_subset_of_twin_union() {
-    let panel = test_panel(&[11, 17, 29]);
-    let k = panel.syncmer_length_bp() as usize;
     // Queries are panel-path substrings, so their 63-mers are dictionary
     // members and both frames' selections surface matched positions.
     for window in [100usize, 400] {
@@ -101,37 +75,13 @@ fn canonical_anchors_are_single_frame_subset_of_twin_union() {
         let length = seq.len() as u64;
         let fwd: std::collections::BTreeSet<(i32, u64)> =
             raw_matched_syncmers(&panel, &seq).unwrap().into_iter().collect();
-        let rev: std::collections::BTreeSet<(i32, u64)> =
-            raw_matched_syncmers(&panel, &rc)
-                .unwrap()
-                .into_iter()
-                .map(|(node, q)| (-node, length - k as u64 - q))
-                .collect();
-        let mut union: std::collections::BTreeSet<(u64, i32)> =
-            fwd.iter().map(|&(n, p)| (p, n)).collect();
-        union.extend(rev.iter().map(|&(n, p)| (p, n)));
-        let canonical = canonical_anchor_walk(&panel, &seq).unwrap();
-        for (node, position) in &canonical {
-            assert!(
-                union.contains(&(*position, *node)),
-                "canonical anchor ({node},{position}) must come from a frame's own selection"
-            );
-        }
-        // Single-frame density: the canonical set is no larger than either
-        // raw frame's matched set (up to small edge variation) and strictly
-        // smaller than the union on random sequence.
-        assert!(
-            canonical.len() <= fwd.len().max(rev.len()) + 8,
-            "canonical anchors must have single-frame scale: {} vs {}/{}",
-            canonical.len(),
-            fwd.len(),
-            rev.len()
-        );
-        // Selection does not depend on the strand: both frames match the same
-        // anchors, so the union and the canonical walk are that one set.
+        let rev: std::collections::BTreeSet<(i32, u64)> = raw_matched_syncmers(&panel, &rc)
+            .unwrap()
+            .into_iter()
+            .map(|(node, q)| (-node, length - k - q))
+            .collect();
+        assert!(!fwd.is_empty(), "the query must match panel anchors");
         assert_eq!(fwd, rev, "the two frames matched different anchors");
-        let canonical: std::collections::BTreeSet<(i32, u64)> = canonical.into_iter().collect();
-        assert_eq!(canonical, fwd);
     }
 }
 
@@ -216,8 +166,8 @@ fn canonical_records_verify_against_canonical_steps_both_orientations() {
 
     for (lo, hi) in [(137usize, 789usize), (555, 1301), (911, 1511)] {
         let read = forward_source[lo..hi].to_vec();
-        let anchors = canonical_anchor_walk(&panel, &read).unwrap();
-        assert!(!anchors.is_empty(), "read must have canonical anchors");
+        let anchors = raw_matched_syncmers(&panel, &read).unwrap();
+        assert!(!anchors.is_empty(), "read must have anchors");
         // FORWARD occurrence on the forward copy: the read's anchor at
         // read position rel sits at locus position lo + rel.
         let shifted: Vec<(i32, u64)> = anchors
