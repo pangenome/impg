@@ -3087,7 +3087,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=4767905ceef8d7075b61c5b8f8249afb6db4680a#4767905ceef8d7075b61c5b8f8249afb6db4680a"
+source = "git+https://github.com/pangenome/sweepga?rev=c512e41adabce366cdfa3073aa1c6c840081a727#c512e41adabce366cdfa3073aa1c6c840081a727"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3581,7 +3581,7 @@ dependencies = [
 [[package]]
 name = "wfmash-rs"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/wfmash-rs?rev=072d07cccea3b16095e291c33cb0694c490a456a#072d07cccea3b16095e291c33cb0694c490a456a"
+source = "git+https://github.com/pangenome/wfmash-rs?rev=e623b0629977a25fa655535dc18e963856d48347#e623b0629977a25fa655535dc18e963856d48347"
 dependencies = [
  "anyhow",
  "num_cpus",
