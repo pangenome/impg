@@ -444,3 +444,27 @@ fn test_paf_original_coordinates_needs_sequences() {
     assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--original-sequence-coordinates"));
 }
+
+/// An index whose stored offset reads another valid CIGAR: the PAF rewritten
+/// after indexing with `4=1I5=` in place of `4=1X5=`, same bytes, spans 10 and
+/// 9 bases on a 10 by 10 record. The query projected it with exit code 0; from
+/// either side it must fail and name the record.
+#[test]
+fn test_query_refuses_a_cigar_that_does_not_span_its_record() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path();
+    let binary = get_impg_binary();
+    let paf = work_dir.join("span.paf");
+    std::fs::write(&paf, "q\t100\t0\t10\t+\tt\t100\t0\t10\t9\t10\t60\tcg:Z:4=1X5=\n").unwrap();
+    ok_stdout(run(&binary, work_dir, &["index", "-a", "span.paf", "-i", "span.impg"]), "index");
+    std::fs::write(&paf, "q\t100\t0\t10\t+\tt\t100\t0\t10\t9\t10\t60\tcg:Z:4=1I5=\n").unwrap();
+    for region in ["t:0-10", "q:0-10"] {
+        let out = run(&binary, work_dir, &["query", "-a", "span.paf", "-i", "span.impg", "-r", region, "-d", "0", "-o", "bed", "--min-transitive-len", "1"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{region}: the query must fail");
+        assert!(
+            stderr.contains("of record q:0-10 -> t:0-10: the CIGAR spans 10 query and 9 target bases, the record 10 and 10"),
+            "{region}: {stderr}"
+        );
+    }
+}
