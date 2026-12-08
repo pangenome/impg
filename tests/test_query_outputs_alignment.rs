@@ -431,3 +431,16 @@ fn test_reverse_fragments_merge_across_a_gap() {
         assert_eq!((rows[0][2].as_str(), rows[0][3].as_str()), ("0", "220"), "{target}: {rows:?}");
     }
 }
+
+/// PAF with --original-sequence-coordinates needs the original lengths: without
+/// sequence files it is an error, not a PAF with length 0.
+#[test]
+fn test_paf_original_coordinates_needs_sequences() {
+    let temp_dir = TempDir::new().unwrap();
+    let binary = get_impg_binary();
+    write_fixture(temp_dir.path());
+    let args = ["query", "-a", "a.paf", "-r", "t2:200-800", "-d", "0", "-o", "paf"];
+    let output = run(&binary, temp_dir.path(), &[&args[..], &["--original-sequence-coordinates"]].concat());
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--original-sequence-coordinates"));
+}
