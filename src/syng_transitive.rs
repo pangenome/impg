@@ -25,7 +25,6 @@ use std::cell::RefCell;
 use std::io;
 
 use lib_wfa2::affine_wavefront::{AffineWavefronts, AlignmentStatus, Distance, MemoryMode};
-use log::warn;
 use rustc_hash::FxHashSet;
 
 use rayon::prelude::*;
@@ -75,7 +74,7 @@ pub fn chain_anchors(
     hits: Vec<HomologousIntervalWithAnchors>,
     extend_budget: u64,
     syncmer_len: u64,
-) -> Vec<HomologousIntervalWithAnchors> {
+) -> io::Result<Vec<HomologousIntervalWithAnchors>> {
     let max_query_hop = extend_budget.saturating_mul(3).max(extend_budget);
     let drift_per_hop = extend_budget;
     let max_chain_span = extend_budget.saturating_mul(10).max(extend_budget);
@@ -101,7 +100,7 @@ pub fn chain_anchors_with_limits(
     max_query_hop: u64,
     _drift_per_hop: u64,
     _max_chain_span: u64,
-) -> Vec<HomologousIntervalWithAnchors> {
+) -> io::Result<Vec<HomologousIntervalWithAnchors>> {
     chain_anchors_with_sweepga_scaffold_mass(hits, syncmer_len, max_query_hop, syncmer_len)
 }
 
@@ -166,9 +165,9 @@ pub fn chain_anchors_with_sweepga_scaffold_mass(
     syncmer_len: u64,
     scaffold_gap: u64,
     min_scaffold_length: u64,
-) -> Vec<HomologousIntervalWithAnchors> {
+) -> io::Result<Vec<HomologousIntervalWithAnchors>> {
     if hits.is_empty() {
-        return hits;
+        return Ok(hits);
     }
 
     use std::collections::HashMap;
@@ -194,7 +193,7 @@ pub fn chain_anchors_with_sweepga_scaffold_mass(
         });
 
     if per_target.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let filter_config = FilterConfig {
@@ -223,13 +222,13 @@ pub fn chain_anchors_with_sweepga_scaffold_mass(
 
     let mut out: Vec<HomologousIntervalWithAnchors> = per_target
         .into_par_iter()
-        .flat_map(|((genome, strand), anchors)| {
+        .map(|((genome, strand), anchors)| {
         // SweepGA's best-buddy distance is designed for alignment blocks,
         // not irregular overlapping k-mers. Normalize only observed exact
         // collinear support; leave all gaps and chaining decisions to SweepGA.
         let mut blocks = exact_seed_blocks(anchors, strand, syncmer_len);
         if blocks.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let records: Vec<RecordMeta> = blocks
             .iter()
@@ -260,8 +259,9 @@ pub fn chain_anchors_with_sweepga_scaffold_mass(
         {
             Ok(passing) => passing,
             Err(err) => {
-                warn!("SweepGA scaffold filtering failed for syng anchors on {genome}/{strand}: {err}");
-                return Vec::new();
+                return Err(io::Error::other(format!(
+                    "SweepGA scaffold filtering failed for syng anchors on {genome}/{strand}: {err}"
+                )));
             }
         };
         let mut grouped: HashMap<String, Vec<Anchor>> = HashMap::new();
@@ -293,8 +293,11 @@ pub fn chain_anchors_with_sweepga_scaffold_mass(
                 anchors: chain_anchors,
             });
         }
-        bucket_out
+        Ok(bucket_out)
     })
+    .collect::<io::Result<Vec<_>>>()?
+    .into_iter()
+    .flatten()
     .collect();
     out.sort_by(|a, b| {
         a.genome
@@ -304,7 +307,7 @@ pub fn chain_anchors_with_sweepga_scaffold_mass(
             .then(a.end.cmp(&b.end))
             .then(a.anchors.len().cmp(&b.anchors.len()))
     });
-    out
+    Ok(out)
 }
 
 /// A zero scaffold gap turns off SweepGA scaffold chaining altogether.
@@ -1104,7 +1107,7 @@ pub fn one_hop_ext_visited_with_seed_filter(
         syncmer_len,
         chain_gap,
         (effective_min as u64).saturating_mul(syncmer_len),
-    );
+    )?;
     let pre_filter = hits.len();
     // Chain query-extent = a_last.query_pos + syncmer_len - a_first.query_pos.
     // Threshold in bp; 0 means "no extent filter".
@@ -1151,11 +1154,23 @@ pub fn one_hop_ext_visited_with_seed_filter(
     }
 
     // Fetch the full query bytes ONCE per hop; projection extracts
-    // the sub-ranges its anchors + extension budget cover.
+    // the sub-ranges its anchors + extension budget cover. Only
+    // multi-anchor chains are realigned, so without one the bytes are
+    // not needed and not fetched.
     let t3 = Instant::now();
-    let query_bytes_cache: Option<Vec<u8>> = sequence_index
-        .fetch_sequence(query_name, query_start as i32, query_end as i32)
-        .ok();
+    let query_bytes_cache: Option<Vec<u8>> = if hits.iter().any(|h| h.anchors.len() >= 2) {
+        let bytes = sequence_index
+            .fetch_sequence(query_name, query_start as i32, query_end as i32)
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("syng boundary realignment: cannot fetch query {query_name}:{query_start}-{query_end}: {e}"),
+                )
+            })?;
+        Some(bytes)
+    } else {
+        None
+    };
     if prof {
         eprintln!("PROF fetch_query={:?}", t3.elapsed());
     }
@@ -1189,10 +1204,15 @@ pub fn one_hop_ext_visited_with_seed_filter(
         .par_iter()
         .with_min_len(128)
         .filter_map(|(hit, prev_end, next_start)| {
-            let target_len = sequence_index
-                .get_sequence_length(&hit.genome)
-                .map(|l| l as u64)
-                .unwrap_or(u64::MAX);
+            let target_len = match sequence_index.get_sequence_length(&hit.genome) {
+                Ok(l) => l as u64,
+                Err(e) => {
+                    return Some(Err(io::Error::new(
+                        e.kind(),
+                        format!("syng projection: no length for target {}: {e}", hit.genome),
+                    )))
+                }
+            };
 
             let (refined_start, refined_end) = if hit.anchors.len() < 2 {
                 refine_by_linear_projection(hit, query_start, query_end, syncmer_len, target_len)
@@ -1224,15 +1244,15 @@ pub fn one_hop_ext_visited_with_seed_filter(
             if refined_end <= refined_start {
                 return None;
             }
-            Some(HomologousInterval {
+            Some(Ok(HomologousInterval {
                 genome: hit.genome.clone(),
                 start: refined_start,
                 end: refined_end,
                 strand: hit.strand,
                 cigar: None,
-            })
+            }))
         })
-        .collect();
+        .collect::<io::Result<_>>()?;
     if prof {
         let fetch_ns = PROF_FETCH_NS.swap(0, Ordering::Relaxed);
         let align_ns = PROF_ALIGN_NS.swap(0, Ordering::Relaxed);
@@ -1360,23 +1380,21 @@ pub fn query_transitive_with_anchors(
         }
         let mut next_frontier: Vec<(String, u64, u64)> = Vec::new();
         for (q_name, q_start, q_end) in &frontier {
-            let hits = match syng_index.query_region_with_anchors_ext_visited(
-                q_name,
-                *q_start,
-                *q_end,
-                padding,
-                0,
-                Some(&mut visited_nodes),
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    warn!(
-                        "syng transitive-with-anchors hop failed for {}:{}-{}: {}",
-                        q_name, q_start, q_end, e
-                    );
-                    continue;
-                }
-            };
+            let hits = syng_index
+                .query_region_with_anchors_ext_visited(
+                    q_name,
+                    *q_start,
+                    *q_end,
+                    padding,
+                    0,
+                    Some(&mut visited_nodes),
+                )
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("syng transitive-with-anchors hop failed for {q_name}:{q_start}-{q_end}: {e}"),
+                    )
+                })?;
             for hit in hits {
                 let key = (hit.genome.clone(), hit.start, hit.end, hit.strand);
                 if visited.insert(key) {
@@ -1465,7 +1483,7 @@ pub fn query_transitive_ext_with_seed_filter(
         let hop_extension = if depth == 0 { query_extension } else { 0 };
         let mut next_frontier: Vec<(String, u64, u64, char)> = Vec::new();
         for (q_name, q_start, q_end, q_strand) in &frontier {
-            let hits = match one_hop_ext_visited_with_seed_filter(
+            let hits = one_hop_ext_visited_with_seed_filter(
                 syng_index,
                 q_name,
                 *q_start,
@@ -1480,16 +1498,13 @@ pub fn query_transitive_ext_with_seed_filter(
                 merge_distance,
                 max_chain_gap,
                 sequence_index,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    warn!(
-                        "syng-transitive hop {} failed for {}:{}-{}: {}",
-                        depth, q_name, q_start, q_end, e
-                    );
-                    continue;
-                }
-            };
+            )
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("syng-transitive hop {depth} failed for {q_name}:{q_start}-{q_end}: {e}"),
+                )
+            })?;
             let hits = merge_nearby_on_same_path(hits, merge_distance);
             for mut hit in hits {
                 if *q_strand == '-' {
@@ -1704,7 +1719,7 @@ mod tests {
 
     #[test]
     fn chain_anchors_empty_and_single() {
-        assert!(chain_anchors(Vec::new(), 5_000, TEST_SYNCMER_LEN).is_empty());
+        assert!(chain_anchors(Vec::new(), 5_000, TEST_SYNCMER_LEN).unwrap().is_empty());
         let hits = vec![HomologousIntervalWithAnchors {
             genome: "g".into(),
             start: 0,
@@ -1712,7 +1727,7 @@ mod tests {
             strand: '+',
             anchors: vec![mk_anchor(10, 10)],
         }];
-        let out = chain_anchors(hits, 5_000, TEST_SYNCMER_LEN);
+        let out = chain_anchors(hits, 5_000, TEST_SYNCMER_LEN).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].anchors.len(), 1);
     }
@@ -1779,7 +1794,7 @@ mod tests {
         anchors.push(anchors[10]);
         let hit = exact_hit("g#0#chr1", strand, anchors.clone());
         let expected_bounds = (hit.start, hit.end);
-        let out = chain_anchors_with_sweepga_scaffold_mass(vec![hit], 63, 1000, 5 * 63);
+        let out = chain_anchors_with_sweepga_scaffold_mass(vec![hit], 63, 1000, 5 * 63).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].start, out[0].end), expected_bounds);
         assert_eq!(
@@ -1833,7 +1848,7 @@ mod tests {
                 hits.push(exact_hit(genome, strand, anchors));
             }
         }
-        let out = chain_anchors_with_sweepga_scaffold_mass(hits, 63, 1000, 5 * 63);
+        let out = chain_anchors_with_sweepga_scaffold_mass(hits, 63, 1000, 5 * 63).unwrap();
         assert_eq!(out.len(), 8);
         for genome in ["a#0#chr1", "b#0#chr1"] {
             for strand in ['+', '-'] {
@@ -1851,7 +1866,7 @@ mod tests {
     fn sweepga_exact_blocks_use_union_mass_not_anchor_count_or_gap_span() {
         let dense = exact_hit("g", '+', (0..100).map(|q| mk_anchor(q, q)).collect());
         // 100 overlapping seeds cover only 162bp, not 6300bp.
-        assert!(chain_anchors_with_sweepga_scaffold_mass(vec![dense], 63, 1000, 163).is_empty());
+        assert!(chain_anchors_with_sweepga_scaffold_mass(vec![dense], 63, 1000, 163).unwrap().is_empty());
         let blocks = exact_seed_blocks(vec![mk_anchor(0, 0), mk_anchor(500, 500)], '+', 63);
         // Normalization leaves the gap out of the exact block lengths.
         // SweepGA remains responsible for subsequent scaffold span semantics.
@@ -1877,7 +1892,7 @@ mod tests {
             strand: '+',
             anchors: vec![mk_anchor(0, 0), mk_anchor(10_000, 10_000)],
         }];
-        let out = chain_anchors(hits, 1_000, TEST_SYNCMER_LEN);
+        let out = chain_anchors(hits, 1_000, TEST_SYNCMER_LEN).unwrap();
         assert_eq!(out.len(), 2);
     }
 
@@ -1890,7 +1905,7 @@ mod tests {
             strand: '+',
             anchors: vec![mk_anchor(0, 0), mk_anchor(80_000, 80_000)],
         }];
-        let out = chain_anchors_with_limits(hits, TEST_SYNCMER_LEN, 90_000, 90_000, 90_000);
+        let out = chain_anchors_with_limits(hits, TEST_SYNCMER_LEN, 90_000, 90_000, 90_000).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].anchors.len(), 2);
         assert_eq!(out[0].start, 0);
@@ -1922,7 +1937,8 @@ mod tests {
             TEST_SYNCMER_LEN,
             500,
             3 * TEST_SYNCMER_LEN,
-        );
+        )
+        .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].anchors.len(), 5);
         assert_eq!(out[0].start, 1000);
@@ -2086,7 +2102,7 @@ mod tests {
             strand: '+',
             anchors: vec![mk_anchor(0, 0), mk_anchor(100, 100), mk_anchor(100, 500)],
         }];
-        let out = chain_anchors(hits, 1000, TEST_SYNCMER_LEN);
+        let out = chain_anchors(hits, 1000, TEST_SYNCMER_LEN).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].anchors.len(), 3);
     }
@@ -2115,7 +2131,7 @@ mod tests {
             strand: '+',
             anchors,
         }];
-        let out = chain_anchors(hits, 500, TEST_SYNCMER_LEN);
+        let out = chain_anchors(hits, 500, TEST_SYNCMER_LEN).unwrap();
         // Plane-sweep with extend_budget=500 admits within-drift moves;
         // all 9 anchors of the 3×3 grid share query_pos columns at
         // 0/100/200 with sig range within the drift window, so they
@@ -2146,7 +2162,7 @@ mod tests {
                 anchors: vec![mk_anchor(50, 150)],
             },
         ];
-        let out = chain_anchors(hits, 10_000, TEST_SYNCMER_LEN);
+        let out = chain_anchors(hits, 10_000, TEST_SYNCMER_LEN).unwrap();
         assert_eq!(out.len(), 2);
     }
 

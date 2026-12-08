@@ -469,7 +469,7 @@ impl SyngImpgWrapper {
             syncmer_len,
             syng_transitive::DEFAULT_EXTEND_BUDGET_BP,
             (effective_min as u64).saturating_mul(syncmer_len),
-        );
+        )?;
         if let Some(m) = metrics.as_mut() {
             m.chains = Some(chained.len());
             m.passing_chains = Some(0);
