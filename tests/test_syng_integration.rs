@@ -26,10 +26,12 @@ fn lock_syng() -> std::sync::MutexGuard<'static, ()> {
 /// what ragc-core's push() expects.
 fn make_sequence_numeric(len: usize, seed: u8) -> Vec<u8> {
     let mut seq = Vec::with_capacity(len);
-    let mut state: u32 = seed as u32;
+    let mut state: u64 = seed as u64;
     for _ in 0..len {
-        state = state.wrapping_mul(1103515245).wrapping_add(12345);
-        seq.push(((state >> 16) % 4) as u8);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seq.push((state >> 62) as u8);
     }
     seq
 }
@@ -5016,10 +5018,12 @@ fn test_syng_rc_homolog_end_to_end() {
     fn mk_seq(len: usize, seed: u8) -> Vec<u8> {
         let bases = [b'A', b'C', b'G', b'T'];
         let mut s = Vec::with_capacity(len);
-        let mut state: u32 = seed as u32;
+        let mut state: u64 = seed as u64;
         for _ in 0..len {
-            state = state.wrapping_mul(1103515245).wrapping_add(12345);
-            s.push(bases[((state >> 16) % 4) as usize]);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s.push(bases[(state >> 62) as usize]);
         }
         s
     }
@@ -5200,10 +5204,12 @@ fn test_syng_boundary_realign_tightens_edges() {
     fn mk_seq(len: usize, seed: u8) -> Vec<u8> {
         let bases = [b'A', b'C', b'G', b'T'];
         let mut s = Vec::with_capacity(len);
-        let mut state: u32 = seed as u32;
+        let mut state: u64 = seed as u64;
         for _ in 0..len {
-            state = state.wrapping_mul(1103515245).wrapping_add(12345);
-            s.push(bases[((state >> 16) % 4) as usize]);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s.push(bases[(state >> 62) as usize]);
         }
         s
     }
@@ -5330,10 +5336,12 @@ fn test_syng_query_reconstructs_homology_with_diffs() {
     fn mk_seq(len: usize, seed: u8) -> Vec<u8> {
         let bases = [b'A', b'C', b'G', b'T'];
         let mut s = Vec::with_capacity(len);
-        let mut state: u32 = seed as u32;
+        let mut state: u64 = seed as u64;
         for _ in 0..len {
-            state = state.wrapping_mul(1103515245).wrapping_add(12345);
-            s.push(bases[((state >> 16) % 4) as usize]);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s.push(bases[(state >> 62) as usize]);
         }
         s
     }

@@ -26,10 +26,12 @@ fn impg_binary() -> Option<PathBuf> {
 
 fn make_sequence_numeric(len: usize, seed: u8) -> Vec<u8> {
     let mut seq = Vec::with_capacity(len);
-    let mut state = seed as u32;
+    let mut state = seed as u64;
     for _ in 0..len {
-        state = state.wrapping_mul(1103515245).wrapping_add(12345);
-        seq.push(((state >> 16) % 4) as u8);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seq.push((state >> 62) as u8);
     }
     seq
 }
