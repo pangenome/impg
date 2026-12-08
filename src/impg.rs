@@ -1288,16 +1288,8 @@ impl Impg {
                     data_buffer.resize(metadata.data_bytes, 0);
                     read_paf_cigar_data(alignment_file, metadata.data_offset(), &mut data_buffer)
                         .unwrap_or_else(|e| panic!("{}", e));
-
-                    // get_cigar_ops_from_bytes
-                    let cigar_str = std::str::from_utf8(&data_buffer)
-                        .expect("Failed to parse CIGAR data as UTF-8");
-                    parse_cigar_to_delta(cigar_str).unwrap_or_else(|e| {
-                        panic!(
-                            "Failed to parse CIGAR string '{}' in QueryMetadata: {:?}",
-                            cigar_str, e
-                        )
-                    })
+                    self.parse_paf_cigar(&data_buffer, metadata, target_id)
+                        .unwrap_or_else(|e| panic!("{}", e))
                 })
             }
             FileType::OneAln | FileType::Tpa => {
@@ -1320,6 +1312,41 @@ impl Impg {
             invert_cigar_ops_in_place(&mut ops, metadata.strand());
         }
         ops
+    }
+
+    /// Parse the PAF CIGAR read for an entry and refuse one that does not span
+    /// its record. The index checked each CIGAR against its record, so here a
+    /// mismatch means the bytes at the stored offset belong to something else,
+    /// such as another record whose valid CIGAR would change the projections.
+    fn parse_paf_cigar(&self, bytes: &[u8], metadata: &QueryMetadata, target_id: u32) -> Result<Vec<CigarOp>, String> {
+        // A reversed entry swapped the query and the target of its record
+        let (query, target, (qs, qe), (ts, te)) = if metadata.is_reversed() {
+            (target_id, metadata.query_id, (metadata.target_start, metadata.target_end), (metadata.query_start, metadata.query_end))
+        } else {
+            (metadata.query_id, target_id, (metadata.query_start, metadata.query_end), (metadata.target_start, metadata.target_end))
+        };
+        let context = || {
+            let name = |id: u32| self.seq_index.get_name(id).map_or_else(|| format!("sequence id {id}"), str::to_string);
+            format!(
+                "{}: CIGAR at offset {} ({} bytes) of record {}:{qs}-{qe} -> {}:{ts}-{te}",
+                self.alignment_files[metadata.alignment_file_index as usize],
+                metadata.data_offset(),
+                metadata.data_bytes,
+                name(query),
+                name(target)
+            )
+        };
+        let cigar = std::str::from_utf8(bytes).map_err(|e| format!("{}: {e}", context()))?;
+        let (ops, q_span, t_span) = parse_cigar_with_spans(cigar).map_err(|e| format!("{}: {e:?}", context()))?;
+        if q_span != i64::from(qe - qs) || t_span != i64::from(te - ts) {
+            return Err(format!(
+                "{}: the CIGAR spans {q_span} query and {t_span} target bases, the record {} and {}; the index does not match the alignment file",
+                context(),
+                qe - qs,
+                te - ts
+            ));
+        }
+        Ok(ops)
     }
 
     fn get_onealn_alignment(&self, metadata: &QueryMetadata) -> Result<OneAlnAlignment, String> {
@@ -1411,8 +1438,9 @@ impl Impg {
             FileType::Paf => {
                 let mut buf = vec![0u8; metadata.data_bytes];
                 read_paf_cigar_data(alignment_file, metadata.data_offset(), &mut buf).map_err(invalid)?;
-                let cigar = std::str::from_utf8(&buf).map_err(|e| invalid(e.to_string()))?;
-                let mut ops = parse_cigar_to_delta(cigar).map_err(|e| invalid(format!("{e:?}")))?;
+                let mut ops = self
+                    .parse_paf_cigar(&buf, metadata, tree_id)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 if !canonical {
                     invert_cigar_ops_in_place(&mut ops, metadata.strand());
                 }
@@ -3662,11 +3690,17 @@ fn read_paf_cigar_data(alignment_file: &str, offset: u64, buffer: &mut [u8]) -> 
 }
 
 fn parse_cigar_to_delta(cigar: &str) -> Result<Vec<CigarOp>, OneAlnParseErr> {
+    parse_cigar_with_spans(cigar).map(|(ops, _, _)| ops)
+}
+
+/// Parse a CIGAR and sum the query and target bases it spans.
+fn parse_cigar_with_spans(cigar: &str) -> Result<(Vec<CigarOp>, i64, i64), OneAlnParseErr> {
     // CIGAR is pure ASCII; iterate bytes to skip UTF-8 decoding of every char.
     const MAX_CIGAR_OP_LEN: i32 = CigarOp::MAX_LEN;
     let mut ops = Vec::new();
     let mut len: i32 = 0;
     let mut has_len = false;
+    let (mut q_span, mut t_span) = (0i64, 0i64);
 
     for &c in cigar.as_bytes() {
         if c.is_ascii_digit() {
@@ -3701,6 +3735,11 @@ fn parse_cigar_to_delta(cigar: &str) -> Result<Vec<CigarOp>, OneAlnParseErr> {
                     op, cigar
                 )));
             }
+            match op {
+                'I' => q_span += i64::from(len),
+                'D' => t_span += i64::from(len),
+                _ => (q_span, t_span) = (q_span + i64::from(len), t_span + i64::from(len)),
+            }
             // Zero-length operation: no-op
             if len != 0 {
                 ops.push(CigarOp::new(len, op));
@@ -3717,7 +3756,7 @@ fn parse_cigar_to_delta(cigar: &str) -> Result<Vec<CigarOp>, OneAlnParseErr> {
         )));
     }
 
-    Ok(ops)
+    Ok((ops, q_span, t_span))
 }
 
 /// Bases and gap events of a CIGAR for its identities.
