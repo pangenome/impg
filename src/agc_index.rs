@@ -154,13 +154,18 @@ impl AgcIndex {
 
                 // Get all samples and their contig names (skip loading segment details)
                 let samples = decompressor.list_samples();
-                let sample_contigs: Vec<_> = samples
+                let sample_contigs = samples
                     .into_iter()
                     .map(|sample| {
-                        let contigs = decompressor.list_contigs_names_only(&sample).unwrap_or_default();
-                        (sample, contigs)
+                        let contigs = decompressor.list_contigs_names_only(&sample).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("Failed to list contigs of AGC sample '{sample}' in {agc_path}: {e}"),
+                            )
+                        })?;
+                        Ok((sample, contigs))
                     })
-                    .collect();
+                    .collect::<io::Result<Vec<_>>>()?;
 
                 Ok((agc_idx, decompressor, sample_contigs))
             })

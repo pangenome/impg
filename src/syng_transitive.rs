@@ -444,18 +444,23 @@ fn project_end_align(
     outer: Outer,
     sequence_index: &UnifiedSequenceIndex,
     want_cigar: bool,
-) -> Option<(u64, Option<Vec<u8>>)> {
+) -> io::Result<Option<(u64, Option<Vec<u8>>)>> {
     if sub_query.is_empty() || target_fwd_end <= target_fwd_start {
-        return None;
+        return Ok(None);
     }
     let t_fetch = std::time::Instant::now();
     let t_bytes_fwd = sequence_index
         .fetch_sequence(genome, target_fwd_start as i32, target_fwd_end as i32)
-        .ok()?;
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("syng boundary realignment: cannot fetch target {genome}:{target_fwd_start}-{target_fwd_end}: {e}"),
+            )
+        })?;
     PROF_FETCH_NS.fetch_add(t_fetch.elapsed().as_nanos() as u64, Ordering::Relaxed);
     PROF_FETCH_COUNT.fetch_add(1, Ordering::Relaxed);
     if t_bytes_fwd.is_empty() {
-        return None;
+        return Ok(None);
     }
     let t_bytes_oriented = if strand == '-' {
         reverse_complement(&t_bytes_fwd)
@@ -470,7 +475,7 @@ fn project_end_align(
     let oriented_outer = match (strand, outer) {
         ('+', Outer::Left) | ('-', Outer::Right) => Outer::Left,
         ('+', Outer::Right) | ('-', Outer::Left) => Outer::Right,
-        _ => return None,
+        _ => return Ok(None),
     };
     let (text_begin_free, text_end_free) = match oriented_outer {
         Outer::Left => (t_len as i32, 0i32),
@@ -526,7 +531,7 @@ fn project_end_align(
     });
     PROF_ALIGN_NS.fetch_add(t_align.elapsed().as_nanos() as u64, Ordering::Relaxed);
     PROF_ALIGN_COUNT.fetch_add(1, Ordering::Relaxed);
-    res
+    Ok(res)
 }
 
 /// Ends-only projection of one chain: two small ends-free BiWFAs,
@@ -549,9 +554,9 @@ fn refine_ends_only(
     sequence_index: &UnifiedSequenceIndex,
     target_len: u64,
     syncmer_len: u64,
-) -> Option<(u64, u64)> {
+) -> io::Result<Option<(u64, u64)>> {
     if hit.anchors.is_empty() {
-        return None;
+        return Ok(None);
     }
     // Neighbors bound extension beyond this chain's anchored span. A
     // neighbor chain that overlaps this chain on the target (tandem
@@ -623,7 +628,7 @@ fn refine_ends_only(
     let back_outer = match hit.strand {
         '+' => Outer::Left,
         '-' => Outer::Right,
-        _ => return None,
+        _ => return Ok(None),
     };
     // BiWFA covers the last `biwfa_back_gap` bp before A_first.
     let biwfa_back_gap = back_query_gap.min(extend_budget);
@@ -669,17 +674,19 @@ fn refine_ends_only(
             _ => t,
         }
     };
-    let try_back = |slop: u64| -> Option<u64> {
+    let try_back = |slop: u64| -> io::Result<Option<u64>> {
         if back_query_gap < SKIP_BIWFA_MIN_GAP {
-            return Some(pure_linear_back());
+            return Ok(Some(pure_linear_back()));
         }
         let span = target_span_for_slop(biwfa_back_gap, slop);
         let (ts, te) = backward_bounds_bwg(span);
         if te <= ts {
-            return None;
+            return Ok(None);
         }
-        let sq = slice_sub_q(back_biwfa_q_lo, back_biwfa_q_hi)?;
-        let (skip, _cigar) = project_end_align(
+        let Some(sq) = slice_sub_q(back_biwfa_q_lo, back_biwfa_q_hi) else {
+            return Ok(None);
+        };
+        let Some((skip, _cigar)) = project_end_align(
             sq,
             ts,
             te,
@@ -688,14 +695,20 @@ fn refine_ends_only(
             back_outer,
             sequence_index,
             false,
-        )?;
-        match hit.strand {
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(match hit.strand {
             '+' => Some(ts + skip),
             '-' => Some(te.saturating_sub(skip)),
             _ => None,
-        }
+        })
     };
-    let back_result = try_back(small_slop(biwfa_back_gap)).or_else(|| try_back(extend_budget));
+    let back_result = match try_back(small_slop(biwfa_back_gap))? {
+        Some(t) => Some(t),
+        None => try_back(extend_budget)?,
+    };
 
     // ── Forward projection ──
     let fwd_query_gap = query_region_end
@@ -703,7 +716,7 @@ fn refine_ends_only(
     let fwd_outer = match hit.strand {
         '+' => Outer::Right,
         '-' => Outer::Left,
-        _ => return None,
+        _ => return Ok(None),
     };
     let biwfa_fwd_gap = fwd_query_gap.min(extend_budget);
     let fwd_biwfa_q_lo = a_last.query_pos.max(query_region_start);
@@ -744,17 +757,19 @@ fn refine_ends_only(
             _ => t,
         }
     };
-    let try_fwd = |slop: u64| -> Option<u64> {
+    let try_fwd = |slop: u64| -> io::Result<Option<u64>> {
         if fwd_query_gap < SKIP_BIWFA_MIN_GAP {
-            return Some(pure_linear_fwd());
+            return Ok(Some(pure_linear_fwd()));
         }
         let span = target_span_for_slop(biwfa_fwd_gap, slop);
         let (ts, te) = forward_bounds_bwg(span);
         if te <= ts {
-            return None;
+            return Ok(None);
         }
-        let sq = slice_sub_q(fwd_biwfa_q_lo, fwd_biwfa_q_hi)?;
-        let (skip, _cigar) = project_end_align(
+        let Some(sq) = slice_sub_q(fwd_biwfa_q_lo, fwd_biwfa_q_hi) else {
+            return Ok(None);
+        };
+        let Some((skip, _cigar)) = project_end_align(
             sq,
             ts,
             te,
@@ -763,14 +778,20 @@ fn refine_ends_only(
             fwd_outer,
             sequence_index,
             false,
-        )?;
-        match hit.strand {
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(match hit.strand {
             '+' => Some(te.saturating_sub(skip)),
             '-' => Some(ts + skip),
             _ => None,
-        }
+        })
     };
-    let fwd_result = try_fwd(small_slop(biwfa_fwd_gap)).or_else(|| try_fwd(extend_budget));
+    let fwd_result = match try_fwd(small_slop(biwfa_fwd_gap))? {
+        Some(t) => Some(t),
+        None => try_fwd(extend_budget)?,
+    };
 
     // `back_result` / `fwd_result` already hold the refined forward-
     // strand target position for whichever tier succeeded. Compose
@@ -784,11 +805,11 @@ fn refine_ends_only(
             fwd_result.unwrap_or(a_last.target_pos),
             back_result.unwrap_or(a_first.target_pos.saturating_add(syncmer_len).min(target_len)),
         ),
-        _ => return None,
+        _ => return Ok(None),
     };
 
     if refined_te <= refined_ts {
-        return None;
+        return Ok(None);
     }
 
     // Interior anchors are trusted: refinement never cuts into the
@@ -808,8 +829,8 @@ fn refine_ends_only(
         anchored = Some(anchored.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
     }
     match anchored {
-        Some((lo, hi)) => Some((refined_ts.min(lo), refined_te.max(hi))),
-        None => Some((refined_ts, refined_te)),
+        Some((lo, hi)) => Ok(Some((refined_ts.min(lo), refined_te.max(hi)))),
+        None => Ok(Some((refined_ts, refined_te))),
     }
 }
 
@@ -1196,7 +1217,7 @@ pub fn one_hop_ext_visited_with_seed_filter(
             let (refined_start, refined_end) = if hit.anchors.len() < 2 {
                 refine_by_linear_projection(hit, query_start, query_end, syncmer_len, target_len)
             } else {
-                let projected = qb_slice.and_then(|qb| {
+                let projected = match qb_slice.map(|qb| {
                     refine_ends_only(
                         qb,
                         query_start,
@@ -1209,7 +1230,11 @@ pub fn one_hop_ext_visited_with_seed_filter(
                         target_len,
                         syncmer_len,
                     )
-                });
+                }) {
+                    Some(Err(e)) => return Some(Err(e)),
+                    Some(Ok(p)) => p,
+                    None => None,
+                };
                 projected.unwrap_or_else(|| {
                     refine_by_linear_projection(
                         hit,

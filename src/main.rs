@@ -4113,7 +4113,8 @@ impl GfaMafFastaOpts {
             output_format,
             "gfa" | "vcf" | "maf" | "fasta" | "fasta-aln" | "fasta+paf" | "gbwt"
         ) || tracepoint_needs_sequences;
-        let needs_sequence_optional = output_format == "paf" && original_sequence_coordinates;
+        // PAF with original coordinates reads the original sequence lengths
+        let needs_sequence_lengths = output_format == "paf" && original_sequence_coordinates;
         // POA scoring is needed for gfa (all engines may use it), maf, and fasta-aln
         let needs_poa = matches!(output_format, "gfa" | "vcf" | "maf" | "fasta-aln");
 
@@ -4123,12 +4124,14 @@ impl GfaMafFastaOpts {
             None
         };
 
-        let sequence_index = if needs_sequence_mandatory || needs_sequence_optional {
+        let sequence_index = if needs_sequence_mandatory || needs_sequence_lengths {
             let index = self.sequence.build_sequence_index()?;
-            if index.is_none() && needs_sequence_mandatory {
+            if index.is_none() {
                 let file_types = "FASTA/AGC";
 
-                let msg = if has_tracepoint_files {
+                let msg = if !needs_sequence_mandatory {
+                    format!("Sequence files ({file_types}) are required for 'paf' output with --original-sequence-coordinates, to read the original sequence lengths. Use --sequence-files or --sequence-list")
+                } else if has_tracepoint_files {
                     format!("Sequence files ({file_types}) are required for tracepoint alignment files (.1aln/.tpa) to convert tracepoints to CIGAR strings. Use --sequence-files or --sequence-list")
                 } else {
                     format!("Sequence files ({file_types}) are required for '{output_format}' output format. Use --sequence-files or --sequence-list")
@@ -4704,24 +4707,19 @@ fn transform_coordinates_to_original(
 fn get_original_sequence_length(
     original_seq_name: &str,
     external_seq_index: Option<&UnifiedSequenceIndex>,
-) -> usize {
-    // If we have an external sequence index, try to get the length from it
-    if let Some(ext_index) = external_seq_index {
-        match ext_index.get_sequence_length(original_seq_name) {
-            Ok(length) => return length,
-            Err(_) => {
-                // Emit warning when sequence not found in index
-                warn!(
-                    "Sequence '{original_seq_name}' not found in sequence index, using 0 as length"
-                );
-            }
-        }
-    } else {
-        // Emit warning when no index is provided
-        warn!("No sequence index provided, using 0 as length for sequence '{original_seq_name}'");
-    }
-
-    0 // Return 0 if the sequence is not found or no index is provided
+) -> io::Result<usize> {
+    let ext_index = external_seq_index.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("No sequence index for the original length of '{original_seq_name}'"),
+        )
+    })?;
+    ext_index.get_sequence_length(original_seq_name).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("Original sequence '{original_seq_name}' not in the sequence index: {e}"),
+        )
+    })
 }
 
 /// Command-line tool for querying pangenome alignment
@@ -12667,7 +12665,7 @@ fn output_results_paf(
 
         // Get original sequence lengths when original_sequence_coordinates is enabled
         let query_length = if original_coordinates {
-            get_original_sequence_length(&transformed_query_name, sequence_index)
+            get_original_sequence_length(&transformed_query_name, sequence_index)?
         } else {
             impg.seq_index()
                 .get_len_from_id(overlap_query.metadata)
@@ -12675,7 +12673,7 @@ fn output_results_paf(
         };
 
         let target_length = if original_coordinates {
-            get_original_sequence_length(&transformed_target_name, sequence_index)
+            get_original_sequence_length(&transformed_target_name, sequence_index)?
         } else {
             impg.seq_index()
                 .get_len_from_id(overlap_target.metadata)
