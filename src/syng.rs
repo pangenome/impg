@@ -5381,7 +5381,7 @@ impl SyngIndex {
             });
         }
         // The last run.len() % walk_anchors steps fit no seed above: one more seed ends the run
-        if run.len() % walk_anchors != 0 {
+        if !run.len().is_multiple_of(walk_anchors) {
             let steps = run[run.len() - walk_anchors..].to_vec();
             tasks.push(WalkSeedTask { strand, steps });
         }
