@@ -324,39 +324,20 @@ fn check_max_chain_gap(max_chain_gap: u64) -> io::Result<()> {
 /// The chain gap scales with the query, capped at `max_chain_gap`: on a
 /// long query, an uncapped gap joins dispersed repeat copies (Ty
 /// elements, subtelomeres) hundreds of kb apart into one chain.
-/// `drift_budget` and `target_span_cap` only feed the profile log.
 fn query_scaled_chain_limits(
     query_range_len: u64,
     extend_budget: u64,
     syncmer_len: u64,
     merge_distance: i32,
     max_chain_gap: u64,
-) -> (u64, u64, u64) {
+) -> u64 {
     let merge_gap = merge_distance.max(0) as u64;
     let chain_slop = extend_budget.max(merge_gap);
-    let chain_gap = query_range_len
+    query_range_len
         .saturating_add(chain_slop)
         .max(extend_budget.saturating_mul(3))
         .max(syncmer_len)
-        .min(max_chain_gap);
-    let drift_budget = query_range_len
-        .saturating_add(chain_slop)
-        .max(chain_slop)
-        .max(syncmer_len);
-    // Boundary realignment budget is not an SV-size budget. Keep the target
-    // span cap query-scaled so large insertions, deletions, and local copy
-    // changes can survive chaining. The user merge distance is also part of
-    // the same semantic gap model, so it participates here before refinement
-    // and before the next transitive hop.
-    let sv_span_slop = query_range_len
-        .saturating_mul(3)
-        .max(50_000)
-        .max(extend_budget.saturating_mul(10))
-        .max(merge_gap);
-    let target_span_cap = query_range_len
-        .saturating_add(sv_span_slop)
-        .max(syncmer_len);
-    (chain_gap, drift_budget, target_span_cap)
+        .min(max_chain_gap)
 }
 
 /// Linear projection from an anchor to a query position — coordinate
@@ -1085,7 +1066,7 @@ pub fn one_hop_ext_visited_with_seed_filter(
     let query_range_len = query_end.saturating_sub(query_start);
     let t1 = Instant::now();
     let total_anchors: usize = hits.iter().map(|h| h.anchors.len()).sum();
-    let (chain_gap, drift_budget, target_span_cap) = query_scaled_chain_limits(
+    let chain_gap = query_scaled_chain_limits(
         query_range_len,
         extend_budget,
         syncmer_len,
@@ -1133,7 +1114,7 @@ pub fn one_hop_ext_visited_with_seed_filter(
         .collect();
     if prof {
         eprintln!(
-            "PROF chain_anchors={:?} total_anchors={} chains={} after_filter={} (min_anchors={} eff={} min_frac={} min_bp={} chain_gap={} drift={} span_cap={})",
+            "PROF chain_anchors={:?} total_anchors={} chains={} after_filter={} (min_anchors={} eff={} min_frac={} min_bp={} chain_gap={})",
             t1.elapsed(),
             total_anchors,
             pre_filter,
@@ -1143,8 +1124,6 @@ pub fn one_hop_ext_visited_with_seed_filter(
             min_chain_fraction,
             min_chain_extent_bp,
             chain_gap,
-            drift_budget,
-            target_span_cap,
         );
     }
     let t2 = Instant::now();
@@ -1946,36 +1925,12 @@ mod tests {
     }
 
     #[test]
-    fn query_scaled_chain_limits_do_not_treat_alignment_budget_as_sv_budget() {
-        let query_len = 83_361;
-        let extend_budget = 1_000;
-        // Large CNV/SV alleles, such as C4, are kept in one chain by raising
-        // the chain gap cap above the default.
-        let max_chain_gap = 1_000_000;
-        let (_gap, _drift, span_cap) = query_scaled_chain_limits(
-            query_len,
-            extend_budget,
-            TEST_SYNCMER_LEN,
-            10_000,
-            max_chain_gap,
-        );
-        assert!(
-            span_cap > query_len + 100_000,
-            "C4-scale queries need enough target span to retain local CNV/SV alleles"
-        );
-        assert!(
-            span_cap > query_len + extend_budget * 2,
-            "the boundary realignment budget must not cap target SV span"
-        );
-    }
-
-    #[test]
     fn query_scaled_chain_limits_use_merge_distance_before_refinement() {
         let query_len = 1_000;
         let extend_budget = 100;
         let merge_distance = 10_000;
         let max_chain_gap = 1_000_000;
-        let (gap, drift, span_cap) = query_scaled_chain_limits(
+        let gap = query_scaled_chain_limits(
             query_len,
             extend_budget,
             TEST_SYNCMER_LEN,
@@ -1985,14 +1940,6 @@ mod tests {
         assert!(
             gap >= query_len + merge_distance as u64,
             "-d should widen the pre-refinement chain gap"
-        );
-        assert!(
-            drift >= query_len + merge_distance as u64,
-            "-d should widen the pre-refinement drift budget"
-        );
-        assert!(
-            span_cap >= query_len + merge_distance as u64,
-            "-d should contribute to the pre-refinement target span cap"
         );
     }
 

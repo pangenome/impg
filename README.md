@@ -461,11 +461,11 @@ reference interval. Use `--candidate-mode overlapping` to score each gathered
 candidate interval independently. See `docs/genotype-architecture.md` for the
 graph-feature evidence model this is built around.
 
-`impg infer` lifts the same pack/cos scoring path over ranges or partitions and
+`impg genotype-infer` lifts the same pack/cos scoring path over ranges or partitions and
 emits allele calls over genomic intervals:
 
 ```bash
-impg infer -a hprc.syng --proj sample.proj \
+impg genotype-infer -a hprc.syng --proj sample.proj \
   --partitions partitions.bed --top-n 1 -O sample.infer.tsv.zst
 ```
 

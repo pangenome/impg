@@ -2114,7 +2114,7 @@ impl SmoothOpts {
 struct EngineCliOpts {
     /// GFA engine: 'pggb' (default), 'seqwish', 'poa', 'syng', or 'syng-local'.
     /// Append ':WINDOW' to pggb/seqwish/poa for partitioned mode, e.g. 'pggb:10000'.
-    /// Syng modes are 'syng'/'syng:blunt' (default bluntg output), 'syng:raw',
+    /// Syng modes are 'syng'/'syng:blunt' (default blunt output), 'syng:raw',
     /// or 'syng-local'; comma parameters assert global syng params for 'syng'
     /// and select rebuild params for 'syng-local', e.g. 'syng-local,k=127,s=16'.
     #[arg(help_heading = "Output options")]
@@ -6381,7 +6381,7 @@ start and rank, and does not depend on the number of threads.")]
     /// are filled with real DNA when `--sequence-files` is provided
     /// (sequence names must match the syng path names); otherwise they
     /// are filled with `N`s and a warning is emitted. Default mode is
-    /// `blunt`, which runs pangenome/bluntg; use `--gfa-mode raw` to keep
+    /// `blunt`, a zero-overlap graph written by impg; use `--gfa-mode raw` to keep
     /// native syng link overlaps.
     Syng2gfa {
         /// Syng index prefix (the same prefix passed to `impg syng -o`).
@@ -6396,7 +6396,7 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, value_parser, default_value = "1.0")]
         gfa_version: String,
 
-        /// Syng GFA mode: `blunt` (default; zero-overlap blunt graph via bluntg) or `raw`
+        /// Syng GFA mode: `blunt` (default; zero-overlap blunt graph) or `raw`
         #[clap(long, value_parser, default_value = "blunt")]
         gfa_mode: String,
 
@@ -7138,13 +7138,10 @@ fn run() -> io::Result<()> {
                 } else {
                     1
                 };
-                // Flows straight through to `cluster_by_signature`
-                // on the hot syng path. There it's interpreted as the
-                // maximum signature-space gap tolerated within one
-                // homology block: within-block jitter is tens of bp
-                // (local indels), paralog copies and long insertions
-                // sit at structurally different signatures (kb-scale
-                // on yeast). A typical `-d` up to a few kb cleanly
+                // `-d` reaches `query_transitive_ext_with_seed_filter`, which
+                // widens the chain gap by it (`query_scaled_chain_limits`) and
+                // merges same-path hits within it (`merge_nearby_on_same_path`);
+                // the BED/BEDPE writers then merge rows within it.
                 // Setup output resources for graph/FASTA/GBWT output (need sequence files).
                 // Boundary realignment also needs them for edge-window fetches.
                 let sequence_files_supplied =
