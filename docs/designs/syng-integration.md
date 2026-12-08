@@ -583,7 +583,7 @@ or dynamically built query graph plus graph-projected pack evidence. That is a
 different feature space (`gfa-segment` or `variation-graph-node`) and is
 documented in the genotype architecture notes.
 
-`impg infer` reuses the SYNG local cosine scorer. It can type one range,
+`impg genotype-infer` reuses the SYNG local cosine scorer. It can type one range,
 target BED rows, partition BED rows, or internally discovered SYNG partitions.
 It then optionally stitches local calls into a mosaic with a beam search.
 
@@ -908,7 +908,7 @@ impg genotype cos \
   -r GRCh38#0#chr6:31891045-32123783 \
   --ploidy 2 --top-n 20
 
-impg infer \
+impg genotype-infer \
   -a /home/erikg/hprcv2/HPRC_r2_assemblies_0.6.1.syng \
   --proj sample.proj \
   --partitions partitions.bed \

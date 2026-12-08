@@ -5037,9 +5037,10 @@ impl SyngIndex {
         let expanded_end = end.saturating_add(query_extension);
 
         // 2. Walk only the requested query path range. The sampled path-step
-        //    index gives us a binary-search checkpoint before the leftmost
-        //    syncmer that could overlap the region, and the stored GBWT rank
-        //    lets us resume traversal from there.
+        //    index gives us the last checkpoint before the leftmost syncmer
+        //    that could overlap the region (found by decoding the path's
+        //    checkpoints in order), and the stored GBWT rank lets us resume
+        //    traversal from there.
         let query_nodes = self.walk_path_range_from_sampled_steps(
             query_path_num as usize,
             expanded_start,
@@ -8383,7 +8384,7 @@ mod tests {
         );
 
         // Syng engine defaults to blunt graph output, so every emitted link
-        // should have zero overlap after pangenome/bluntg processing.
+        // should have zero overlap.
         let output = std::process::Command::new(&bin)
             .args([
                 "query",

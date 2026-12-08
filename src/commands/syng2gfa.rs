@@ -170,7 +170,7 @@ pub struct SyngGfaPathRange {
 pub enum SyngGfaMode {
     /// Native syng overlap graph, preserving nonzero link overlaps.
     Raw,
-    /// Blunt graph produced by pangenome/bluntg; all link/path overlaps become 0M.
+    /// Blunt graph written by impg (`write_gfa_blunt_exact`); all link/path overlaps become 0M.
     Blunt,
 }
 

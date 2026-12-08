@@ -1,7 +1,7 @@
 # Genotype Evidence Pipeline Audit
 
 This document audits the current `impg genotype cos` evidence path and the
-related `impg infer` path as implemented in this tree. It is written for
+related `impg genotype-infer` path as implemented in this tree. It is written for
 debugging simple cases where an apparently obvious assignment scores oddly.
 
 Code references use current source line numbers.
@@ -536,7 +536,7 @@ For a small weird assignment today:
 
    ```bash
    impg map -a panel.syng -q reads.fq -o proj -O sample.proj
-   impg infer -a panel.syng --proj sample.proj \
+   impg genotype-infer -a panel.syng --proj sample.proj \
      --partitions partitions.bed --stitch beam --emit-mosaic mosaic.tsv \
      --candidate-top-k 0 --top-n 20 --read-link-weight 5
    ```
