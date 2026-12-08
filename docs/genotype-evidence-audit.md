@@ -26,7 +26,7 @@ sample evidence. FASTA/FASTQ reads must first go through `impg map` to produce
 a syng pack/projection. Raw GAF read walks are not a direct genotype evidence
 argument either; for GFA graphs they must first go through
 `impg project --gfa local.gfa --gaf reads.gaf`, and for syng projections the
-GAF component is used by `infer` read-link stitching rather than local
+GAF component is used by `genotype-infer` read-link stitching rather than local
 `genotype cos` scoring.
 
 `impg map` currently builds this evidence from a syng index plus a query FASTA
@@ -294,7 +294,7 @@ current genotype score.
 
 ## Infer Versus Genotype
 
-`infer` reuses genotype's local cosine scorer. `compute_local_call_sets` creates
+`genotype-infer` reuses genotype's local cosine scorer. `compute_local_call_sets` creates
 a `SyngCosigtQuery` for each target and calls `genotype::compute_syng_cosigt`
 (`src/commands/infer.rs:411`, `src/commands/infer.rs:420`,
 `src/commands/infer.rs:432`). Therefore local infer calls have the same pack
