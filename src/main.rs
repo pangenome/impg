@@ -12601,10 +12601,17 @@ fn output_results_bedpe(
             .trim_end_matches('.')
             .to_string();
 
+        // A record without a CIGAR (syng) has no identity: omit both tags.
+        let tags = if cigar.is_empty() {
+            String::new()
+        } else {
+            format!("\tgi:f:{gi_str}\tbi:f:{bi_str}")
+        };
+
         // BEDPE supports any number of additional, fields after the standard 10 fields.
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t0\t{}\t+\tgi:f:{}\tbi:f:{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t0\t{}\t+{}",
             transformed_query_name,
             transformed_first,
             transformed_last,
@@ -12613,8 +12620,7 @@ fn output_results_bedpe(
             transformed_target_last,
             name,
             strand,
-            gi_str,
-            bi_str
+            tags
         )?;
     }
 
