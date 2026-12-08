@@ -5380,6 +5380,11 @@ impl SyngIndex {
                 steps: run[seed_start..seed_end].to_vec(),
             });
         }
+        // The last run.len() % walk_anchors steps fit no seed above: one more seed ends the run
+        if !run.len().is_multiple_of(walk_anchors) {
+            let steps = run[run.len() - walk_anchors..].to_vec();
+            tasks.push(WalkSeedTask { strand, steps });
+        }
     }
 
     fn reverse_query_run(&self, run: &[QueryWalkStep]) -> Vec<QueryWalkStep> {
@@ -6606,6 +6611,18 @@ mod tests {
             "bounded 3-syncmer walk seeds should recover the divergent homolog; hits: {:?}",
             hits
         );
+    }
+
+    #[test]
+    fn walk_seeds_cover_the_end_of_the_run() {
+        let run: Vec<QueryWalkStep> = (1..=16)
+            .map(|i| QueryWalkStep { signed_node: i, bp_pos: i as u64, query_pos: i as u64 })
+            .collect();
+        let mut tasks = Vec::new();
+        SyngIndex::push_walk_seed_tasks_from_run(&run, '+', 5, &mut tasks);
+        let first: Vec<i32> = tasks.iter().map(|t| t.steps[0].signed_node).collect();
+        assert_eq!(first, [1, 6, 11, 12]);
+        assert_eq!(tasks[3].steps.last().unwrap().signed_node, 16);
     }
 
     #[test]
