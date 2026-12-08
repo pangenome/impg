@@ -5512,6 +5512,10 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, value_parser, default_value_t = 2)]
         min_read_link_anchors: usize,
 
+        /// After a mismatch between a read walk and a candidate walk, the skipped syncmer nodes on each walk must start within this many bp (what one sequencing error removes) before the two line up again; a read that diverges further inside the overlap comes from another copy and is no evidence for that candidate [default: one syncmer length of the index, 63 bp for k=8, w=55]
+        #[clap(long, value_parser)]
+        read_resync_bp: Option<u64>,
+
         /// Reject uncertain FASTA/GFA sequence joins instead of labeling or padding them
         #[clap(long, action)]
         strict_stitch: bool,
@@ -8959,6 +8963,7 @@ fn run() -> io::Result<()> {
             stitch_gap,
             read_link_weight,
             min_read_link_anchors,
+            read_resync_bp,
             strict_stitch,
             emit_mosaic,
             emit_fasta,
@@ -9153,6 +9158,7 @@ fn run() -> io::Result<()> {
                 stitch_gap,
                 read_link_weight,
                 min_read_link_anchors,
+                read_resync_bp,
                 strict_stitch,
                 emit_mosaic: emit_mosaic.as_deref(),
                 emit_fasta: emit_fasta.as_deref(),

@@ -61,28 +61,133 @@ struct SyngCandidateGroup {
     anchors: Vec<syng::Anchor>,
 }
 
-/// Hits on one path and strand more than `max_gap` bp apart are distinct
-/// copies (paralogs, repeats): keep the run with the most distinct anchors.
-/// Tandem copies stay together, so a duplicated haplotype keeps its count.
-fn best_spanning_copy(
-    mut hits: Vec<(u64, u64, Vec<syng::Anchor>)>,
-    max_gap: u64,
-) -> SyngCandidateGroup {
-    hits.sort_by_key(|&(start, end, _)| (start, end));
-    let mut copies: Vec<SyngCandidateGroup> = Vec::new();
-    for (start, end, anchors) in hits {
-        match copies.last_mut() {
-            Some(copy) if start <= copy.end.saturating_add(max_gap) => {
-                copy.end = copy.end.max(end);
-                copy.anchors.extend(anchors);
-            }
-            _ => copies.push(SyngCandidateGroup {
-                start,
-                end,
-                anchors,
-            }),
+type PathHits = BTreeMap<(String, char), Vec<(u64, u64, Vec<syng::Anchor>)>>;
+
+/// Hits per path and strand, keeping only anchors whose node occurs at one
+/// position of the query window. A syncmer repeated in the window (a repeat
+/// element) matches every copy of it anywhere, so it must neither join copies
+/// nor stretch the query span; a hit left without anchors is dropped. Repeats
+/// on the path stay: paralogs and duplications are copies to choose between.
+fn unique_anchor_hits(hits: &[syng::HomologousIntervalWithAnchors]) -> PathHits {
+    let mut sites: FxHashMap<u32, (u64, bool)> = FxHashMap::default();
+    for a in hits.iter().flat_map(|hit| &hit.anchors) {
+        sites
+            .entry(a.node_id)
+            .and_modify(|site| site.1 &= site.0 == a.query_pos)
+            .or_insert((a.query_pos, true));
+    }
+    let mut by_path = PathHits::new();
+    for hit in hits {
+        let unique: Vec<syng::Anchor> = hit
+            .anchors
+            .iter()
+            .filter(|a| sites[&a.node_id].1)
+            .copied()
+            .collect();
+        if hit.end > hit.start && !unique.is_empty() {
+            by_path
+                .entry((hit.genome.clone(), hit.strand))
+                .or_default()
+                .push((hit.start, hit.end, unique));
         }
     }
+    by_path
+}
+
+/// Split the hits of one path and strand into copies by collinear chaining.
+/// Hit `j` precedes a later hit when the later one starts at most one syncmer
+/// (`syncmer_len` bp) after it (tandem copies, so a duplicated haplotype keeps
+/// its count), or at most `max_gap` bp after it as the continuation of the
+/// same alignment (one alignment split by an indel): its first anchor advances
+/// the query past `j`'s last anchor and stays within `max_gap` of its
+/// diagonal. Each hit takes the predecessor whose chain has the most anchors,
+/// so a short repeat on the path (a few syncmers present twice) neither ends
+/// a copy nor captures its continuation. Copies are the chains with the most
+/// anchors, taken greedily; any other hit is a distinct copy (a paralog, a
+/// repeat elsewhere, even a nearby one). Each copy becomes its own candidate,
+/// and the stitch picks the one continuing the adjacent blocks.
+fn spanning_copies(
+    mut hits: Vec<(u64, u64, Vec<syng::Anchor>)>,
+    strand: char,
+    max_gap: u64,
+    syncmer_len: u64,
+) -> Vec<SyngCandidateGroup> {
+    let diagonal = |a: &syng::Anchor| match strand {
+        '-' => a.target_pos as i64 + a.query_pos as i64,
+        _ => a.target_pos as i64 - a.query_pos as i64,
+    };
+    hits.sort_by_key(|&(start, end, _)| (start, end));
+    let ends: Vec<_> = hits
+        .iter()
+        .map(|(_, _, anchors)| {
+            let first = anchors.iter().min_by_key(|a| (a.target_pos, a.query_pos));
+            let last = anchors.iter().max_by_key(|a| (a.target_pos, a.query_pos));
+            (first, last)
+        })
+        .collect();
+    let precedes = |j: usize, i: usize| {
+        let (start, end) = (hits[i].0, hits[j].1);
+        if start <= end.saturating_add(syncmer_len) {
+            return true;
+        }
+        let (Some(first), Some(last)) = (ends[i].0, ends[j].1) else {
+            return false;
+        };
+        let advances = match strand {
+            '-' => first.query_pos < last.query_pos,
+            _ => first.query_pos > last.query_pos,
+        };
+        start <= end.saturating_add(max_gap)
+            && advances
+            && diagonal(first).abs_diff(diagonal(last)) <= max_gap
+    };
+    // A predecessor starts at most `reach` bp before the hit (hits are sorted by start)
+    let reach = hits
+        .iter()
+        .map(|(s, e, _)| e.saturating_sub(*s))
+        .max()
+        .unwrap_or(0)
+        + max_gap.max(syncmer_len);
+    let mut score = vec![0usize; hits.len()];
+    let mut pred: Vec<Option<usize>> = vec![None; hits.len()];
+    for i in 0..hits.len() {
+        for j in (0..i).rev() {
+            if hits[j].0.saturating_add(reach) < hits[i].0 {
+                break;
+            }
+            if pred[i].is_none_or(|p| score[j] > score[p]) && precedes(j, i) {
+                pred[i] = Some(j);
+            }
+        }
+        score[i] = hits[i].2.len() + pred[i].map_or(0, |p| score[p]);
+    }
+    let mut order: Vec<usize> = (0..hits.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(score[i]), i));
+    let mut used = vec![false; hits.len()];
+    let mut copies: Vec<SyngCandidateGroup> = Vec::new();
+    for tail in order {
+        let mut chain = Vec::new();
+        let mut at = Some(tail);
+        while let Some(i) = at.filter(|&i| !used[i]) {
+            used[i] = true;
+            chain.push(i);
+            at = pred[i];
+        }
+        let Some(&first) = chain.last() else {
+            continue;
+        };
+        let mut copy = SyngCandidateGroup {
+            start: hits[first].0,
+            end: hits[first].1,
+            anchors: Vec::new(),
+        };
+        for &i in chain.iter().rev() {
+            copy.end = copy.end.max(hits[i].1);
+            copy.anchors.append(&mut hits[i].2);
+        }
+        copies.push(copy);
+    }
+    copies.sort_by_key(|copy| (copy.start, copy.end));
     for copy in &mut copies {
         copy.anchors.sort_by(|a, b| {
             a.query_pos
@@ -94,9 +199,18 @@ fn best_spanning_copy(
         });
     }
     copies
-        .into_iter()
-        .max_by_key(|copy| (copy.anchors.len(), copy.end - copy.start))
-        .expect("at least one hit per path")
+}
+
+/// One panel path fills ploidy slots with one copy: the same candidate twice
+/// is a homozygous call, and a tandem duplication is one candidate whose
+/// features count both copies, but two different copies of one path would
+/// place that haplotype at two loci at once.
+fn uses_two_copies_of_one_path(candidates: &[HaplotypeCandidate], combination: &[usize]) -> bool {
+    combination.iter().enumerate().any(|(i, &a)| {
+        combination[..i]
+            .iter()
+            .any(|&b| b != a && candidates[b].path_name == candidates[a].path_name)
+    })
 }
 
 pub type CosigtResult = genotyping::CombinationScore;
@@ -410,17 +524,7 @@ fn collect_syng_candidates(
             }
         }
         CandidateMode::Spanning => {
-            let mut by_path: BTreeMap<(String, char), Vec<(u64, u64, Vec<syng::Anchor>)>> =
-                BTreeMap::new();
-            for hit in hits {
-                if hit.end > hit.start {
-                    by_path.entry((hit.genome, hit.strand)).or_default().push((
-                        hit.start,
-                        hit.end,
-                        hit.anchors,
-                    ));
-                }
-            }
+            let by_path = unique_anchor_hits(&hits);
             let region_len = region_end.saturating_sub(region_start).max(1);
             let max_gap = match max_copy_gap {
                 0 => region_len,
@@ -428,28 +532,30 @@ fn collect_syng_candidates(
             };
 
             for ((path_name, strand), path_hits) in by_path {
-                let group = best_spanning_copy(path_hits, max_gap);
-                let query_span_fraction =
-                    anchor_span_fraction(&group.anchors, region_start, region_end, syncmer_len);
-                if group.anchors.len() < min_anchors || query_span_fraction < min_span_fraction {
-                    continue;
+                for group in spanning_copies(path_hits, strand, max_gap, syncmer_len) {
+                    let query_span_fraction =
+                        anchor_span_fraction(&group.anchors, region_start, region_end, syncmer_len);
+                    if group.anchors.len() < min_anchors || query_span_fraction < min_span_fraction
+                    {
+                        continue;
+                    }
+                    let features =
+                        syng_candidate_features(syng_index, &path_name, group.start, group.end)?;
+                    if features.unoriented.is_empty() {
+                        continue;
+                    }
+                    candidates.push(HaplotypeCandidate {
+                        path_name: path_name.clone(),
+                        start: group.start,
+                        end: group.end,
+                        strand,
+                        anchors: group.anchors.len(),
+                        query_span_fraction,
+                        features: features.unoriented,
+                        oriented_walk: features.oriented_walk,
+                        single_similarity: 0.0,
+                    });
                 }
-                let features =
-                    syng_candidate_features(syng_index, &path_name, group.start, group.end)?;
-                if features.unoriented.is_empty() {
-                    continue;
-                }
-                candidates.push(HaplotypeCandidate {
-                    path_name,
-                    start: group.start,
-                    end: group.end,
-                    strand,
-                    anchors: group.anchors.len(),
-                    query_span_fraction,
-                    features: features.unoriented,
-                    oriented_walk: features.oriented_walk,
-                    single_similarity: 0.0,
-                });
             }
         }
     }
@@ -599,11 +705,12 @@ fn rank_cosigt(
     top_n: usize,
     candidate_top_k: usize,
     max_combinations: u64,
+    one_copy_per_path: bool,
 ) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
-    rank_candidates_with(
+    let (mut results, selected_features) = rank_candidates_with(
         candidates,
         candidate_top_k,
-        top_n,
+        usize::MAX,
         "sample pack has zero coverage over candidate graph features",
         |cands| genotyping::feature_universe(cands.iter().map(CosigtCandidate::scoring_features)),
         |features| genotyping::sample_norm_sq_for_features(sample_counts, features),
@@ -617,7 +724,12 @@ fn rank_cosigt(
                 max_combinations,
             )
         },
-    )
+    )?;
+    if one_copy_per_path {
+        results.retain(|result| !uses_two_copies_of_one_path(candidates, &result.combination));
+    }
+    results.truncate(top_n);
+    Ok((results, selected_features))
 }
 
 pub(crate) fn format_candidate_region_parts(
@@ -1104,6 +1216,7 @@ pub fn compute_syng_cosigt(
         query.top_n,
         query.candidate_top_k,
         query.max_combinations,
+        query.candidate_mode == CandidateMode::Spanning,
     )?;
 
     Ok(SyngCosigtOutput {
@@ -2530,18 +2643,131 @@ mod tests {
             target_pos: t,
             node_id: (q + t) as u32,
         };
-        // A 10 kb region: tandem hits at 1-6 kb and 7-11 kb are one run;
-        // a hit 489 kb further is a paralog
+        // A 10 kb region: hits at 1-6 kb and 7-11 kb repeat the same query
+        // 1 kb apart, and a hit 489 kb further is a paralog: three copies
         let hits = vec![
             (500_000, 501_000, vec![anchor(100, 500_000)]),
             (1_000, 6_000, vec![anchor(0, 1_000), anchor(4_000, 5_000)]),
             (7_000, 11_000, vec![anchor(0, 7_000), anchor(4_000, 10_000)]),
         ];
-        let copy = best_spanning_copy(hits, 10_000);
+        let copies: Vec<_> = spanning_copies(hits, '+', 10_000, 63)
+            .into_iter()
+            .map(|copy| (copy.start, copy.end, copy.anchors.len()))
+            .collect();
         assert_eq!(
-            (copy.start, copy.end, copy.anchors.len()),
-            (1_000, 11_000, 4)
+            copies,
+            [(1_000, 6_000, 2), (7_000, 11_000, 2), (500_000, 501_000, 1)]
         );
+    }
+
+    #[test]
+    fn spanning_copies_join_only_collinear_hits() {
+        let anchor = |q, t| syng::Anchor {
+            query_pos: q,
+            target_pos: t,
+            node_id: (q + t) as u32,
+        };
+        // A 2 kb region: the alignment resumes after a 300 bp insertion
+        // (query continues, diagonal +300), then a second copy 400 bp later
+        // repeats the query from its start
+        let hits = vec![
+            (0, 1_000, vec![anchor(0, 0), anchor(900, 900)]),
+            (
+                1_300,
+                2_300,
+                vec![anchor(1_000, 1_300), anchor(1_900, 2_200)],
+            ),
+            (2_700, 3_700, vec![anchor(0, 2_700), anchor(900, 3_600)]),
+        ];
+        let copies: Vec<_> = spanning_copies(hits, '+', 2_000, 63)
+            .into_iter()
+            .map(|copy| (copy.start, copy.end, copy.anchors.len()))
+            .collect();
+        assert_eq!(copies, [(0, 2_300, 4), (2_700, 3_700, 2)]);
+    }
+
+    #[test]
+    fn spanning_copies_skip_a_short_repeat_inside_the_alignment() {
+        let anchor = |q, t| syng::Anchor {
+            query_pos: q,
+            target_pos: t,
+            node_id: q as u32,
+        };
+        // A 2 kb region: a collinear run to query 901, a 2-anchor hit 216 bp
+        // later repeating query 900-901 (a short tandem repeat on the path),
+        // then the alignment continues on the shifted diagonal
+        let hits = vec![
+            (
+                0,
+                1_000,
+                vec![
+                    anchor(0, 0),
+                    anchor(500, 500),
+                    anchor(900, 900),
+                    anchor(901, 901),
+                ],
+            ),
+            (1_116, 1_180, vec![anchor(900, 1_116), anchor(901, 1_117)]),
+            (
+                1_400,
+                2_400,
+                vec![anchor(1_100, 1_400), anchor(1_900, 2_200)],
+            ),
+        ];
+        let copies: Vec<_> = spanning_copies(hits, '+', 2_000, 63)
+            .into_iter()
+            .map(|copy| (copy.start, copy.end, copy.anchors.len()))
+            .collect();
+        assert_eq!(copies, [(0, 2_400, 6), (1_116, 1_180, 2)]);
+    }
+
+    #[test]
+    fn unique_anchor_hits_drop_syncmers_repeated_in_the_window() {
+        let anchor = |q, t, node_id| syng::Anchor {
+            query_pos: q,
+            target_pos: t,
+            node_id,
+        };
+        let hit = |genome: &str, start, end, anchors| syng::HomologousIntervalWithAnchors {
+            genome: genome.to_string(),
+            start,
+            end,
+            strand: '+',
+            anchors,
+        };
+        // Node 7 occurs twice in the window (query 0 and 9,000): its hits
+        // 290 kb away carry nothing; node 8 occurs twice on hapA (a paralog)
+        // but once in the window, so both copies keep it
+        let hits = vec![
+            hit(
+                "hapA",
+                1_000,
+                2_000,
+                vec![anchor(0, 1_000, 7), anchor(500, 1_500, 8)],
+            ),
+            hit("hapA", 300_000, 300_100, vec![anchor(9_000, 300_000, 7)]),
+            hit("hapA", 400_000, 400_100, vec![anchor(500, 400_000, 8)]),
+            hit("hapB", 0, 100, vec![anchor(0, 0, 7)]),
+        ];
+        let by_path = unique_anchor_hits(&hits);
+        let kept: Vec<_> = by_path
+            .iter()
+            .flat_map(|((genome, _), hits)| {
+                hits.iter()
+                    .map(move |(start, _, anchors)| (genome.as_str(), *start, anchors.len()))
+            })
+            .collect();
+        assert_eq!(kept, [("hapA", 1_000, 1), ("hapA", 400_000, 1)]);
+    }
+
+    #[test]
+    fn combination_uses_one_copy_per_path() {
+        let copy =
+            |path: &str, start| HaplotypeCandidate::new_for_test(path, start, start + 760, '+');
+        let candidates = [copy("hapA", 0), copy("hapA", 1_540), copy("hapB", 0)];
+        assert!(!uses_two_copies_of_one_path(&candidates, &[0, 0]));
+        assert!(!uses_two_copies_of_one_path(&candidates, &[0, 2]));
+        assert!(uses_two_copies_of_one_path(&candidates, &[0, 1]));
     }
 
     const TWO_HAP_GFA: &str = "\

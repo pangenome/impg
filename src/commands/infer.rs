@@ -1,6 +1,6 @@
 use clap::ValueEnum;
 use log::info;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -68,6 +68,10 @@ pub struct InferConfig<'a> {
     pub stitch_gap: u64,
     pub read_link_weight: f64,
     pub min_read_link_anchors: usize,
+    /// Span (bp) of node starts a read or candidate walk may skip after a
+    /// mismatch before the two must line up again (the syncmers one sequencing
+    /// error removes); `None` = one syncmer length of the index
+    pub read_resync_bp: Option<u64>,
     pub strict_stitch: bool,
     pub emit_mosaic: Option<&'a str>,
     pub emit_fasta: Option<&'a str>,
@@ -486,8 +490,12 @@ fn write_local_infer_output<W: Write>(
         writeln!(out, "#read_walks\tgaf")?;
         writeln!(
             out,
-            "#read_link_model\tadjacent-candidate-walk-links;min_anchors={};weight={:.6}",
-            config.min_read_link_anchors, config.read_link_weight
+            "#read_link_model\tadjacent-candidate-walk-links;min_anchors={};weight={:.6};resync_bp={}",
+            config.min_read_link_anchors,
+            config.read_link_weight,
+            config
+                .read_resync_bp
+                .map_or_else(|| "syncmer".to_string(), |bp| bp.to_string())
         )?;
     }
     writeln!(out, "#score\t{}", ScoringMethod::Cos.as_str())?;
@@ -752,39 +760,38 @@ fn build_read_walk_steps(nodes: &[i32], positions: &[u64], out: &mut Vec<syng::S
     });
 }
 
-fn reverse_read_walk_steps(
-    steps: &[syng::SyngWalkStep],
-    query_len: u64,
-    syncmer_len: u64,
-    out: &mut Vec<syng::SyngWalkStep>,
-) {
-    out.clear();
-    out.extend(steps.iter().rev().map(|step| syng::SyngWalkStep {
-        signed_node: -step.signed_node,
-        bp_pos: query_len.saturating_sub(step.bp_pos.saturating_add(syncmer_len)),
-    }));
-    out.sort_unstable_by(|a, b| {
-        a.bp_pos
-            .cmp(&b.bp_pos)
-            .then(a.signed_node.cmp(&b.signed_node))
-    });
-}
-
+/// Per call, the candidates a read supports: those it shares at least
+/// `min_read_link_anchors` nodes with, and among them only the ones it matches
+/// with the fewest skipped read nodes. A read node a candidate lacks is an
+/// allele of another haplotype (a sequencing error makes a syncmer absent
+/// from the graph, not a different node), so a haplotype that differs from
+/// the read by SNPs loses the read to the one that carries them.
 fn sorted_candidate_hits(
-    counts: &FxHashMap<CandidateKey, u32>,
+    counts: &FxHashMap<CandidateKey, ReadMatch>,
     min_read_link_anchors: usize,
 ) -> Vec<(usize, Vec<(usize, u32)>)> {
-    let mut by_call: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut by_call: BTreeMap<usize, Vec<(usize, ReadMatch)>> = BTreeMap::new();
     let min_read_link_anchors = min_read_link_anchors.max(1) as u32;
-    for (&key, &count) in counts {
-        if count >= min_read_link_anchors {
+    for (&key, &found) in counts {
+        if found.shared >= min_read_link_anchors {
             by_call
                 .entry(key.call_idx)
                 .or_default()
-                .push((key.candidate_idx, count));
+                .push((key.candidate_idx, found));
         }
     }
-    let mut hits: Vec<(usize, Vec<(usize, u32)>)> = by_call.into_iter().collect();
+    let mut hits: Vec<(usize, Vec<(usize, u32)>)> = by_call
+        .into_iter()
+        .map(|(call_idx, found)| {
+            let fewest = found.iter().map(|(_, m)| m.read_skips).min().unwrap_or(0);
+            let best = found
+                .into_iter()
+                .filter(|(_, m)| m.read_skips == fewest)
+                .map(|(candidate_idx, m)| (candidate_idx, m.shared))
+                .collect();
+            (call_idx, best)
+        })
+        .collect();
     for (_, candidates) in &mut hits {
         candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     }
@@ -852,191 +859,175 @@ fn add_candidate_support(
     }
 }
 
-fn lis_len(values: &[u32]) -> u32 {
-    let mut tails: Vec<u32> = Vec::new();
-    for &value in values {
-        let idx = tails.partition_point(|&tail| tail < value);
-        if idx == tails.len() {
-            tails.push(value);
-        } else {
-            tails[idx] = value;
+/// Extend a read/candidate match away from its seed (offset 0). `read(k)` and
+/// `cand(k)` give the node `k` steps from the seed and its bp position. After
+/// a mismatch the walks must line up again past skipped nodes whose starts
+/// span at most `resync_bp` on each walk: the syncmers one sequencing error
+/// removes. Returns false when they diverge while both continue past that
+/// span: the read then comes from another copy of the shared sequence.
+fn extend_consistent(
+    read: impl Fn(usize) -> (i32, u64),
+    read_len: usize,
+    cand: impl Fn(usize) -> (i32, u64),
+    cand_len: usize,
+    resync_bp: u64,
+    mut on_match: impl FnMut(usize, usize),
+) -> bool {
+    // Largest step from `at` whose skipped nodes start within `resync_bp`
+    let reach = |walk: &dyn Fn(usize) -> (i32, u64), at: usize, len: usize| {
+        let mut step = 1;
+        while at + step + 1 < len && walk(at + step).1.abs_diff(walk(at + 1).1) <= resync_bp {
+            step += 1;
         }
-    }
-    tails.len() as u32
-}
-
-fn add_whole_walk_orientation_hits(
-    counts: &mut FxHashMap<CandidateKey, u32>,
-    walk_index: &FxHashMap<i32, Vec<WalkOccurrence>>,
-    nodes: &[i32],
-    positions_by_candidate: &mut FxHashMap<CandidateKey, Vec<u32>>,
-    vec_pool: &mut Vec<Vec<u32>>,
-) {
-    positions_by_candidate.clear();
-    for &node in nodes {
-        if let Some(occurrences) = walk_index.get(&node) {
-            for &occurrence in occurrences {
-                positions_by_candidate
-                    .entry(occurrence.key)
-                    .or_insert_with(|| vec_pool.pop().unwrap_or_default())
-                    .push(occurrence.position);
+        step
+    };
+    // The rest of the walk after `at` fits in one error span
+    let ends = |walk: &dyn Fn(usize) -> (i32, u64), at: usize, len: usize| {
+        walk(len - 1).1.abs_diff(walk(at + 1).1) <= resync_bp
+    };
+    let (mut r, mut c) = (0usize, 0usize);
+    loop {
+        let read_left = read_len - 1 - r;
+        let cand_left = cand_len - 1 - c;
+        if read_left == 0 || cand_left == 0 {
+            return true;
+        }
+        let (max_a, max_b) = (reach(&read, r, read_len), reach(&cand, c, cand_len));
+        // Fewest skipped nodes first
+        let step = (2..=max_a + max_b).find_map(|total| {
+            (1..total)
+                .map(|a| (a, total - a))
+                .find(|&(a, b)| a <= max_a && b <= max_b && read(r + a).0 == cand(c + b).0)
+        });
+        match step {
+            Some((a, b)) => {
+                r += a;
+                c += b;
+                on_match(r, c);
             }
+            // A walk that ends within one error span is consistent
+            None => return ends(&read, r, read_len) || ends(&cand, c, cand_len),
         }
-    }
-
-    for (key, mut positions) in positions_by_candidate.drain() {
-        let matched = lis_len(&positions);
-        positions.clear();
-        vec_pool.push(positions);
-        if matched == 0 {
-            continue;
-        }
-        let entry = counts.entry(key).or_insert(0);
-        *entry = (*entry).max(matched);
     }
 }
 
-fn add_whole_walk_hits(
-    counts: &mut FxHashMap<CandidateKey, u32>,
-    walk_index: &FxHashMap<i32, Vec<WalkOccurrence>>,
-    nodes: &[i32],
-    reverse_nodes: &mut Vec<i32>,
-    positions_by_candidate: &mut FxHashMap<CandidateKey, Vec<u32>>,
-    vec_pool: &mut Vec<Vec<u32>>,
-) {
-    if nodes.is_empty() {
-        return;
-    }
-    add_whole_walk_orientation_hits(counts, walk_index, nodes, positions_by_candidate, vec_pool);
-    reverse_nodes.clear();
-    reverse_nodes.extend(nodes.iter().rev().map(|node| -*node));
-    add_whole_walk_orientation_hits(
-        counts,
-        walk_index,
-        reverse_nodes,
-        positions_by_candidate,
-        vec_pool,
+/// Nodes a read shares with a candidate walk along their whole overlap,
+/// seeded at `read[i] == cand[j]`; `None` if the walks diverge inside the
+/// overlap. `matched` receives the matched (read, candidate) index pairs.
+fn consistent_overlap(
+    read: &[syng::SyngWalkStep],
+    cand: &[syng::SyngWalkStep],
+    i: usize,
+    j: usize,
+    resync_bp: u64,
+    matched: &mut Vec<(u32, u32)>,
+) -> Option<u32> {
+    let step = |s: &syng::SyngWalkStep| (s.signed_node, s.bp_pos);
+    matched.clear();
+    matched.push((i as u32, j as u32));
+    let right = extend_consistent(
+        |k| step(&read[i + k]),
+        read.len() - i,
+        |k| step(&cand[j + k]),
+        cand.len() - j,
+        resync_bp,
+        |r, c| matched.push(((i + r) as u32, (j + c) as u32)),
     );
+    let left = right
+        && extend_consistent(
+            |k| step(&read[i - k]),
+            i + 1,
+            |k| step(&cand[j - k]),
+            j + 1,
+            resync_bp,
+            |r, c| matched.push(((i - r) as u32, (j - c) as u32)),
+        );
+    left.then_some(matched.len() as u32)
 }
 
-fn candidate_mem_overlap_len(
-    read_steps: &[syng::SyngWalkStep],
-    mem_start: usize,
-    mem_end: usize,
-    read_start: usize,
-    candidate_walk: &[syng::SyngWalkStep],
-    candidate_start: usize,
-) -> u32 {
-    if read_start >= mem_end
-        || candidate_start >= candidate_walk.len()
-        || read_steps[read_start].signed_node != candidate_walk[candidate_start].signed_node
-    {
-        return 0;
-    }
-
-    let mut read_left = read_start;
-    let mut candidate_left = candidate_start;
-    while read_left > mem_start && candidate_left > 0 {
-        let prev_read = read_left - 1;
-        let prev_candidate = candidate_left - 1;
-        if read_steps[prev_read].signed_node != candidate_walk[prev_candidate].signed_node {
-            break;
-        }
-        let Some(read_offset) = read_steps[read_left]
-            .bp_pos
-            .checked_sub(read_steps[prev_read].bp_pos)
-        else {
-            break;
-        };
-        let Some(candidate_offset) = candidate_walk[candidate_left]
-            .bp_pos
-            .checked_sub(candidate_walk[prev_candidate].bp_pos)
-        else {
-            break;
-        };
-        if read_offset != candidate_offset {
-            break;
-        }
-        read_left = prev_read;
-        candidate_left = prev_candidate;
-    }
-
-    let mut read_right = read_start;
-    let mut candidate_right = candidate_start;
-    while read_right + 1 < mem_end && candidate_right + 1 < candidate_walk.len() {
-        let next_read = read_right + 1;
-        let next_candidate = candidate_right + 1;
-        if read_steps[next_read].signed_node != candidate_walk[next_candidate].signed_node {
-            break;
-        }
-        let Some(read_offset) = read_steps[next_read]
-            .bp_pos
-            .checked_sub(read_steps[read_right].bp_pos)
-        else {
-            break;
-        };
-        let Some(candidate_offset) = candidate_walk[next_candidate]
-            .bp_pos
-            .checked_sub(candidate_walk[candidate_right].bp_pos)
-        else {
-            break;
-        };
-        if read_offset != candidate_offset {
-            break;
-        }
-        read_right = next_read;
-        candidate_right = next_candidate;
-    }
-
-    (read_right - read_left + 1) as u32
+/// Per candidate, the most nodes one read orientation shares with the
+/// candidate walk along a consistent overlap. A read that matches a candidate
+/// only inside a stretch whose context differs (a paralog, a repeat copy
+/// elsewhere) is no evidence for it.
+/// A read's best consistent overlap with one candidate walk: shared nodes,
+/// and read nodes inside the overlap that the candidate walk lacks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadMatch {
+    shared: u32,
+    read_skips: u32,
 }
 
-fn add_mem_hits(
-    counts: &mut FxHashMap<CandidateKey, u32>,
-    call_sets: &[LocalCallSet],
+fn add_consistent_hits(
+    counts: &mut FxHashMap<CandidateKey, ReadMatch>,
     walk_index: &FxHashMap<i32, Vec<WalkOccurrence>>,
-    read_steps: &[syng::SyngWalkStep],
-    mems: &[syng::SyngGbwtMem],
-    best_by_candidate: &mut FxHashMap<CandidateKey, u32>,
+    candidate_walks: &[Vec<&[syng::SyngWalkStep]>],
+    read_walk: &[syng::SyngWalkStep],
+    resync_bp: u64,
+    seen: &mut FxHashSet<(CandidateKey, u32, u32)>,
+    matched: &mut Vec<(u32, u32)>,
 ) {
-    for mem in mems {
-        best_by_candidate.clear();
-        for read_idx in mem.step_start..mem.step_end {
-            let Some(occurrences) = walk_index.get(&read_steps[read_idx].signed_node) else {
+    seen.clear();
+    for (i, step) in read_walk.iter().enumerate() {
+        let Some(occurrences) = walk_index.get(&step.signed_node) else {
+            continue;
+        };
+        for occurrence in occurrences {
+            let key = occurrence.key;
+            if seen.contains(&(key, i as u32, occurrence.position)) {
                 continue;
-            };
-            for &occurrence in occurrences {
-                let Some(output) = &call_sets[occurrence.key.call_idx].output else {
-                    continue;
-                };
-                let candidate = &output.candidates[occurrence.key.candidate_idx];
-                let overlap = candidate_mem_overlap_len(
-                    read_steps,
-                    mem.step_start,
-                    mem.step_end,
-                    read_idx,
-                    &candidate.oriented_walk,
-                    occurrence.position as usize,
-                );
-                let entry = best_by_candidate.entry(occurrence.key).or_insert(0);
-                *entry = (*entry).max(overlap);
             }
-        }
-        for (&key, &anchors) in best_by_candidate.iter() {
-            if anchors > 0 {
-                *counts.entry(key).or_insert(0) += anchors;
+            let cand = candidate_walks[key.call_idx][key.candidate_idx];
+            let shared = consistent_overlap(
+                read_walk,
+                cand,
+                i,
+                occurrence.position as usize,
+                resync_bp,
+                matched,
+            );
+            seen.extend(matched.iter().map(|&(r, c)| (key, r, c)));
+            if let Some(shared) = shared {
+                let (lo, hi) = matched
+                    .iter()
+                    .fold((u32::MAX, 0), |(lo, hi), &(r, _)| (lo.min(r), hi.max(r)));
+                let found = ReadMatch {
+                    shared,
+                    read_skips: hi - lo + 1 - shared,
+                };
+                counts
+                    .entry(key)
+                    .and_modify(|best| {
+                        if (found.shared, std::cmp::Reverse(found.read_skips))
+                            > (best.shared, std::cmp::Reverse(best.read_skips))
+                        {
+                            *best = found;
+                        }
+                    })
+                    .or_insert(found);
             }
         }
     }
 }
 
 fn build_read_walk_evidence(
-    syng_index: &syng::SyngIndex,
     call_sets: &[LocalCallSet],
     gaf_path: &str,
     min_read_link_anchors: usize,
+    read_resync_bp: u64,
 ) -> io::Result<ReadWalkEvidence> {
     let mut walk_index: FxHashMap<i32, Vec<WalkOccurrence>> = FxHashMap::default();
+    let candidate_walks: Vec<Vec<&[syng::SyngWalkStep]>> = call_sets
+        .iter()
+        .map(|call_set| {
+            call_set.output.as_ref().map_or_else(Vec::new, |output| {
+                output
+                    .candidates
+                    .iter()
+                    .map(|c| c.oriented_walk.as_slice())
+                    .collect()
+            })
+        })
+        .collect();
     for (call_idx, call_set) in call_sets.iter().enumerate() {
         let Some(output) = &call_set.output else {
             continue;
@@ -1081,14 +1072,11 @@ fn build_read_walk_evidence(
     let mut line_no = 0usize;
     let mut field_bounds: Vec<(usize, usize)> = Vec::with_capacity(16);
     let mut nodes = Vec::new();
-    let mut reverse_nodes = Vec::new();
-    let mut read_steps = Vec::new();
     let mut reverse_steps = Vec::new();
-    let mut walk_counts: FxHashMap<CandidateKey, u32> = FxHashMap::default();
-    let mut positions_by_candidate: FxHashMap<CandidateKey, Vec<u32>> = FxHashMap::default();
-    let mut vec_pool: Vec<Vec<u32>> = Vec::new();
-    let mut best_by_candidate: FxHashMap<CandidateKey, u32> = FxHashMap::default();
-    let syncmer_len = syng_index.syncmer_length_bp() as u64;
+    let mut read_steps = Vec::new();
+    let mut walk_counts: FxHashMap<CandidateKey, ReadMatch> = FxHashMap::default();
+    let mut seen: FxHashSet<(CandidateKey, u32, u32)> = FxHashSet::default();
+    let mut matched: Vec<(u32, u32)> = Vec::new();
 
     loop {
         raw_line.clear();
@@ -1126,46 +1114,33 @@ fn build_read_walk_evidence(
             &raw_line[field_bounds[5].0..field_bounds[5].1],
             &mut nodes,
         )?;
+        // Read order and skip spans come from the query positions
+        let positions = parse_gaf_query_positions(&raw_line, &field_bounds, nodes.len())?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "GAF line {} has no qp:B:I query positions, which read-walk evidence needs (impg map -o gaf writes them)",
+                        line_no
+                    ),
+                )
+            })?;
+        build_read_walk_steps(&nodes, &positions, &mut read_steps);
+        reverse_steps.clear();
+        reverse_steps.extend(read_steps.iter().rev().map(|step| syng::SyngWalkStep {
+            signed_node: -step.signed_node,
+            bp_pos: step.bp_pos,
+        }));
         walk_counts.clear();
-        if let Some(positions) =
-            parse_gaf_query_positions(&raw_line, &field_bounds, nodes.len())?
-        {
-            let query_len = raw_line[field_bounds[1].0..field_bounds[1].1]
-                .parse::<u64>()
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid GAF query length on line {}: {e}", line_no),
-                    )
-                })?;
-            build_read_walk_steps(&nodes, &positions, &mut read_steps);
-            let mems = syng_index.gbwt_mems_for_walk(&read_steps)?;
-            add_mem_hits(
-                &mut walk_counts,
-                call_sets,
-                &walk_index,
-                &read_steps,
-                &mems,
-                &mut best_by_candidate,
-            );
-            reverse_read_walk_steps(&read_steps, query_len, syncmer_len, &mut reverse_steps);
-            let reverse_mems = syng_index.gbwt_mems_for_walk(&reverse_steps)?;
-            add_mem_hits(
-                &mut walk_counts,
-                call_sets,
-                &walk_index,
-                &reverse_steps,
-                &reverse_mems,
-                &mut best_by_candidate,
-            );
-        } else {
-            add_whole_walk_hits(
+        for read_walk in [&read_steps, &reverse_steps] {
+            add_consistent_hits(
                 &mut walk_counts,
                 &walk_index,
-                &nodes,
-                &mut reverse_nodes,
-                &mut positions_by_candidate,
-                &mut vec_pool,
+                &candidate_walks,
+                read_walk,
+                read_resync_bp,
+                &mut seen,
+                &mut matched,
             );
         }
         let walk_hits_by_call = sorted_candidate_hits(&walk_counts, min_read_link_anchors);
@@ -1618,10 +1593,12 @@ pub fn run_syng_pack_infer<W: Write>(out: &mut W, config: &InferConfig<'_>) -> i
     if wants_stitch {
         let read_evidence = if let Some(gaf_path) = config.gaf_path {
             let evidence = build_read_walk_evidence(
-                &syng_index,
                 &call_sets,
                 gaf_path,
                 config.min_read_link_anchors,
+                config
+                    .read_resync_bp
+                    .unwrap_or(syng_index.syncmer_length_bp() as u64),
             )?;
             info!(
                 "Loaded read-walk evidence from {}: {} GAF records, {} records with candidate hits, {} candidate hits, {} local candidate scores, {} linked candidate pairs, {} scored transitions",
@@ -1723,6 +1700,75 @@ mod tests {
     }
 
     #[test]
+    fn consistent_overlap_skips_errors_and_rejects_other_copies() {
+        // Nodes start every 20 bp; one error removes the syncmers within 63 bp
+        let walk = |nodes: &[i32], start: u64| -> Vec<syng::SyngWalkStep> {
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(k, &signed_node)| syng::SyngWalkStep {
+                    signed_node,
+                    bp_pos: start + 20 * k as u64,
+                })
+                .collect()
+        };
+        let mut matched = Vec::new();
+        let cand = walk(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 0);
+        // An error removes 4, 5, 6 (starts 60-100 bp, span 40 bp): 7 lines up again
+        let read = walk(&[2, 3, 7, 8, 9], 20);
+        assert_eq!(
+            consistent_overlap(&read, &cand, 0, 1, 63, &mut matched),
+            Some(5)
+        );
+        assert_eq!(
+            consistent_overlap(&read, &cand, 0, 1, 20, &mut matched),
+            None
+        );
+        // The read runs past the candidate end: the overlap just ends
+        let past_end = walk(&[10, 11, 12, 13, 14], 180);
+        assert_eq!(
+            consistent_overlap(&past_end, &cand, 0, 9, 63, &mut matched),
+            Some(3)
+        );
+        // Same stretch 4-5-6 in another context (a paralog): no evidence
+        let paralog = walk(&[40, 41, 42, 43, 4, 5, 6, 60, 61, 62, 63, 64, 65], 0);
+        assert_eq!(
+            consistent_overlap(&paralog, &cand, 4, 3, 63, &mut matched),
+            None
+        );
+        // Divergence within one error span of the read end stays consistent
+        let tail = walk(&[3, 4, 5, 70], 40);
+        assert_eq!(
+            consistent_overlap(&tail, &cand, 0, 2, 63, &mut matched),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn read_supports_only_candidates_without_extra_read_skips() {
+        let key = |call_idx, candidate_idx| CandidateKey {
+            call_idx,
+            candidate_idx,
+        };
+        let found = |shared, read_skips| ReadMatch { shared, read_skips };
+        // Call 0: candidate 1 lacks 2 of the read's nodes (a SNP haplotype),
+        // candidates 0 and 2 lack none; call 1: one candidate below min anchors
+        let counts: FxHashMap<CandidateKey, ReadMatch> = [
+            (key(0, 0), found(10, 0)),
+            (key(0, 1), found(8, 2)),
+            (key(0, 2), found(4, 0)),
+            (key(1, 0), found(1, 0)),
+            (key(1, 1), found(6, 3)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            sorted_candidate_hits(&counts, 2),
+            [(0, vec![(0, 10), (2, 4)]), (1, vec![(1, 6)])]
+        );
+    }
+
+    #[test]
     fn stitch_mosaic_rejects_zero_beam() {
         let config = InferConfig {
             syng_prefix: "",
@@ -1741,6 +1787,7 @@ mod tests {
             min_span_fraction: 0.0,
             gaf_path: None,
             min_read_link_anchors: 1,
+            read_resync_bp: None,
             read_link_weight: 0.0,
             stitch: StitchMode::Beam,
             switch_penalty: 10.0,
