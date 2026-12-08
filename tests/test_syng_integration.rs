@@ -347,6 +347,9 @@ fn test_syng_query_reports_the_query_range() {
     assert!(bed.lines().any(|l| l.starts_with("sampleB#0#chr1\t")), "{bed}");
     let gfa = query("gfa");
     assert!(gfa.lines().any(|l| l.starts_with("P\tsampleA#0#chr1:100-2900\t")), "{gfa}");
+    // Syng records have no CIGAR, so BEDPE has no identity tags (not NaN).
+    let bedpe = query("bedpe");
+    assert!(bedpe.lines().count() >= 2 && bedpe.lines().all(|l| l.split('\t').count() == 10), "{bedpe}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
