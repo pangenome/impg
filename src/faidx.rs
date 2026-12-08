@@ -1,18 +1,50 @@
-use rust_htslib::faidx;
+use rust_htslib::htslib;
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::io::{self};
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Open a faidx reader. rust-htslib returns Ok with a NULL index when
-/// htslib cannot load or build it (plain gzip, unreadable file), and the
-/// first use then segfaults, so check the index first.
-pub fn open_reader<P: AsRef<Path>>(path: P) -> io::Result<faidx::Reader> {
+/// An htslib FASTA index. rust-htslib's `faidx::Reader` returns Ok with a
+/// NULL index when htslib cannot load or build it (plain gzip, unreadable
+/// file), and its `fetch_seq` turns a failed read (length -1, for example
+/// from a stale .fai) into a Vec of `usize::MAX` bytes, so impg calls
+/// htslib directly and checks both.
+pub struct Reader(*mut htslib::faidx_t);
+
+// htslib's faidx_t is used by one thread at a time (one reader per slot)
+unsafe impl Send for Reader {}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        unsafe { htslib::fai_destroy(self.0) };
+    }
+}
+
+impl Reader {
+    /// Bases `begin..=end_inclusive` of `name`, as htslib returns them.
+    fn fetch(&self, name: &str, begin: usize, end_inclusive: usize) -> io::Result<Vec<u8>> {
+        let cname = std::ffi::CString::new(name).map_err(io::Error::other)?;
+        let mut len: htslib::hts_pos_t = 0;
+        let ptr = unsafe {
+            htslib::faidx_fetch_seq64(self.0, cname.as_ptr(), begin as i64, end_inclusive as i64, &mut len)
+        };
+        if ptr.is_null() || len < 0 {
+            unsafe { libc::free(ptr as *mut libc::c_void) };
+            return Err(io::Error::other(format!("htslib returned length {len}")));
+        }
+        let seq = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }.to_vec();
+        unsafe { libc::free(ptr as *mut libc::c_void) };
+        Ok(seq)
+    }
+}
+
+/// Open a faidx reader, building the .fai if it is missing.
+pub fn open_reader<P: AsRef<Path>>(path: P) -> io::Result<Reader> {
     let path = path.as_ref();
     let cpath =
         std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
-    let fai = unsafe { rust_htslib::htslib::fai_load(cpath.as_ptr()) };
+    let fai = unsafe { htslib::fai_load(cpath.as_ptr()) };
     if fai.is_null() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -22,12 +54,11 @@ pub fn open_reader<P: AsRef<Path>>(path: P) -> io::Result<faidx::Reader> {
             ),
         ));
     }
-    unsafe { rust_htslib::htslib::fai_destroy(fai) };
-    faidx::Reader::from_path(path).map_err(io::Error::other)
+    Ok(Reader(fai))
 }
 
 struct ReaderCache {
-    entries: HashMap<usize, (faidx::Reader, u64)>,
+    entries: HashMap<usize, (Reader, u64)>,
     counter: u64,
     capacity: usize,
 }
@@ -41,7 +72,7 @@ impl ReaderCache {
         }
     }
 
-    fn get_or_open(&mut self, fasta_idx: usize, fasta_path: &Path) -> &mut faidx::Reader {
+    fn get_or_open(&mut self, fasta_idx: usize, fasta_path: &Path) -> &mut Reader {
         self.counter += 1;
         let counter = self.counter;
 
@@ -231,9 +262,15 @@ impl FastaIndex {
         // rust-htslib uses 0-based half-open coordinates internally
         // but fetch_seq expects 0-based inclusive end coordinate
         let mut seq_vec = reader
-            .fetch_seq(seq_name, start as usize, (end - 1) as usize)
-            .map_err(|e| io::Error::other(format!("Failed to fetch sequence for {seq_name}: {e}")))?
-            .to_vec();
+            .fetch(seq_name, start as usize, (end - 1) as usize)
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "Failed to read '{seq_name}:{start}-{end}' from FASTA '{}' with index '{}.fai' ({e}); \
+                     if the FASTA changed after the .fai was written, delete the .fai and rerun",
+                    fasta_path.display(),
+                    fasta_path.display()
+                ))
+            })?;
         // htslib clamps a range past the contig end; as in the AGC backend a
         // short fetch shifts every downstream coordinate, so it is an error
         let requested = (end - start) as usize;
@@ -284,7 +321,7 @@ mod open_reader_tests {
 
         let plain = dir.path().join("x.fa");
         std::fs::write(&plain, b">s\nACGTACGT\n").unwrap();
-        assert_eq!(open_reader(&plain).unwrap().n_seqs(), 1);
+        assert!(open_reader(&plain).is_ok());
     }
 }
 
@@ -311,6 +348,18 @@ mod fetch_tests {
         assert_eq!(idx.fetch_sequence("chr1a", 0, 13).unwrap(), b"CTGAGCTGACTGA");
         let err = idx.fetch_sequence("chr1a", 10, 14).unwrap_err();
         assert!(err.to_string().contains("3 bases") && err.to_string().contains("4 were requested"), "{err}");
+    }
+
+    #[test]
+    fn stale_fai_is_an_error_not_an_abort() {
+        // The .fai says 100 bp, the FASTA has 8: htslib's read fails with length -1
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("s.fa");
+        std::fs::write(&fa, b">s\nACGTACGT\n").unwrap();
+        std::fs::write(dir.path().join("s.fa.fai"), b"s\t100\t3\t80\t81\n").unwrap();
+        let idx = FastaIndex::build_from_files(&[fa.to_string_lossy().to_string()]).unwrap();
+        let err = idx.fetch_sequence("s", 0, 50).unwrap_err().to_string();
+        assert!(err.contains("s.fa'") && err.contains("s.fa.fai'"), "{err}");
     }
 
     #[test]
