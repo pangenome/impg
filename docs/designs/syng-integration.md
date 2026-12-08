@@ -11,7 +11,7 @@ Primary implementation references:
 - `src/syng_parallel.rs`: packed-syncmer dictionary extraction and deterministic
   sorted/deduplicated dictionary construction for `--parallel-dictionary`.
 - `src/main.rs`: CLI parsing and dispatch for `syng`, `syng-repair`, `syng2gfa`,
-  `query`, `partition`, `map`, `read-index`, `genotype`, and `infer`.
+  `query`, `partition`, `map`, `read-index`, `genotype`, and `genotype-infer`.
 - `src/syng_transitive.rs`: chain filtering, SweepGA scaffold chaining, ends-only
   boundary refinement, transitive query hops, and chain thresholds.
 - `src/lib.rs`: `SyngImpgWrapper`, GFA engine dispatch, `syng` and `syng-local`
@@ -66,7 +66,7 @@ In IMPG, SYNG participates in several larger workflows:
 - `query -o gfa:syng...` converts query-selected SYNG walks into local GFA.
   `gfa:syng-local...` extracts query-selected sequence, builds a fresh local
   SYNG index, and then materializes GFA.
-- `genotype cos` and `infer` use SYNG query/map evidence as graph-feature
+- `genotype cos` and `genotype-infer` use SYNG query/map evidence as graph-feature
   vectors. The implemented scorer is cosine over syncmer-node or graph-node
   features; it is not a probabilistic imputation engine.
 
@@ -960,7 +960,7 @@ Be explicit about validation scope:
   not assign reads to genomic intervals.
 - Pack evidence is distinct-node-per-read support. It is not base depth, not
   mapping-quality weighted, and not occurrence-count depth within a read.
-- `genotype cos` and `infer` are implemented scoring/inference tools over
+- `genotype cos` and `genotype-infer` are implemented scoring/inference tools over
   graph-feature vectors, but they are not full pangenome imputation. Read-walk
   GAF evidence currently affects stitching/mosaic paths, not local cosine rows.
 - Ambiguous bases are mapped to `A` during syncmer extraction. Graph GFA gap

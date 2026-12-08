@@ -472,7 +472,7 @@ impg genotype-infer -a hprc.syng --proj sample.proj \
 Inputs choose the operation mode: `-r/--target-range` types one range,
 `--target-bed` types a BED-like range list, `--partitions` consumes ready
 `impg partition` BED output, and omitting all three runs internal syng partition
-discovery, which requires `-d/--merge-distance`. `infer` can consume `--pack`
+discovery, which requires `-d/--merge-distance`. `genotype-infer` can consume `--pack`
 for aggregate graph support or `--proj` for a bundle that also carries read
 walks. Add `--stitch beam --emit-mosaic out.tsv --emit-fasta haps.fa
 --emit-gfa diplotype.gfa --sequence-files panel.fa-or.agc` to stitch local

@@ -181,7 +181,7 @@ seqwish       unsmoothed graph
 poa           small-region MSA graph
 pggb:10000    partitioned mode with 10 kb windows
 syng          syng syncmer graph, defaults to syng:blunt
-syng:blunt    syng graph processed through pangenome/bluntg; links are 0M
+syng:blunt    zero-overlap blunt graph written by impg; links are 0M
 syng:raw      native syng overlap graph
 syng:crush    syng:blunt plus exact path-preserving bubble resolution
 syng:...:sort,pipeline=Ygs
@@ -233,7 +233,7 @@ can be changed with a sort stage, for example
 `gfa:syng:crush:sort,pipeline=Yg`, or disabled with `gfa:syng:crush:nosort`.
 
 Syng GFA extraction frequency-filters high-copy syncmer nodes by default before
-raw syng GFA is handed to bluntg. Filtered syncmers are removed from the raw
+impg writes the blunt graph. Filtered syncmers are removed from the raw
 topology and bridged by sequence, so Alu-like or other repeated syncmers do not
 become shared graph glue. It also splits rare repeated-copy local syncmer
 contexts, which catches single-syncmer loops where an otherwise single-copy
@@ -269,7 +269,7 @@ impg syng2gfa -a panel.syng --sequence-files panel.agc -o panel.syncmers.gfa
 ```
 
 This dumps the whole syng syncmer graph: one GFA segment per syncmer plus gap
-segments between syncmers. By default this writes blunt graph output via
-pangenome/bluntg. Use `--gfa-mode raw` when you want to inspect native syng
+segments between syncmers. By default this writes a zero-overlap blunt graph
+written by impg. Use `--gfa-mode raw` when you want to inspect native syng
 overlaps. Use `impg query -o gfa` when you want a local graph for a genomic
 region.
