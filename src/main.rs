@@ -322,9 +322,12 @@ fn collect_syng_agc_records(agc_path: &str) -> io::Result<Vec<SyngAgcRecord>> {
     let samples = decompressor.list_samples();
     let mut records = Vec::new();
     for sample in samples {
-        let contigs = decompressor
-            .list_contigs_names_only(&sample)
-            .unwrap_or_default();
+        let contigs = decompressor.list_contigs_names_only(&sample).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Failed to list contigs of AGC sample '{}': {}", sample, e),
+            )
+        })?;
         for contig in contigs {
             let length = decompressor
                 .get_contig_length(&sample, &contig)
@@ -10437,9 +10440,16 @@ fn run() -> io::Result<()> {
                     let mut total_syncmers = 0usize;
                     for (sample_idx, sample) in samples.iter().enumerate() {
                         let sample_start = Instant::now();
-                        let contigs = decompressor
-                            .list_contigs_names_only(sample)
-                            .unwrap_or_default();
+                        let contigs =
+                            decompressor.list_contigs_names_only(sample).map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "Failed to list contigs of AGC sample '{}': {}",
+                                        sample, e
+                                    ),
+                                )
+                            })?;
                         info!(
                             "Including sample {}/{}: {} ({} contigs) at +{}",
                             sample_idx + 1,

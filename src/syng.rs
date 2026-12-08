@@ -4864,7 +4864,7 @@ impl SyngIndex {
             syncmer_len,
             chain_budget,
             (min_anchors as u64).saturating_mul(syncmer_len),
-        );
+        )?;
         let query_len = query_seq.len() as u64;
         let mut hits: Vec<SyngMapHit> = chained
             .into_iter()

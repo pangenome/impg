@@ -1702,16 +1702,16 @@ fn scaffold_supported_occurrences(
     syncmer_len: u64,
     min_shared_run: usize,
     shared_nodes: &FxHashSet<u32>,
-) -> (FxHashSet<LocalOccurrenceKey>, usize, usize) {
+) -> io::Result<(FxHashSet<LocalOccurrenceKey>, usize, usize)> {
     if min_shared_run <= 1 || walks.len() < 2 || shared_nodes.is_empty() {
-        return (FxHashSet::default(), 0, 0);
+        return Ok((FxHashSet::default(), 0, 0));
     }
 
     let shared_walks = shared_walk_occurrences(walks, shared_nodes);
     let max_anchor_step_bp = SCAFFOLD_CONTEXT_GAP_BP.saturating_add(syncmer_len.max(1));
     let seeds_by_key = scaffold_run_seeds_by_key(&shared_walks, min_shared_run, max_anchor_step_bp);
     if seeds_by_key.is_empty() {
-        return (FxHashSet::default(), 0, 0);
+        return Ok((FxHashSet::default(), 0, 0));
     }
 
     let mut direct_supported = FxHashSet::default();
@@ -1801,9 +1801,9 @@ fn scaffold_supported_occurrences(
             &anchors,
             syncmer_len,
             min_scaffold_length,
-        ));
+        )?);
     }
-    (supported, candidate_anchors, dense_signatures)
+    Ok((supported, candidate_anchors, dense_signatures))
 }
 
 fn retained_pair_scaffold_occurrences(
@@ -1812,9 +1812,9 @@ fn retained_pair_scaffold_occurrences(
     anchors: &[PairAnchorOccurrence],
     syncmer_len: u64,
     min_scaffold_length: u64,
-) -> FxHashSet<LocalOccurrenceKey> {
+) -> io::Result<FxHashSet<LocalOccurrenceKey>> {
     if anchors.is_empty() {
-        return FxHashSet::default();
+        return Ok(FxHashSet::default());
     }
 
     let mut occurrence_by_anchor: FxHashMap<PairAnchorKey, Vec<(u32, u32)>> = FxHashMap::default();
@@ -1866,7 +1866,7 @@ fn retained_pair_scaffold_occurrences(
         syncmer_len,
         crate::syng_transitive::DEFAULT_EXTEND_BUDGET_BP,
         min_scaffold_length,
-    );
+    )?;
 
     let mut supported = FxHashSet::default();
     for chain in retained {
@@ -1890,7 +1890,7 @@ fn retained_pair_scaffold_occurrences(
             }
         }
     }
-    supported
+    Ok(supported)
 }
 
 fn sequence_supported_occurrences(
@@ -1958,23 +1958,23 @@ fn shared_context_filtered_occurrences(
     min_sequence_span_bp: usize,
     high_freq_min_run: usize,
     high_freq_min_sequence_span_bp: usize,
-) -> SharedContextFilterResult {
+) -> io::Result<SharedContextFilterResult> {
     let generic_context_enabled = min_shared_run > 1 || min_sequence_span_bp > 0;
     let high_frequency_context_enabled =
         high_freq_min_run > 0 || high_freq_min_sequence_span_bp > 0;
     if walks.is_empty() || (!generic_context_enabled && !high_frequency_context_enabled) {
-        return SharedContextFilterResult {
+        return Ok(SharedContextFilterResult {
             weak_occurrences: vec![FxHashSet::default(); walks.len()],
             ..SharedContextFilterResult::default()
-        };
+        });
     }
 
     let shared_nodes = shared_nodes_from_local_walks(walks);
     if shared_nodes.is_empty() {
-        return SharedContextFilterResult {
+        return Ok(SharedContextFilterResult {
             weak_occurrences: vec![FxHashSet::default(); walks.len()],
             ..SharedContextFilterResult::default()
-        };
+        });
     }
 
     let spectrum = local_syncmer_node_spectrum(walks, &shared_nodes);
@@ -1997,7 +1997,7 @@ fn shared_context_filtered_occurrences(
         );
     }
     let (scaffold_supported, scaffold_candidate_anchors, scaffold_dense_signatures) =
-        scaffold_supported_occurrences(walks, syncmer_len, min_shared_run, &scaffold_nodes);
+        scaffold_supported_occurrences(walks, syncmer_len, min_shared_run, &scaffold_nodes)?;
     let sequence_supported =
         sequence_supported_occurrences(walks, syncmer_len, min_sequence_span_bp, &scaffold_nodes);
     let spectrum_glue_policy = high_frequency_occurrence_policy(
@@ -2006,7 +2006,7 @@ fn shared_context_filtered_occurrences(
         &scaffold_glue_nodes,
         high_freq_min_run,
         high_freq_min_sequence_span_bp,
-    );
+    )?;
     let supported: FxHashSet<LocalOccurrenceKey> = scaffold_supported
         .union(&sequence_supported)
         .copied()
@@ -2024,7 +2024,7 @@ fn shared_context_filtered_occurrences(
         }
     }
 
-    SharedContextFilterResult {
+    Ok(SharedContextFilterResult {
         weak_occurrences,
         shared_occurrences: shared_occurrences.len(),
         scaffold_supported_occurrences: scaffold_supported.len(),
@@ -2040,7 +2040,7 @@ fn shared_context_filtered_occurrences(
         path_copy_private_split_occurrences: spectrum_glue_policy.private_split_occurrences,
         path_copy_scaffold_candidate_anchors: spectrum_glue_policy.scaffold_candidate_anchors,
         path_copy_scaffold_dense_signatures: spectrum_glue_policy.scaffold_dense_signatures,
-    }
+    })
 }
 
 fn high_frequency_occurrence_policy(
@@ -2049,26 +2049,26 @@ fn high_frequency_occurrence_policy(
     high_frequency_nodes: &FxHashSet<u32>,
     min_run: usize,
     min_sequence_span_bp: usize,
-) -> HighFrequencyOccurrencePolicyResult {
+) -> io::Result<HighFrequencyOccurrencePolicyResult> {
     let mut result = HighFrequencyOccurrencePolicyResult {
         split_occurrences: vec![FxHashSet::default(); walks.len()],
         selected_nodes: high_frequency_nodes.len(),
         ..HighFrequencyOccurrencePolicyResult::default()
     };
     if walks.is_empty() || high_frequency_nodes.is_empty() {
-        return result;
+        return Ok(result);
     }
 
     let high_frequency_occurrences = shared_occurrence_keys(walks, high_frequency_nodes);
     result.total_occurrences = high_frequency_occurrences.len();
     if high_frequency_occurrences.is_empty() {
-        return result;
+        return Ok(result);
     }
 
     let (run_supported, scaffold_candidate_anchors, scaffold_dense_signatures) = match min_run {
         0 => (FxHashSet::default(), 0, 0),
         1 => (high_frequency_occurrences.clone(), 0, 0),
-        _ => scaffold_supported_occurrences(walks, syncmer_len, min_run, high_frequency_nodes),
+        _ => scaffold_supported_occurrences(walks, syncmer_len, min_run, high_frequency_nodes)?,
     };
     let sequence_supported = sequence_supported_occurrences(
         walks,
@@ -2095,7 +2095,7 @@ fn high_frequency_occurrence_policy(
             result.private_split_occurrences += 1;
         }
     }
-    result
+    Ok(result)
 }
 
 fn local_walks_after_frequency_mask(
@@ -2404,7 +2404,7 @@ fn evaluate_range_masking(
             &selected_frequency_syncmers,
             frequency_mask.high_freq_min_run,
             frequency_mask.high_freq_min_sequence_span_bp,
-        );
+        )?;
         evaluation.high_frequency_split = high_frequency.private_split_occurrences;
         merge_split_occurrences(
             &mut evaluation.split_occurrences,
@@ -2447,7 +2447,7 @@ fn evaluate_range_masking(
                 frequency_mask.min_sequence_span_bp,
                 frequency_mask.high_freq_min_run,
                 frequency_mask.high_freq_min_sequence_span_bp,
-            );
+            )?;
             context_filter.weak_occurrences = remap_occurrences_to_original(
                 &context_filter.weak_occurrences,
                 &filtered.original_occurrences,
@@ -2463,7 +2463,7 @@ fn evaluate_range_masking(
                 frequency_mask.min_sequence_span_bp,
                 frequency_mask.high_freq_min_run,
                 frequency_mask.high_freq_min_sequence_span_bp,
-            )
+            )?
         };
         evaluation.shared_context_split = context_filter
             .weak_occurrences
@@ -3884,7 +3884,7 @@ mod tests {
         let walks = vec![local_walk(&[(99, 0)]), local_walk(&[(99, 10_000)])];
         let high_frequency_nodes = [99].into_iter().collect::<FxHashSet<_>>();
 
-        let filtered = high_frequency_occurrence_policy(&walks, 31, &high_frequency_nodes, 3, 0);
+        let filtered = high_frequency_occurrence_policy(&walks, 31, &high_frequency_nodes, 3, 0).unwrap();
 
         assert_eq!(filtered.selected_nodes, 1);
         assert_eq!(filtered.total_occurrences, 2);
@@ -3900,7 +3900,7 @@ mod tests {
         let walks = vec![local_walk(&run), local_walk(&run)];
         let high_frequency_nodes = [10, 11, 12, 13].into_iter().collect::<FxHashSet<_>>();
 
-        let filtered = high_frequency_occurrence_policy(&walks, 31, &high_frequency_nodes, 4, 0);
+        let filtered = high_frequency_occurrence_policy(&walks, 31, &high_frequency_nodes, 4, 0).unwrap();
 
         assert_eq!(filtered.total_occurrences, 8);
         assert_eq!(filtered.supported_occurrences, 8);
@@ -3915,7 +3915,7 @@ mod tests {
         let walks = vec![local_walk(&run), local_walk(&run)];
         let high_frequency_nodes = [20, 21, 22].into_iter().collect::<FxHashSet<_>>();
 
-        let filtered = high_frequency_occurrence_policy(&walks, 63, &high_frequency_nodes, 0, 127);
+        let filtered = high_frequency_occurrence_policy(&walks, 63, &high_frequency_nodes, 0, 127).unwrap();
 
         assert_eq!(filtered.total_occurrences, 6);
         assert_eq!(filtered.supported_occurrences, 6);
@@ -3932,7 +3932,7 @@ mod tests {
             local_walk(&[(42, 7_000)]),
         ];
 
-        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 3, 0);
+        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 3, 0).unwrap();
         assert_eq!(filtered.shared_occurrences, 8);
         assert_eq!(
             filtered.scaffold_supported_occurrences, 6,
@@ -3969,7 +3969,7 @@ mod tests {
             walks.push(local_walk(&[(99, 10_000 + copy * 2_000)]));
         }
 
-        let filtered = shared_context_filtered_occurrences(&walks, 31, 5, 0, 5, 0);
+        let filtered = shared_context_filtered_occurrences(&walks, 31, 5, 0, 5, 0).unwrap();
         assert_eq!(filtered.shared_occurrences, 74);
         assert_eq!(
             filtered.scaffold_supported_occurrences, 10,
@@ -4000,7 +4000,7 @@ mod tests {
         let repeated = (0..16).map(|copy| (99, copy * 2_000)).collect::<Vec<_>>();
         let walks = (0..4).map(|_| local_walk(&repeated)).collect::<Vec<_>>();
 
-        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 3, 0);
+        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 3, 0).unwrap();
         assert_eq!(filtered.shared_occurrences, 64);
         assert_eq!(filtered.path_copy_filtered_nodes, 1);
         assert_eq!(
@@ -4025,7 +4025,7 @@ mod tests {
         let repeated = (0..16).map(|copy| (99, copy * 100)).collect::<Vec<_>>();
         let walks = (0..4).map(|_| local_walk(&repeated)).collect::<Vec<_>>();
 
-        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 10, 0);
+        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 10, 0).unwrap();
 
         assert_eq!(filtered.shared_occurrences, 64);
         assert_eq!(filtered.path_copy_filtered_nodes, 1);
@@ -4047,7 +4047,7 @@ mod tests {
         let repeated = (0..20).map(|copy| (99, copy * 63)).collect::<Vec<_>>();
         let walks = (0..4).map(|_| local_walk(&repeated)).collect::<Vec<_>>();
 
-        let filtered = shared_context_filtered_occurrences(&walks, 63, 1, 0, 0, 1_000);
+        let filtered = shared_context_filtered_occurrences(&walks, 63, 1, 0, 0, 1_000).unwrap();
 
         assert_eq!(filtered.shared_occurrences, 80);
         assert_eq!(filtered.path_copy_filtered_nodes, 1);
@@ -4073,7 +4073,7 @@ mod tests {
             local_walk(&[(99, 0), (99, 100), (99, 200)]),
         ];
 
-        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 3, 0);
+        let filtered = shared_context_filtered_occurrences(&walks, 31, 3, 0, 3, 0).unwrap();
         assert_eq!(filtered.shared_occurrences, 12);
         assert_eq!(
             filtered.path_copy_filtered_occurrences, 0,
@@ -4094,7 +4094,7 @@ mod tests {
         let repeated = [(1, 0), (2, 100), (3, 200), (4, 300), (5, 400)];
         let walks = (0..10).map(|_| local_walk(&repeated)).collect::<Vec<_>>();
 
-        let filtered = shared_context_filtered_occurrences(&walks, 31, 5, 0, 5, 0);
+        let filtered = shared_context_filtered_occurrences(&walks, 31, 5, 0, 5, 0).unwrap();
         assert!(
             filtered.scaffold_dense_signatures > 0,
             "test-sized dense signatures should exercise the bounded fallback"
@@ -4114,7 +4114,7 @@ mod tests {
             local_walk(&[(1, 0), (2, 100), (3, 260), (4, 360)]),
         ];
 
-        let filtered = shared_context_filtered_occurrences(&walks, 31, 4, 0, 4, 0);
+        let filtered = shared_context_filtered_occurrences(&walks, 31, 4, 0, 4, 0).unwrap();
         assert_eq!(
             filtered.scaffold_supported_occurrences, 8,
             "SweepGA scaffold membership should retain all four shifted anchors on both paths"
@@ -4146,7 +4146,7 @@ mod tests {
             ]),
         ];
 
-        let sequence_supported = shared_context_filtered_occurrences(&walks, 63, 1, 127, 1, 127);
+        let sequence_supported = shared_context_filtered_occurrences(&walks, 63, 1, 127, 1, 127).unwrap();
         assert!(
             sequence_supported.weak_occurrences[0].contains(&1)
                 && sequence_supported.weak_occurrences[1].contains(&1),
@@ -4161,7 +4161,7 @@ mod tests {
         }
         assert_eq!(sequence_supported.sequence_supported_occurrences, 6);
 
-        let too_short = shared_context_filtered_occurrences(&walks, 63, 1, 191, 1, 191);
+        let too_short = shared_context_filtered_occurrences(&walks, 63, 1, 191, 1, 191).unwrap();
         for occ in [3, 4, 5] {
             assert!(
                 too_short.weak_occurrences[0].contains(&occ)
@@ -4170,7 +4170,7 @@ mod tests {
             );
         }
 
-        let rescued_by_scaffold = shared_context_filtered_occurrences(&walks, 63, 3, 191, 3, 191);
+        let rescued_by_scaffold = shared_context_filtered_occurrences(&walks, 63, 3, 191, 3, 191).unwrap();
         for occ in [3, 4, 5] {
             assert!(
                 !rescued_by_scaffold.weak_occurrences[0].contains(&occ)
