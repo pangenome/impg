@@ -56,6 +56,11 @@ impl AlnOpts {
     ) -> io::Result<SweepgaAlignConfig> {
         let sw = &self.sw;
         let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        if sw.aligner == "wfmash" && sw.fastga_haplotype_seeds {
+            return Err(invalid(
+                "--fastga-haplotype-seeds is only supported with --aligner fastga".into(),
+            ));
+        }
         if sw.aligner == "wfmash" && sw.frequency.is_some() {
             return Err(invalid(
                 "--fastga-frequency is only supported with --aligner fastga; wfmash uses its own frequency estimation".into(),
@@ -86,6 +91,7 @@ impl AlnOpts {
             aligner: sw.aligner.clone(),
             map_pct_identity: sw.map_pct_identity.clone(),
             batch_bytes: sw.batch_bytes.clone(),
+            fastga_haplotype_seeds: sw.fastga_haplotype_seeds,
         })
     }
 }
