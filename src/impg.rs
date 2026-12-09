@@ -2534,12 +2534,16 @@ impl Impg {
         writer.write_all(&seq_index_data)?;
         current_offset += seq_index_data.len() as u64;
 
-        // Serialize each tree and track its offset
+        // Serialize each tree and track its offset, in target id order: the
+        // map's iteration order depends on how the parallel build inserted the
+        // trees, so writing in that order changed the file from run to run.
         let trees = self.trees.read().unwrap();
-        for (&key, tree) in trees.iter() {
-            if (key >> 32) as u32 != self.cache_ns {
-                continue;
-            }
+        let mut own: Vec<_> = trees
+            .iter()
+            .filter(|(&key, _)| (key >> 32) as u32 == self.cache_ns)
+            .collect();
+        own.sort_unstable_by_key(|(&key, _)| key);
+        for (&key, tree) in own {
             let target_id = key as u32;
             // Record the offset before serializing this tree
             forest_map.add_entry(target_id, current_offset);
@@ -4378,6 +4382,28 @@ mod tests {
             validate_alignment_file_list(&header.alignment_files, &names, "idx").is_err(),
             "a file that changed size must be refused"
         );
+    }
+
+    #[test]
+    fn serialized_index_writes_trees_in_target_id_order() {
+        let paf: String = (0..20)
+            .map(|i| format!("q\t100\t0\t100\t+\tt{i}\t100\t0\t100\t60\t100\t255\tcg:Z:100=\n"))
+            .collect();
+        let mut seq_index = SequenceIndex::new();
+        let records = parse_paf(BufReader::new(paf.as_bytes()), &mut seq_index).unwrap();
+        let impg =
+            Impg::from_multi_alignment_records(&[(records, "a.paf".into())], seq_index, None, true)
+                .unwrap();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        impg.serialize_with_forest_map(&mut bytes).unwrap();
+        let bytes = bytes.into_inner();
+        let at = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let (map, _): (ForestMap, usize) =
+            bincode::serde::decode_from_slice(&bytes[at..], bincode::config::standard()).unwrap();
+        let mut trees: Vec<(u64, u32)> = map.entries.iter().map(|(&t, &o)| (o, t)).collect();
+        trees.sort_unstable();
+        assert_eq!(trees.len(), 21);
+        assert!(trees.windows(2).all(|w| w[0].1 < w[1].1));
     }
 
     #[test]
