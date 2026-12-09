@@ -5079,9 +5079,11 @@ GFA engine shorthand:
         syng_seed_max_occurrences: u32,
 
         /// Consecutive syncmers per bounded exact GBWT walk seed. Default
-        /// 5 prevents isolated high-copy syncmers from seeding ranges
-        /// while preserving sensitivity across divergent homologs. Set 3
-        /// for more sensitive, higher-volume seeds.
+        /// 5 prevents isolated high-copy syncmers from seeding ranges, but
+        /// a seed then needs about 5 adjacent identical syncmers: on yeast
+        /// at 87% identity (S. paradoxus vs S. cerevisiae) 0.17% of seeds
+        /// hit. Set 3, or 1 with a shorter syncmer length, for divergent
+        /// homologs, at the cost of more off-target ranges.
         #[arg(help_heading = "Syng input")]
         #[clap(long, value_parser, default_value_t = impg::syng::DEFAULT_WALK_SEED_ANCHORS)]
         syng_seed_walk_anchors: usize,
