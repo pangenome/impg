@@ -5034,7 +5034,8 @@ GFA engine shorthand:
         /// spans all the sequence between them. Raise it above the
         /// largest insertion or deletion expected between the query and
         /// its homologs to keep large CNV/SV alleles, such as C4 copy
-        /// number variants, in one chain. Must be at least 1.
+        /// number variants, in one chain. Must be at least 1. Ignored with
+        /// --syng-raw: only boundary realignment applies it.
         #[arg(help_heading = "Syng input")]
         #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MAX_CHAIN_GAP_BP)]
         syng_max_chain_gap: u64,
