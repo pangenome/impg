@@ -53,12 +53,12 @@ ragc-core = { git = "https://github.com/AndreaGuarracino/ragc", rev = "ebfa5eb24
 onecode = { git = "https://github.com/pangenome/onecode-rs", rev = "e535096d12704e55487be51eacf2ec4e20289d85" }
 # Dependencies for TPA format (for alignments) support
 #tpa = { path = "/home/guarracino/git/tpa" }
-tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "ba4c372c8b18152711eefbd83bef88157af92271" }
+tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "455663a98be50fae3b802c69c99c9762861defb3" }
 # Dependencies for 1ALN and TPA formats (for alignments) support
-lib_wfa2 = { git = "https://github.com/AndreaGuarracino/lib_wfa2", rev = "409aa9cc980cfb03d58b5d6042f393d8d87f22cc" }
+lib_wfa2 = { git = "https://github.com/AndreaGuarracino/lib_wfa2", rev = "05aff6313dac58c5fe556591f4a1b1338670121d" }
 #lib_wfa2 = { path = "/home/guarracino/Dropbox/git//lib_wfa2"}
 #tracepoints = { path = "/home/guarracino/Dropbox/git/tracepoints"}
-tracepoints = { git = "https://github.com/GuarracinoLab/tracepoints", rev = "904a9d335504dce461b21fe73a553321b69e6427" }
+tracepoints = { git = "https://github.com/GuarracinoLab/tracepoints", rev = "4cef2a524f2812f1b8c6d0fdce4e07d06dd862c6" }
 
 # Dependencies for lace functionality
 handlegraph = { git = "https://github.com/chfi/rs-handlegraph", rev = "3ac575e4216ce16a16667503a8875e469a40a97a" }
@@ -69,16 +69,16 @@ zstd = { version = "0.13.3", features = ["zstdmt"] }
 gzp = "1.0.1"
 
 # Dependencies for graph building (sweepga + seqwish integration)
-sweepga = { git = "https://github.com/pangenome/sweepga", rev = "715e62d86186b76e27e11e31a6174441a326e5ca", default-features = false }
+sweepga = { git = "https://github.com/pangenome/sweepga", rev = "6b0125f216da08c7dae040b7482ca3e5d9941f98", default-features = false }
 # build.rs copies wfmash and the FastGA utilities next to the impg binary. Both
 # crates export their binary directory as `links` metadata, which cargo passes
 # only to direct dependents (DEP_WFMASH_BINDIR, DEP_FASTGA_BINDIR), so they are
 # listed here although the code does not use them. Revisions must match the ones
 # sweepga pins: cargo rejects two packages with the same `links` value.
-wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "e623b0629977a25fa655535dc18e963856d48347" }
+wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "6f5705627c4ebe142bfcd8782885a885aa1b3edd" }
 fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "601d85bcb2aaf543d23237247e82bdc63a1caa4e" }
 seqwish = { git = "https://github.com/pangenome/seqwish", branch = "rust-3" }
-allwave = { git = "https://github.com/pangenome/allwave", rev = "92f21551673099a7b93c3e07033a48c2dba53e56", default-features = false }
+allwave = { git = "https://github.com/pangenome/allwave", rev = "b9796c2d0972534ac82c3bea7bdb56c72770120d", default-features = false }
 
 # Dependencies for graph sorting
 gfasort = { git = "https://github.com/pangenome/gfasort", rev = "bd91280b23bfdbe0cb5db0bcfab326194159c109" }
