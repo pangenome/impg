@@ -39,7 +39,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "allwave"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/allwave?rev=92f21551673099a7b93c3e07033a48c2dba53e56#92f21551673099a7b93c3e07033a48c2dba53e56"
+source = "git+https://github.com/pangenome/allwave?rev=b9796c2d0972534ac82c3bea7bdb56c72770120d#b9796c2d0972534ac82c3bea7bdb56c72770120d"
 dependencies = [
  "atty",
  "bio",
@@ -1738,7 +1738,7 @@ dependencies = [
 [[package]]
 name = "lib_wfa2"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/lib_wfa2?rev=409aa9cc980cfb03d58b5d6042f393d8d87f22cc#409aa9cc980cfb03d58b5d6042f393d8d87f22cc"
+source = "git+https://github.com/AndreaGuarracino/lib_wfa2?rev=05aff6313dac58c5fe556591f4a1b1338670121d#05aff6313dac58c5fe556591f4a1b1338670121d"
 
 [[package]]
 name = "libc"
@@ -3087,7 +3087,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=715e62d86186b76e27e11e31a6174441a326e5ca#715e62d86186b76e27e11e31a6174441a326e5ca"
+source = "git+https://github.com/pangenome/sweepga?rev=6b0125f216da08c7dae040b7482ca3e5d9941f98#6b0125f216da08c7dae040b7482ca3e5d9941f98"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3307,7 +3307,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 [[package]]
 name = "tpa"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/tpa?rev=ba4c372c8b18152711eefbd83bef88157af92271#ba4c372c8b18152711eefbd83bef88157af92271"
+source = "git+https://github.com/AndreaGuarracino/tpa?rev=455663a98be50fae3b802c69c99c9762861defb3#455663a98be50fae3b802c69c99c9762861defb3"
 dependencies = [
  "bgzip",
  "env_logger",
@@ -3323,7 +3323,7 @@ dependencies = [
 [[package]]
 name = "tracepoints"
 version = "0.1.0"
-source = "git+https://github.com/GuarracinoLab/tracepoints?rev=904a9d335504dce461b21fe73a553321b69e6427#904a9d335504dce461b21fe73a553321b69e6427"
+source = "git+https://github.com/GuarracinoLab/tracepoints?rev=4cef2a524f2812f1b8c6d0fdce4e07d06dd862c6#4cef2a524f2812f1b8c6d0fdce4e07d06dd862c6"
 dependencies = [
  "lib_wfa2",
 ]
@@ -3581,7 +3581,7 @@ dependencies = [
 [[package]]
 name = "wfmash-rs"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/wfmash-rs?rev=e623b0629977a25fa655535dc18e963856d48347#e623b0629977a25fa655535dc18e963856d48347"
+source = "git+https://github.com/pangenome/wfmash-rs?rev=6f5705627c4ebe142bfcd8782885a885aa1b3edd#6f5705627c4ebe142bfcd8782885a885aa1b3edd"
 dependencies = [
  "anyhow",
  "num_cpus",
