@@ -529,6 +529,7 @@ pub fn run_graph_build_pggb(
     target_poa_lengths: &[usize],
     max_node_length: usize,
     poa_padding_fraction: f64,
+    scoring_params: (u8, u8, u8, u8, u8, u8),
 ) -> io::Result<String> {
     if fasta_files.is_empty() {
         return Err(io::Error::new(
@@ -548,6 +549,7 @@ pub fn run_graph_build_pggb(
         target_poa_lengths,
         max_node_length,
         poa_padding_fraction,
+        scoring_params,
         true,
     )?;
     restore_direct_fasta_path_names(&gfa, fasta_files)
@@ -563,6 +565,7 @@ pub fn pggb_from_fasta(
     target_poa_lengths: &[usize],
     max_node_length: usize,
     poa_padding_fraction: f64,
+    scoring_params: (u8, u8, u8, u8, u8, u8),
     normalize: bool,
 ) -> io::Result<String> {
     let start_time = Instant::now();
@@ -591,6 +594,7 @@ pub fn pggb_from_fasta(
         target_poa_lengths: target_poa_lengths.to_vec(),
         max_node_length,
         poa_padding_fraction,
+        scoring_params,
         num_threads: config.aln.num_threads,
         temp_dir: config.aln.temp_dir.clone(),
         pre_sorted: true,

@@ -1160,6 +1160,7 @@ fn dispatch_gfa_engine_inner(
                 &engine_opts.target_poa_lengths,
                 engine_opts.max_node_length,
                 engine_opts.poa_padding_fraction,
+                scoring_params.unwrap_or(graph::POA_SCORING_DEFAULT),
                 !skip_normalize,
             )?;
             // `prepare_sequences` reverse-complements `-` intervals; without this

@@ -103,3 +103,41 @@ fn graph_reads_agc_input() {
     );
     assert_eq!(path_bp, 146, "a.fa + b.fa + c.fa + ref.fa = 146 bp");
 }
+
+/// `--poa-scoring` was ignored by the pggb engine: smoothing always used the default scores.
+#[test]
+fn graph_pggb_uses_poa_scoring() {
+    let dir = tempfile::tempdir().unwrap();
+    // two 3 kb haplotypes, one base in 12 substituted and one in 40 deleted
+    let mut x: u64 = 7;
+    let mut rnd = || {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x >> 33
+    };
+    let a: Vec<u8> = (0..3000).map(|_| b"ACGT"[(rnd() % 4) as usize]).collect();
+    let mut b = Vec::new();
+    for &c in &a {
+        match rnd() % 120 {
+            0..=9 => b.push(b"ACGT"[((c as u64 + 1 + rnd() % 3) % 4) as usize]),
+            10..=12 => {}
+            _ => b.push(c),
+        }
+    }
+    let fasta = dir.path().join("pair.fa");
+    std::fs::write(&fasta, [b">A#0#chr1\n", &a[..], b"\n>B#0#chr1\n", &b[..], b"\n"].concat()).unwrap();
+    let run = |scoring: &str, name: &str| {
+        let gfa = dir.path().join(name);
+        let out = Command::new(env!("CARGO_BIN_EXE_impg"))
+            .args(["graph", "--sequence-files"])
+            .arg(&fasta)
+            .args(["--gfa-engine", "pggb", "--poa-scoring", scoring, "-t", "1", "--temp-dir"])
+            .arg(dir.path())
+            .arg("-g")
+            .arg(&gfa)
+            .output()
+            .expect("run impg graph");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read_to_string(&gfa).unwrap()
+    };
+    assert_ne!(run("5,4,6,2,24,1", "default.gfa"), run("1,19,39,3,81,1", "other.gfa"));
+}
