@@ -633,48 +633,77 @@ pub fn partition_alignments(
             output_format
         );
 
-        // Process temp files in parallel
-        temp_bed_files
-            .into_par_iter()
-            .try_for_each(|partition_idx| -> io::Result<()> {
-                let temp_bed_file = create_output_path(
-                    output_folder,
-                    &format!("partition{partition_idx}.bed.tmp"),
-                )?;
+        // One partition per plain thread, not per rayon task. A rayon worker
+        // that waits on a nested pool (smoothing) or on a parallel loop
+        // (seqwish) runs other queued partitions on its own stack meanwhile:
+        // threads and memory grew without bound, and a worker holding the
+        // seqwish induction lock deadlocked when a partition it took up
+        // reached that lock. Plain threads wait without taking up work.
+        let workers = rayon::current_num_threads().min(temp_bed_files.len());
+        info!(
+            "Building {} partition graphs, {} at a time",
+            temp_bed_files.len(),
+            workers
+        );
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let convert = |partition_idx: usize| -> io::Result<()> {
+            let temp_bed_file = create_output_path(
+                output_folder,
+                &format!("partition{partition_idx}.bed.tmp"),
+            )?;
 
-                // Read intervals from temporary BED file using parse_bed_file
-                let bed_entries = parse_bed_file(&temp_bed_file)?;
+            // Read intervals from temporary BED file using parse_bed_file
+            let bed_entries = parse_bed_file(&temp_bed_file)?;
 
-                // Convert to intervals
-                let query_intervals: Vec<Interval<u32>> = bed_entries
-                    .into_iter()
-                    .filter_map(|(seq_name, (start, end), _)| {
-                        impg.seq_index().get_id(&seq_name).map(|seq_id| Interval {
-                            first: start,
-                            last: end,
-                            metadata: seq_id,
-                        })
+            // Convert to intervals
+            let query_intervals: Vec<Interval<u32>> = bed_entries
+                .into_iter()
+                .filter_map(|(seq_name, (start, end), _)| {
+                    impg.seq_index().get_id(&seq_name).map(|seq_id| Interval {
+                        first: start,
+                        last: end,
+                        metadata: seq_id,
                     })
-                    .collect();
+                })
+                .collect();
 
-                // Use existing write_partition function
-                write_partition(
-                    partition_idx,
-                    &query_intervals,
-                    impg,
-                    output_format,
-                    output_folder,
-                    sequence_index,
-                    scoring_params,
-                    reverse_complement,
-                    engine_config,
-                )?;
+            // Use existing write_partition function
+            write_partition(
+                partition_idx,
+                &query_intervals,
+                impg,
+                output_format,
+                output_folder,
+                sequence_index,
+                scoring_params,
+                reverse_complement,
+                engine_config,
+            )?;
 
-                // Delete temporary BED file
-                std::fs::remove_file(temp_bed_file)?;
+            // Delete temporary BED file
+            std::fs::remove_file(temp_bed_file)?;
 
-                Ok(())
-            })?;
+            Ok(())
+        };
+        std::thread::scope(|scope| -> io::Result<()> {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| -> io::Result<()> {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        while let Some(&idx) = temp_bed_files.get(next.fetch_add(1, Relaxed)) {
+                            // On an error the other threads take no new partition
+                            convert(idx)
+                                .inspect_err(|_| next.store(temp_bed_files.len(), Relaxed))?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().try_for_each(|h| {
+                h.join()
+                    .map_err(|_| io::Error::other("a partition graph thread panicked"))?
+            })
+        })?;
     }
 
     // Rehome singleton slivers into their flank partitions — absorbs
