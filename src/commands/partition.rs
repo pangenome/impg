@@ -287,10 +287,9 @@ pub fn partition_alignments(
         )?;
     }
 
-    // Track temporary BED files for GFA/MAF conversion
-    let mut temp_bed_files = Vec::new();
-
-    // Collect partitions for single-file output
+    // Collect partitions: written after the loop, once singleton slivers
+    // are rehomed, so separate files and single-file output hold the same
+    // partitions
     let mut collected_partitions: Vec<(usize, Vec<Interval<u32>>)> = Vec::new();
 
     let mut profile = PartitionProfile::from_env();
@@ -506,49 +505,15 @@ pub fn partition_alignments(
                     .map(|(query_interval, _, _)| query_interval)
                     .collect();
 
-                // Write partition or collect for single-file output
+                // Collect the partition, written after the loop
                 if separate_files {
-                    // Legacy behavior: write separate files
-                    match output_format {
-                        "bed" => {
-                            // Write BED file directly
-                            write_partition_bed(
-                                partition_num,
-                                &query_intervals,
-                                impg,
-                                output_folder,
-                                None,
-                            )?;
-                        }
-                        "gfa" | "vcf" | "maf" => {
-                            // Write temporary BED file with .tmp suffix
-                            write_partition_bed(
-                                partition_num,
-                                &query_intervals,
-                                impg,
-                                output_folder,
-                                Some(".tmp"),
-                            )?;
-                            temp_bed_files.push(partition_num);
-                        }
-                        "fasta" => {
-                            // Write FASTA file directly
-                            write_partition_fasta(
-                                partition_num,
-                                &query_intervals,
-                                impg,
-                                output_folder,
-                                sequence_index.expect("Sequence index not found"),
-                                reverse_complement,
-                            )?;
-                        }
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("Unsupported output format: {output_format}"),
-                            ));
-                        }
+                    if !matches!(output_format, "bed" | "gfa" | "vcf" | "maf" | "fasta") {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Unsupported output format: {output_format}"),
+                        ));
                     }
+                    collected_partitions.push((partition_num, query_intervals));
                 } else {
                     // New behavior: collect partitions for single-file output
                     match output_format {
@@ -625,52 +590,48 @@ pub fn partition_alignments(
         //info!("  select_and_window_sequences={:?}", window_time);
     }
 
-    // Convert temporary BED files to graph/MAF if needed
-    if !temp_bed_files.is_empty() {
-        info!(
-            "Converting {} temporary BED files to {} format",
-            temp_bed_files.len(),
-            output_format
-        );
+    // Rehome singleton slivers into their flank partitions — absorbs
+    // leftover pieces created by greedy masking into the partition that owns
+    // their biological context. Alignment-source-agnostic.
+    if rehome_singletons && !collected_partitions.is_empty() {
+        rehome_singleton_slivers(&mut collected_partitions);
+    }
 
+    if separate_files && !collected_partitions.is_empty() {
         // One partition per plain thread, not per rayon task. A rayon worker
         // that waits on a nested pool (smoothing) or on a parallel loop
         // (seqwish) runs other queued partitions on its own stack meanwhile:
         // threads and memory grew without bound, and a worker holding the
         // seqwish induction lock deadlocked when a partition it took up
         // reached that lock. Plain threads wait without taking up work.
-        let workers = rayon::current_num_threads().min(temp_bed_files.len());
+        let workers = rayon::current_num_threads().min(collected_partitions.len());
         info!(
-            "Building {} partition graphs, {} at a time",
-            temp_bed_files.len(),
+            "Writing {} partitions in {} format, {} at a time",
+            collected_partitions.len(),
+            output_format,
             workers
         );
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let convert = |partition_idx: usize| -> io::Result<()> {
-            let temp_bed_file = create_output_path(
-                output_folder,
-                &format!("partition{partition_idx}.bed.tmp"),
-            )?;
-
-            // Read intervals from temporary BED file using parse_bed_file
-            let bed_entries = parse_bed_file(&temp_bed_file)?;
-
-            // Convert to intervals
-            let query_intervals: Vec<Interval<u32>> = bed_entries
-                .into_iter()
-                .filter_map(|(seq_name, (start, end), _)| {
-                    impg.seq_index().get_id(&seq_name).map(|seq_id| Interval {
-                        first: start,
-                        last: end,
-                        metadata: seq_id,
+        let convert = |(partition_idx, intervals): &(usize, Vec<Interval<u32>>)| -> io::Result<()> {
+            // Graphs and alignments are built on the forward strand of each
+            // interval, as from the BED files they were once read from
+            let forward: Vec<Interval<u32>>;
+            let query_intervals = if matches!(output_format, "gfa" | "vcf" | "maf") {
+                forward = intervals
+                    .iter()
+                    .map(|iv| Interval {
+                        first: iv.first.min(iv.last),
+                        last: iv.first.max(iv.last),
+                        metadata: iv.metadata,
                     })
-                })
-                .collect();
-
-            // Use existing write_partition function
+                    .collect();
+                &forward
+            } else {
+                intervals
+            };
             write_partition(
-                partition_idx,
-                &query_intervals,
+                *partition_idx,
+                query_intervals,
                 impg,
                 output_format,
                 output_folder,
@@ -678,22 +639,20 @@ pub fn partition_alignments(
                 scoring_params,
                 reverse_complement,
                 engine_config,
-            )?;
-
-            // Delete temporary BED file
-            std::fs::remove_file(temp_bed_file)?;
-
-            Ok(())
+            )
         };
         std::thread::scope(|scope| -> io::Result<()> {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     scope.spawn(|| -> io::Result<()> {
                         use std::sync::atomic::Ordering::Relaxed;
-                        while let Some(&idx) = temp_bed_files.get(next.fetch_add(1, Relaxed)) {
+                        while let Some(partition) =
+                            collected_partitions.get(next.fetch_add(1, Relaxed))
+                        {
                             // On an error the other threads take no new partition
-                            convert(idx)
-                                .inspect_err(|_| next.store(temp_bed_files.len(), Relaxed))?;
+                            convert(partition).inspect_err(|_| {
+                                next.store(collected_partitions.len(), Relaxed)
+                            })?;
                         }
                         Ok(())
                     })
@@ -701,16 +660,9 @@ pub fn partition_alignments(
                 .collect();
             handles.into_iter().try_for_each(|h| {
                 h.join()
-                    .map_err(|_| io::Error::other("a partition graph thread panicked"))?
+                    .map_err(|_| io::Error::other("a partition thread panicked"))?
             })
         })?;
-    }
-
-    // Rehome singleton slivers into their flank partitions — absorbs
-    // leftover pieces created by greedy masking into the partition that owns
-    // their biological context. Alignment-source-agnostic.
-    if rehome_singletons && !separate_files && !collected_partitions.is_empty() {
-        rehome_singleton_slivers(&mut collected_partitions);
     }
 
     // Write collected partitions as single file if not using separate files
