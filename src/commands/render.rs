@@ -339,6 +339,7 @@ fn build_local_graph(
             &render.target_poa_lengths,
             render.max_node_length,
             render.poa_padding_fraction,
+            render.poa_scoring,
         )?,
         other => {
             return Err(io::Error::new(
