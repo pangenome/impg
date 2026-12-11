@@ -210,3 +210,52 @@ fn graph_pggb_cli_reads_gzipped_fasta() {
         );
     }
 }
+
+#[test]
+fn graph_pggb_cli_keeps_all_n_sequence_as_unaligned_path() {
+    // FastGA rejects a record with no A, C, G or T: impg aligns the others
+    // and keeps the all-N record as a path that spells its input.
+    let dir = tempfile::tempdir().expect("create test temp dir");
+    let fasta_path = dir.path().join("c4n.fa");
+    let gfa_path = dir.path().join("output.gfa");
+    let n_seq = "N".repeat(300);
+    std::fs::write(
+        &fasta_path,
+        format!(">{C4_A_NAME}\n{C4_A_SEQ}\n>{C4_B_NAME}\n{C4_B_SEQ}\n>N#0#chr6\n{n_seq}\n"),
+    )
+    .expect("write FASTA");
+
+    let mut command = Command::new(impg_binary());
+    command
+        .args(["graph", "--sequence-files"])
+        .arg(&fasta_path)
+        .args(["--gfa-engine", "pggb", "--temp-dir"])
+        .arg(dir.path())
+        .arg("-g")
+        .arg(&gfa_path)
+        .args(["-t", "1"]);
+    let (output, _) = run_with_timeout(&mut command, Duration::from_secs(60));
+    assert!(
+        output.status.success(),
+        "impg graph failed with an all-N record\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gfa = std::fs::read_to_string(&gfa_path).expect("read output GFA");
+    let segments: BTreeMap<&str, &str> = gfa
+        .lines()
+        .filter_map(|l| l.strip_prefix("S\t"))
+        .filter_map(|l| l.split_once('\t'))
+        .collect();
+    let steps = gfa
+        .lines()
+        .find_map(|l| l.strip_prefix("P\tN#0#chr6\t"))
+        .expect("missing path N#0#chr6");
+    let spelled: String = steps
+        .split('\t')
+        .next()
+        .unwrap()
+        .split(',')
+        .map(|s| segments[s.trim_end_matches('+')])
+        .collect();
+    assert_eq!(spelled, n_seq);
+}
