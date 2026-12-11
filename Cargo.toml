@@ -78,7 +78,7 @@ sweepga = { git = "https://github.com/pangenome/sweepga", rev = "6b0125f216da08c
 wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "6f5705627c4ebe142bfcd8782885a885aa1b3edd" }
 fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "601d85bcb2aaf543d23237247e82bdc63a1caa4e" }
 seqwish = { git = "https://github.com/pangenome/seqwish", branch = "rust-3" }
-allwave = { git = "https://github.com/pangenome/allwave", rev = "b9796c2d0972534ac82c3bea7bdb56c72770120d", default-features = false }
+allwave = { git = "https://github.com/pangenome/allwave", rev = "5cfe01a96b299d46207c18fab9a6b9bc0dd78b98", default-features = false }
 
 # Dependencies for graph sorting
 gfasort = { git = "https://github.com/pangenome/gfasort", rev = "bd91280b23bfdbe0cb5db0bcfab326194159c109" }
