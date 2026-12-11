@@ -1606,8 +1606,12 @@ impl Impg {
             let seg_start = scan_pos.min(scan_pos + scan_delta);
             let seg_end = scan_pos.max(scan_pos + scan_delta);
 
-            // Check overlap with requested range
-            if seg_start < range_end && seg_end > range_start {
+            // Check overlap with requested range. A segment with no extent on the
+            // scan axis (a pure indel) at an end of the range belongs to it, as a
+            // CIGAR projection keeps such an indel at both ends of the range.
+            if (seg_start < range_end && seg_end > range_start)
+                || (seg_start == seg_end && seg_start >= range_start && seg_start <= range_end)
+            {
                 num_overlapping_segments += 1;
                 let num_diffs = match &alignment.mode_data {
                     TracepointModeData::Fastga { diffs, .. } => {
@@ -1655,9 +1659,9 @@ impl Impg {
             scan_pos += scan_delta;
             project_pos += project_delta;
 
-            // Early exit when past requested range
-            if (scan_dir == -1 && scan_pos <= range_start)
-                || (scan_dir == 1 && scan_pos >= range_end)
+            // Early exit when past requested range (a pure indel can still
+            // follow at its end)
+            if (scan_dir == -1 && scan_pos < range_start) || (scan_dir == 1 && scan_pos > range_end)
             {
                 break;
             }
