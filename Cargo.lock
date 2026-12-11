@@ -39,7 +39,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "allwave"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/allwave?rev=b9796c2d0972534ac82c3bea7bdb56c72770120d#b9796c2d0972534ac82c3bea7bdb56c72770120d"
+source = "git+https://github.com/pangenome/allwave?rev=5cfe01a96b299d46207c18fab9a6b9bc0dd78b98#5cfe01a96b299d46207c18fab9a6b9bc0dd78b98"
 dependencies = [
  "atty",
  "bio",
