@@ -808,6 +808,23 @@ fn read_sequences_from_fasta(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> 
     Ok(sequences)
 }
 
+/// The number of records in `paths`, and the names and total length of
+/// those with no A, C, G or T (any case).
+fn records_without_acgt(paths: &[std::path::PathBuf]) -> io::Result<(usize, Vec<String>, u64)> {
+    let (mut n, mut names, mut bp) = (0, Vec::new(), 0);
+    for path in paths {
+        crate::fasta::for_each_record(path, |name, seq| {
+            n += 1;
+            if !seq.iter().any(|b| b"ACGTacgt".contains(b)) {
+                bp += seq.len() as u64;
+                names.push(name);
+            }
+            Ok(())
+        })?;
+    }
+    Ok((n, names, bp))
+}
+
 /// Read sequences from FASTA files into (sequence, metadata) pairs.
 fn read_fasta_sequences(
     fasta_paths: &[String],
@@ -958,24 +975,72 @@ pub fn align_sequences(
             .map_err(io::Error::other)?;
         (raw, set.avg_len().unwrap_or(0))
     } else {
-        let (raw, report) = sweepga::align_pipeline::align_fastas(
-            &paths,
-            sweepga::align_pipeline::PairRule::All,
-            &aligner_settings_from_align_cfg(&config.aln).map_err(io::Error::other)?,
-            &config.aln.sparsify,
-            &config.aln.mash_params,
-            joined.as_deref(),
-        )
-        .map_err(|e| io::Error::other(format!("{} alignment failed: {e:#}", config.aln.aligner)))?;
-        info!(
-            "[graph::align] {:.3}s {} aligned {} of {} sequence pairs: {} records",
-            start_time.elapsed().as_secs_f64(),
-            config.aln.aligner,
-            report.selected_pairs,
-            report.total_pairs,
-            report.native
-        );
-        (raw, report.avg_seq_len.unwrap_or(0))
+        // Records with no A, C, G or T cannot be aligned: FastGA rejects them
+        // ("FAtoGDB: Missing sequence entry") and wfmash finds no k-mer in them.
+        // Only the other records are aligned. seqwish still reads every
+        // record, so these become paths with no alignments.
+        let align = |files: &[std::path::PathBuf], joined: Option<&Path>| {
+            let (raw, report) = sweepga::align_pipeline::align_fastas(
+                files,
+                sweepga::align_pipeline::PairRule::All,
+                &aligner_settings_from_align_cfg(&config.aln).map_err(io::Error::other)?,
+                &config.aln.sparsify,
+                &config.aln.mash_params,
+                joined,
+            )
+            .map_err(|e| io::Error::other(format!("{} alignment failed: {e:#}", config.aln.aligner)))?;
+            info!(
+                "[graph::align] {:.3}s {} aligned {} of {} sequence pairs: {} records",
+                start_time.elapsed().as_secs_f64(),
+                config.aln.aligner,
+                report.selected_pairs,
+                report.total_pairs,
+                report.native
+            );
+            io::Result::Ok((raw, report.avg_seq_len.unwrap_or(0)))
+        };
+        let (n_records, unalignable, unalignable_bp) = records_without_acgt(&paths)?;
+        if unalignable.is_empty() {
+            align(&paths, joined.as_deref())?
+        } else {
+            info!(
+                "[graph::align] {} of {} sequences ({} bp) have no A, C, G or T: not aligned, kept as paths with no alignments: {}",
+                unalignable.len(),
+                n_records,
+                unalignable_bp,
+                unalignable.join(", ")
+            );
+            if let Some(joined) = &joined {
+                sweepga::align_pipeline::join_fastas(&paths, joined).map_err(io::Error::other)?;
+            }
+            if unalignable.len() == n_records {
+                let empty = tempfile::Builder::new().suffix(".paf").tempfile()?;
+                (RawAlignments::from_temp(AlignFormat::Paf, empty.into_temp_path()), 0)
+            } else {
+                let alignable = temp_fasta(
+                    tempfile::Builder::new()
+                        .prefix(".impg-alignable-")
+                        .suffix(".fa")
+                        .tempfile_in(config.aln.temp_dir.as_deref().map_or_else(std::env::temp_dir, Into::into))?
+                        .into_temp_path(),
+                )?;
+                let skip: HashSet<&str> = unalignable.iter().map(String::as_str).collect();
+                let mut w = BufWriter::new(File::create(&alignable[0])?);
+                crate::fasta::for_each_record(&fasta, |name, seq| {
+                    if !skip.contains(name.as_str()) {
+                        writeln!(w, ">{name}")?;
+                        w.write_all(&seq)?;
+                        writeln!(w)?;
+                    }
+                    Ok(())
+                })?;
+                w.flush()?;
+                let (mut raw, avg) = align(&[alignable[0].to_path_buf()], None)?;
+                // FastGA's .1aln refers to this FASTA until the filter reads it
+                alignable.into_iter().for_each(|t| raw.keep(t));
+                (raw, avg)
+            }
+        }
     };
 
     let debug_sequences = match &config.debug_dir {
