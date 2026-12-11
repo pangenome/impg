@@ -1,6 +1,6 @@
 use clap::ValueEnum;
 use log::info;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -229,6 +229,7 @@ pub struct SyngCosigtConfig<'a> {
     pub syng_extension: u64,
     pub min_anchors: usize,
     pub min_span_fraction: f64,
+    pub keep_shared_nodes: bool,
 }
 
 pub struct SyngCosigtQuery<'a> {
@@ -245,6 +246,9 @@ pub struct SyngCosigtQuery<'a> {
     /// Largest gap between hits of one candidate copy, at most the region
     /// length; 0 = the region length.
     pub max_copy_gap: u64,
+    /// Keep in the cosine the nodes the panel also carries outside the
+    /// candidates (by default they are left out).
+    pub keep_shared_nodes: bool,
 }
 
 #[derive(Debug)]
@@ -254,6 +258,8 @@ pub struct SyngCosigtOutput {
     pub ploidy: usize,
     pub candidates: Vec<HaplotypeCandidate>,
     pub selected_features: Vec<u32>,
+    /// Candidate nodes left out because the panel also carries them elsewhere.
+    pub shared_nodes_masked: usize,
     pub pack_nonzero_nodes: u64,
     pub pack_universe_nodes: Option<u64>,
     pub pack_retained_records: Option<u64>,
@@ -437,6 +443,67 @@ fn anchor_span_fraction(
     (clipped_end - clipped_start) as f64 / (region_end - region_start) as f64
 }
 
+/// Query extent covered by the window's unique syncmers (the anchors that
+/// survive `unique_anchor_hits`), clipped to the window. No copy can show
+/// anchors outside it, so spans are measured against it: in a tandem array
+/// most syncmers repeat inside the window and only its flanks carry unique
+/// anchors, which would otherwise leave even the window's own path short of
+/// any span threshold. Without unique anchors the extent is the window.
+fn unique_anchor_extent(
+    by_path: &PathHits,
+    region_start: u64,
+    region_end: u64,
+    syncmer_len: u64,
+) -> (u64, u64) {
+    let positions = by_path
+        .values()
+        .flatten()
+        .flat_map(|(_, _, anchors)| anchors.iter().map(|a| a.query_pos));
+    let (lo, hi) = positions.fold((u64::MAX, 0), |(lo, hi), p| (lo.min(p), hi.max(p)));
+    if lo == u64::MAX {
+        return (region_start, region_end);
+    }
+    let (start, end) = (
+        lo.max(region_start),
+        hi.saturating_add(syncmer_len).min(region_end),
+    );
+    if end <= start {
+        (region_start, region_end)
+    } else {
+        (start, end)
+    }
+}
+
+/// Candidate nodes that the panel also carries outside the candidates. A
+/// sample's reads on such a node come from every copy in its genome, while the
+/// candidate vectors count only the copies in this window, so a repeat shared
+/// with other loci (a transposon, a subtelomeric element) lets any candidate
+/// containing it explain reads from the whole genome. `gbwt_occurrences`
+/// gives a node's occurrences in the GBWT, which holds every panel path in
+/// both orientations, so twice its occurrences in the panel; the copies
+/// inside the candidates are counted once per path position.
+fn nodes_outside_candidates(
+    candidates: &[HaplotypeCandidate],
+    gbwt_occurrences: impl Fn(u32) -> io::Result<u32>,
+) -> io::Result<FxHashSet<u32>> {
+    let mut inside: FxHashMap<u32, FxHashSet<(&str, u64)>> = FxHashMap::default();
+    for c in candidates {
+        for step in &c.oriented_walk {
+            inside
+                .entry(step.signed_node.unsigned_abs())
+                .or_default()
+                .insert((c.path_name.as_str(), step.bp_pos));
+        }
+    }
+    let mut shared = FxHashSet::default();
+    for (node, copies) in inside {
+        if gbwt_occurrences(node)? as usize > 2 * copies.len() {
+            shared.insert(node);
+        }
+    }
+    Ok(shared)
+}
+
 fn syng_candidate_features(
     syng_index: &syng::SyngIndex,
     path_name: &str,
@@ -525,6 +592,8 @@ fn collect_syng_candidates(
         }
         CandidateMode::Spanning => {
             let by_path = unique_anchor_hits(&hits);
+            let (reach_start, reach_end) =
+                unique_anchor_extent(&by_path, region_start, region_end, syncmer_len);
             let region_len = region_end.saturating_sub(region_start).max(1);
             let max_gap = match max_copy_gap {
                 0 => region_len,
@@ -534,7 +603,7 @@ fn collect_syng_candidates(
             for ((path_name, strand), path_hits) in by_path {
                 for group in spanning_copies(path_hits, strand, max_gap, syncmer_len) {
                     let query_span_fraction =
-                        anchor_span_fraction(&group.anchors, region_start, region_end, syncmer_len);
+                        anchor_span_fraction(&group.anchors, reach_start, reach_end, syncmer_len);
                     if group.anchors.len() < min_anchors || query_span_fraction < min_span_fraction
                     {
                         continue;
@@ -1141,6 +1210,7 @@ pub fn run_syng_cosigt<W: Write>(out: &mut W, config: &SyngCosigtConfig<'_>) -> 
         min_anchors: config.min_anchors,
         min_span_fraction: config.min_span_fraction,
         max_copy_gap: 0,
+        keep_shared_nodes: config.keep_shared_nodes,
     };
     let result = compute_syng_cosigt(&syng_index, &coverage, &query)?;
     write_syng_cosigt_output(out, &result)?;
@@ -1208,6 +1278,24 @@ pub fn compute_syng_cosigt(
             "no syng genotype candidates were found for the requested range",
         ));
     }
+    let shared = if !query.keep_shared_nodes {
+        nodes_outside_candidates(&candidates, |node| {
+            syng_index.syncmer_node_occurrence_count(node)
+        })?
+    } else {
+        FxHashSet::default()
+    };
+    if !shared.is_empty() {
+        for c in &mut candidates {
+            c.features.retain(|(node, _)| !shared.contains(node));
+        }
+        if candidates.iter().all(|c| c.features.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "every syncmer node of the candidates also occurs elsewhere in the panel",
+            ));
+        }
+    }
 
     let (results, selected_features) = rank_cosigt(
         &mut candidates,
@@ -1225,6 +1313,7 @@ pub fn compute_syng_cosigt(
         ploidy: query.ploidy,
         candidates,
         selected_features,
+        shared_nodes_masked: shared.len(),
         pack_nonzero_nodes: coverage.nonzero_nodes,
         pack_universe_nodes: coverage.universe_nodes,
         pack_retained_records: coverage.retained_records,
@@ -1251,6 +1340,7 @@ pub fn write_syng_cosigt_output<W: Write>(
     writeln!(out, "#ploidy\t{}", result.ploidy)?;
     writeln!(out, "#candidates\t{}", result.candidates.len())?;
     writeln!(out, "#locus_features\t{}", result.selected_features.len())?;
+    writeln!(out, "#shared_nodes_masked\t{}", result.shared_nodes_masked)?;
     writeln!(out, "#pack_nonzero_nodes\t{}", result.pack_nonzero_nodes)?;
     if let Some(universe_nodes) = result.pack_universe_nodes {
         writeln!(out, "#pack_universe_nodes\t{}", universe_nodes)?;
@@ -2758,6 +2848,23 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, [("hapA", 1_000, 1), ("hapA", 400_000, 1)]);
+    }
+
+    #[test]
+    fn nodes_outside_candidates_counts_both_gbwt_orientations() {
+        let step = |signed_node, bp_pos| syng::SyngWalkStep {
+            signed_node,
+            bp_pos,
+        };
+        let mut a = HaplotypeCandidate::new_for_test("hapA", 0, 1_000, '+');
+        a.oriented_walk = vec![step(1, 0), step(2, 100), step(2, 600), step(-3, 900)];
+        let mut b = HaplotypeCandidate::new_for_test("hapB", 0, 1_000, '+');
+        b.oriented_walk = vec![step(1, 0), step(-3, 900)];
+        // GBWT counts: node 1 is in hapA and hapB only (2 x 2), node 2 is a
+        // tandem pair in hapA only (2 x 2), node 3 has a third copy elsewhere
+        let gbwt = |node: u32| Ok([0, 4, 4, 6][node as usize]);
+        let shared = nodes_outside_candidates(&[a, b], gbwt).unwrap();
+        assert_eq!(shared.into_iter().collect::<Vec<_>>(), [3]);
     }
 
     #[test]

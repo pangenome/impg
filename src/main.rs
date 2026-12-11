@@ -4599,6 +4599,10 @@ enum GenotypeCommand {
         #[clap(long, value_parser, default_value_t = 0.8)]
         min_span_fraction: f64,
 
+        /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
+        #[clap(long, action)]
+        keep_shared_nodes: bool,
+
         /// Optional human-readable evidence report path for debugging candidate vectors and score decomposition
         #[clap(long = "emit-report", alias = "debug-report", value_parser)]
         emit_report: Option<String>,
@@ -5483,6 +5487,10 @@ start and rank, and does not depend on the number of threads.")]
         /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors
         #[clap(long, value_parser, default_value_t = 0.8)]
         min_span_fraction: f64,
+
+        /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
+        #[clap(long, action)]
+        keep_shared_nodes: bool,
 
         /// Output file path (default: stdout; .zst/.zstd enables zstd compression)
         #[clap(short = 'O', long, value_parser)]
@@ -8643,6 +8651,7 @@ fn run() -> io::Result<()> {
                 syng_extension,
                 min_anchors,
                 min_span_fraction,
+                keep_shared_nodes,
                 emit_report,
                 sequence,
                 engine_cli,
@@ -8841,6 +8850,7 @@ fn run() -> io::Result<()> {
                         syng_extension,
                         min_anchors,
                         min_span_fraction,
+                        keep_shared_nodes,
                     })
                 };
 
@@ -8956,6 +8966,7 @@ fn run() -> io::Result<()> {
             syng_extension,
             min_anchors,
             min_span_fraction,
+            keep_shared_nodes,
             output,
             stitch,
             phase_block_size,
@@ -9151,6 +9162,7 @@ fn run() -> io::Result<()> {
                 syng_extension,
                 min_anchors,
                 min_span_fraction,
+                keep_shared_nodes,
                 gaf_path: gaf_path.as_deref(),
                 stitch,
                 phase_block_size,
