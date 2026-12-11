@@ -645,3 +645,74 @@ fn test_1aln_without_x_lines_projects() {
     assert!(!rows[0].is_empty());
     assert_eq!(rows[1], rows[0], "the .1aln without X lines projects differently");
 }
+
+/// A pure insertion exactly at an end of the query range: the PAF path keeps it
+/// in the projection of both neighbouring ranges, and the TPA path must too.
+/// Max complexity 0 makes the insertion its own tracepoint segment, so the TPA
+/// CIGAR equals the PAF CIGAR and only the projection can differ.
+#[test]
+fn test_tpa_keeps_an_insertion_at_the_range_end() {
+    let temp_dir = TempDir::new().unwrap();
+    let dir = temp_dir.path();
+    let binary = get_impg_binary();
+
+    // q is t with one base inserted after t[499]: CIGAR 500=1I500=
+    let target = dna(1000, 7);
+    let inserted = [b'A', b'C', b'G', b'T']
+        .into_iter()
+        .find(|b| *b != target[499] && *b != target[500])
+        .unwrap();
+    let mut seq = target[..500].to_vec();
+    seq.push(inserted);
+    seq.extend_from_slice(&target[500..]);
+    let mut fasta = File::create(dir.join("ins.fa")).unwrap();
+    for (name, s) in [("q", seq), ("t", target)] {
+        writeln!(fasta, ">{name}\n{}", String::from_utf8_lossy(&s)).unwrap();
+    }
+    let mut paf = File::create(dir.join("ins.paf")).unwrap();
+    writeln!(
+        paf,
+        "q\t1001\t0\t1001\t+\tt\t1000\t0\t1000\t1000\t1001\t60\tcg:Z:500=1I500="
+    )
+    .unwrap();
+    drop(paf);
+    let config = tpa::CompressionConfig {
+        max_complexity: 0,
+        ..tpa::CompressionConfig::default()
+    };
+    let tpa = dir.join("ins.tpa").to_string_lossy().into_owned();
+    tpa::paf_to_tpa(dir.join("ins.paf").to_str().unwrap(), &tpa, config)
+        .expect("PAF to TPA conversion failed");
+    index_file(&binary, dir, &tpa, "ins.tpa.impg");
+    index_file(&binary, dir, "ins.paf", "ins.paf.impg");
+
+    for (range, expected) in [("t:0-500", "q\t0\t501"), ("t:500-1000", "q\t500\t1001")] {
+        let rows = |alignment: &str, index: &str| {
+            let args = [
+                "-a",
+                alignment,
+                "-i",
+                index,
+                "--sequence-files",
+                "ins.fa",
+                "-r",
+                range,
+                "-d",
+                "0",
+                "-o",
+                "bed",
+            ];
+            data_rows(&query(&binary, dir, &args).stdout)
+        };
+        let paf_rows = rows("ins.paf", "ins.paf.impg");
+        assert!(
+            paf_rows.iter().any(|r| r.starts_with(expected)),
+            "{range}: the PAF path must keep the insertion: {paf_rows:?}"
+        );
+        assert_eq!(
+            rows(&tpa, "ins.tpa.impg"),
+            paf_rows,
+            "{range}: the TPA path and the PAF path must agree"
+        );
+    }
+}
