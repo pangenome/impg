@@ -416,16 +416,18 @@ fn read_gfa_files(
     skip_validation: bool,
 ) -> io::Result<(CompactGraph, IndexMap<String, Vec<RangeInfo>>)> {
     let combined_graph = Arc::new(Mutex::new(CompactGraph::new(temp_dir)?));
-    let path_key_ranges: Arc<Mutex<IndexMap<String, Vec<RangeInfo>>>> =
-        Arc::new(Mutex::new(IndexMap::default()));
 
     let num_path_ranges = AtomicUsize::new(0);
     let num_path_range_steps = AtomicUsize::new(0);
 
-    gfa_list
+    // Path ranges are collected per file and merged in file order, so the
+    // order of path keys and of tied ranges does not depend on which thread
+    // read which file first.
+    let file_ranges: Vec<Vec<(String, RangeInfo)>> = gfa_list
         .par_iter()
         .enumerate()
-        .for_each(|(gfa_id, gfa_path)| {
+        .map(|(gfa_id, gfa_path)| {
+            let mut ranges = Vec::new();
             if let Ok(reader) = get_gfa_reader(gfa_path) {
                 let mut id_translation: FxHashMap<NodeId, NodeId> = FxHashMap::default();
                 let mut temp_edges: Vec<CompactEdge> = Vec::new();
@@ -540,14 +542,14 @@ fn read_gfa_files(
                                     num_path_range_steps
                                         .fetch_add(translated_steps.len(), Ordering::Relaxed);
 
-                                    let mut map = path_key_ranges.lock().unwrap();
-                                    map.entry(sample_hap_name.to_string()).or_default().push(
+                                    ranges.push((
+                                        sample_hap_name.to_string(),
                                         RangeInfo {
                                             start,
                                             end,
                                             steps: translated_steps,
                                         },
-                                    );
+                                    ));
                                 }
                             }
                         }
@@ -577,12 +579,14 @@ fn read_gfa_files(
                 error!("Failed to open GFA file '{gfa_path}'");
                 std::process::exit(1);
             }
-        });
+            ranges
+        })
+        .collect();
 
-    let path_map = Arc::try_unwrap(path_key_ranges)
-        .expect("More than one Arc pointer to path map")
-        .into_inner()
-        .unwrap();
+    let mut path_map: IndexMap<String, Vec<RangeInfo>> = IndexMap::default();
+    for (key, range) in file_ranges.into_iter().flatten() {
+        path_map.entry(key).or_default().push(range);
+    }
 
     // Unwrap the graph for lock-free validation
     let graph = Arc::try_unwrap(combined_graph)
@@ -1063,14 +1067,20 @@ fn write_gfa_content<W: Write>(
     // Write GFA version
     writeln!(file, "H\tVN:Z:1.0")?;
 
-    // Write nodes by excluding marked ones and create the id_mapping
+    // Write the nodes the paths use, numbered in the order the paths first
+    // visit them. Internal IDs follow the order in which threads read the
+    // files and trimmed the ranges, so they differ from run to run.
     info!("Writing used nodes by compacting their IDs");
     let max_id = combined_graph.node_count as usize;
     let mut id_mapping = vec![0; max_id + 1];
     let mut new_id = 1; // Start from 1
 
-    for node_id in 1..=combined_graph.node_count {
-        if !nodes_to_remove[node_id as usize] {
+    for ranges in path_key_ranges.values() {
+        for handle in ranges.iter().flat_map(|range| &range.steps) {
+            let node_id = u64::from(handle.id());
+            if id_mapping[node_id as usize] != 0 {
+                continue;
+            }
             id_mapping[node_id as usize] = new_id;
 
             let sequence =
