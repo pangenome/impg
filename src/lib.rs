@@ -1223,9 +1223,9 @@ fn interval_bp(intervals: &[coitrees::Interval<u32>]) -> u64 {
         .sum()
 }
 
-/// Run the partitioned GFA pipeline: build per-partition GFA (sequentially,
-/// each using all threads), lace them together, then run a single final
-/// gfaffix normalization + sort.
+/// Run the partitioned GFA pipeline: build per-partition GFAs (one per
+/// thread, `num_threads` at a time), lace them together, then run a single
+/// final gfaffix normalization + sort.
 pub fn partitioned_gfa_pipeline(
     partitions: &[Vec<coitrees::Interval<u32>>],
     impg: &impl impg_index::ImpgIndex,
@@ -1257,91 +1257,78 @@ pub fn partitioned_gfa_pipeline(
         })
         .collect();
 
-    // 1. Generate per-partition GFAs with two-pool parallelism.
+    // 1. Generate per-partition GFAs, one partition per plain thread.
     //
-    // Problem: naive nested `par_iter` thrashes. If the outer loop is a
-    // `par_iter` on the global pool AND each inner step is also a
-    // `par_iter` on the global pool, every outer task spawns inner
-    // tasks that compete with the other outer tasks for the same 16
-    // threads. On yeast235 this took wall from ~3s/partition solo to
-    // >24 min/partition with zero completions over 24 min.
-    //
-    // Fix (well-documented rayon pattern; see Piotr Kołaczkowski /
-    // Daniel Imfeld posts, and our own `smooth.rs:249` +
-    // `align.rs:1194`): two *separate* thread pools. Outer pool drives
-    // `par_iter` over partitions. Inside each partition task we
-    // `inner_pool.install(|| ...)` so every inner `par_iter` routes to
-    // the inner pool. No shared queue → no contention.
-    //
-    // Inner pool gets ALL cores; outer pool is tiny (4 threads) since
-    // each outer thread mostly blocks on `install` waiting for its
-    // partition's inner par_iter to drain on the shared inner pool.
-    // Multiple outer threads submitting `install` concurrently is fine:
-    // rayon steals pair-tasks from all of them into inner's global queue,
-    // keeping all inner threads busy across partitions.
-    use rayon::prelude::*;
-    use std::sync::Arc;
+    // Partitions run on plain threads, not as rayon tasks: a rayon worker
+    // that waits (on `install` or on a parallel loop) runs other queued
+    // tasks meanwhile, including whole partitions. A worker holding the
+    // seqwish induction lock could then wait on a thread blocked on that
+    // lock (deadlock), and partitions nested on its stack without bound.
+    // Plain threads wait without taking up work; the steps inside each
+    // partition still use the global rayon pool.
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let total_threads = engine_opts.pipeline.aln.num_threads.max(1);
-    let outer_threads = 4.min(total_threads);
-    let inner_threads = total_threads;
-    // 16 MB stack: default rayon stack (~2 MB on Linux) is too small for
-    // our nested seqwish + BiWFA call graph (observed stack overflow on
-    // yeast235). Matches the cost of ~16 threads × 16 MB = 256 MB
-    // reserved, which is negligible at our scale.
-    let outer_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(outer_threads)
-        .stack_size(16 * 1024 * 1024)
-        .build()
-        .map_err(|e| std::io::Error::other(format!("outer pool: {}", e)))?;
-    let inner_pool = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(inner_threads)
-            .stack_size(16 * 1024 * 1024)
-            .build()
-            .map_err(|e| std::io::Error::other(format!("inner pool: {}", e)))?,
-    );
-    info!(
-        "[partitioned] Two-pool scheduling: {} outer × {} inner = {} total threads",
-        outer_threads,
-        inner_threads,
-        outer_threads * inner_threads,
-    );
-
+    let workers = total_threads.min(partitions.len());
     let total_partitions = partitions.len();
-    let completed = std::sync::atomic::AtomicUsize::new(0);
+    info!(
+        "[partitioned] Building {} partition graphs, {} at a time",
+        total_partitions, workers
+    );
+    let next = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
     let pipeline_start = Instant::now();
 
-    let sub_gfas: Vec<String> = outer_pool.install(|| -> std::io::Result<Vec<String>> {
-        partitions
-            .par_iter()
-            .enumerate()
-            .map(|(idx, intervals)| -> std::io::Result<String> {
-                let num_regions = intervals.len();
-                let current_partition_length = per_partition_bp[idx];
-                let part_start = Instant::now();
-                let inner_pool = Arc::clone(&inner_pool);
-                let gfa = inner_pool.install(|| {
-                    dispatch_gfa_engine_inner(
-                        impg,
-                        intervals,
-                        sequence_index,
-                        scoring_params,
-                        engine_opts,
-                    )
-                })?;
-                let part_elapsed = part_start.elapsed();
-                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let pipeline_elapsed = pipeline_start.elapsed();
-                info!(
-                    "[partitioned] Completed partition {}/{} ({} intervals, {} bp) in {:.1}s (pipeline elapsed: {:.1}s)",
-                    done, total_partitions, num_regions, current_partition_length,
-                    part_elapsed.as_secs_f64(),
-                    pipeline_elapsed.as_secs_f64(),
-                );
-                Ok(gfa)
+    let build = |idx: usize, intervals: &[coitrees::Interval<u32>]| -> std::io::Result<String> {
+        let part_start = Instant::now();
+        let gfa = dispatch_gfa_engine_inner(
+            impg,
+            intervals,
+            sequence_index,
+            scoring_params,
+            engine_opts,
+        )?;
+        let done = completed.fetch_add(1, Relaxed) + 1;
+        info!(
+            "[partitioned] Completed partition {}/{} ({} intervals, {} bp) in {:.1}s (pipeline elapsed: {:.1}s)",
+            done, total_partitions, intervals.len(), per_partition_bp[idx],
+            part_start.elapsed().as_secs_f64(),
+            pipeline_start.elapsed().as_secs_f64(),
+        );
+        Ok(gfa)
+    };
+    let mut indexed_gfas: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles = (0..workers)
+            .map(|_| {
+                // 16 MB stack: the seqwish + BiWFA call graph overflowed
+                // the default stack on yeast235.
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, || -> std::io::Result<Vec<(usize, String)>> {
+                        let mut gfas = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Relaxed);
+                            let Some(intervals) = partitions.get(idx) else {
+                                return Ok(gfas);
+                            };
+                            // On an error the other threads take no new partition
+                            let gfa = build(idx, intervals)
+                                .inspect_err(|_| next.store(total_partitions, Relaxed))?;
+                            gfas.push((idx, gfa));
+                        }
+                    })
             })
-            .collect()
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut all = Vec::with_capacity(total_partitions);
+        for h in handles {
+            all.extend(
+                h.join()
+                    .map_err(|_| std::io::Error::other("a partition graph thread panicked"))??,
+            );
+        }
+        std::io::Result::Ok(all)
     })?;
+    indexed_gfas.sort_unstable_by_key(|(idx, _)| *idx);
+    let sub_gfas: Vec<String> = indexed_gfas.into_iter().map(|(_, gfa)| gfa).collect();
     let total_partitioned_bp: u64 = per_partition_bp.iter().sum();
     let _ = total_partitioned_bp;
 
