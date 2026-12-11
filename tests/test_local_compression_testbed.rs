@@ -177,6 +177,7 @@ fn local_compression_fast_runner_emits_complete_scoreboard_rows() {
 
     let output = Command::new("python3")
         .current_dir(&root)
+        .env("CARGO_BIN_EXE_impg", env!("CARGO_BIN_EXE_impg"))
         .args([
             "scripts/local_compression_testbed.py",
             "run",
@@ -323,6 +324,7 @@ fn local_compression_fast_runner_supports_filtered_control_methods() {
 
     let output = Command::new("python3")
         .current_dir(&root)
+        .env("CARGO_BIN_EXE_impg", env!("CARGO_BIN_EXE_impg"))
         .args([
             "scripts/local_compression_testbed.py",
             "run",
@@ -368,6 +370,7 @@ fn local_compression_chunk_window_exposes_nested_parent_overmerge() {
 
     let output = Command::new("python3")
         .current_dir(&root)
+        .env("CARGO_BIN_EXE_impg", env!("CARGO_BIN_EXE_impg"))
         .args([
             "scripts/local_compression_testbed.py",
             "run",
@@ -432,6 +435,7 @@ fn local_compression_path_replay_compression_ratio() {
 
     let output = Command::new("python3")
         .current_dir(&root)
+        .env("CARGO_BIN_EXE_impg", env!("CARGO_BIN_EXE_impg"))
         .args([
             "scripts/local_compression_testbed.py",
             "run",
@@ -501,6 +505,7 @@ fn local_compression_chunk_window_sweepga_seqwish_nested_top_level_wrong() {
 
     let output = Command::new("python3")
         .current_dir(&root)
+        .env("CARGO_BIN_EXE_impg", env!("CARGO_BIN_EXE_impg"))
         .args([
             "scripts/local_compression_testbed.py",
             "run",
@@ -579,6 +584,7 @@ fn local_compression_chunk_window_sweepga_seqwish_is_resolver_distinct() {
 
     let output = Command::new("python3")
         .current_dir(&root)
+        .env("CARGO_BIN_EXE_impg", env!("CARGO_BIN_EXE_impg"))
         .args([
             "scripts/local_compression_testbed.py",
             "run",
