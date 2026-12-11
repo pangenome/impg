@@ -59,8 +59,9 @@ pub enum SmoothBlockSource {
 
 impl SmoothConfig {
     /// Create a new SmoothConfig with defaults derived from n_haps.
-    /// Defaults match pggb's smoothxg invocation: two passes at 700 bp then 1100 bp
-    /// (`-G 700,1100`), asm20 POA params, pad_max_depth=100.
+    /// Two passes at 700 bp then 1100 bp, as pggb's `-G 700,1100`, and pad_max_depth=100.
+    /// The POA scores are impg's default (`POA_SCORING_DEFAULT`, 5,4,6,2,24,1), not
+    /// pggb's (1,4,6,2,26,1).
     pub fn new(n_haps: usize) -> Self {
         SmoothConfig {
             n_haps,

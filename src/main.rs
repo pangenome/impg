@@ -9513,6 +9513,7 @@ fn run() -> io::Result<()> {
                         &engine_opts.target_poa_lengths,
                         engine_opts.max_node_length,
                         engine_opts.poa_padding_fraction,
+                        poa_scoring,
                     )?,
                     GfaEngine::SyngNative | GfaEngine::SyngLocal => {
                         // Syng-native only has a meaning on selected intervals
