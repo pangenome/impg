@@ -12,6 +12,7 @@ use crate::genotyping::{EvidenceBackend, FeatureSpace, ScoringMethod};
 use crate::graph::reverse_complement;
 use crate::pack;
 use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
+use crate::sequence_namespace::PanSn;
 use crate::syng;
 use crate::{EngineOpts, GfaEngine, SyngImpgWrapper};
 
@@ -172,8 +173,9 @@ struct MosaicPath {
     steps: Vec<MosaicStep>,
 }
 
-/// `join_gap`: group rows by partition (BED column 4); each run of rows
-/// on the partition's first sequence, gaps at most `join_gap`, is a target.
+/// `join_gap`: group rows by partition (BED column 4); each run of rows on
+/// one sequence of the first row's haplotype (PanSN `sample#haplotype`, else
+/// the first row's sequence), gaps at most `join_gap`, is a target.
 fn parse_bed_like(path: &str, join_gap: Option<u64>) -> io::Result<Vec<InferTarget>> {
     let group_partitions = join_gap.is_some();
     let file = File::open(path)?;
@@ -243,16 +245,28 @@ fn parse_bed_like(path: &str, join_gap: Option<u64>) -> io::Result<Vec<InferTarg
     }
 
     let gap = join_gap.unwrap_or(0);
+    let haplotype = |chrom: &str| {
+        PanSn::parse(chrom).map_or_else(|| chrom.to_string(), |p| p.sample + "#" + &p.haplotype)
+    };
+    let (n_partitions, mut n_used, mut n_other) = (rows_by_partition.len(), 0, 0);
+    let mut first_haplotypes: BTreeMap<String, usize> = BTreeMap::new();
     for (partition, rows) in rows_by_partition {
-        let chrom = rows[0].chrom.clone();
-        let mut on_chrom: Vec<InferTarget> =
-            rows.into_iter().filter(|r| r.chrom == chrom).collect();
-        on_chrom.sort_by_key(|r| r.start);
+        let reference = haplotype(&rows[0].chrom);
+        let (mut on_ref, other): (Vec<InferTarget>, Vec<InferTarget>) = rows
+            .into_iter()
+            .partition(|r| haplotype(&r.chrom) == reference);
+        n_used += on_ref.len();
+        n_other += other.len();
+        *first_haplotypes.entry(reference).or_default() += 1;
+        on_ref.sort_by(|a, b| a.chrom.cmp(&b.chrom).then(a.start.cmp(&b.start)));
         let mut blocks: Vec<InferTarget> = Vec::new();
-        for row in on_chrom {
+        for row in on_ref {
             match blocks.last_mut() {
                 // Saturation keeps the comparison exact
-                Some(last) if (row.start as u64) <= (last.end as u64).saturating_add(gap) => {
+                Some(last)
+                    if last.chrom == row.chrom
+                        && (row.start as u64) <= (last.end as u64).saturating_add(gap) =>
+                {
                     last.end = last.end.max(row.end);
                 }
                 _ => blocks.push(row),
@@ -268,6 +282,10 @@ fn parse_bed_like(path: &str, join_gap: Option<u64>) -> io::Result<Vec<InferTarg
         }
     }
     if group_partitions {
+        info!(
+            "{path}: {n_partitions} partitions, first rows on haplotypes {first_haplotypes:?}; {n_used} rows on the first row's haplotype typed as {} windows, {n_other} rows on other haplotypes not typed",
+            targets.len()
+        );
         // Stitch adjacent windows: order by position, not partition label
         targets.sort_by(|a, b| a.chrom.cmp(&b.chrom).then(a.start.cmp(&b.start)));
     }
@@ -1668,11 +1686,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partition_target_joins_nearby_rows_on_its_sequence() {
+    fn partition_targets_join_nearby_rows_on_the_first_rows_haplotype() {
         let dir = tempfile::tempdir().unwrap();
         let bed = dir.path().join("partitions.bed");
-        let rows = "A\t100173\t135808\t1\nA\t136111\t200165\t1\nA\t431998\t455026\t1\n";
-        std::fs::write(&bed, format!("{rows}B\t0\t9\t1\n")).unwrap();
+        let rows = "S#0#A\t100173\t135808\t1\nS#0#A\t136111\t200165\t1\nS#0#A\t431998\t455026\t1\n";
+        std::fs::write(&bed, format!("{rows}T#1#A\t0\t9\t1\nS#0#B\t5\t9\t1\n")).unwrap();
         let spans = |gap| -> Vec<(String, i32, i32)> {
             let targets = parse_partitions(bed.to_str().unwrap(), gap).unwrap();
             targets
@@ -1683,9 +1701,10 @@ mod tests {
         let joined = [
             ("1#part0".into(), 100173, 200165),
             ("1#part1".into(), 431998, 455026),
+            ("1#part2".into(), 5, 9),
         ];
         assert_eq!(spans(20_000), joined);
-        assert_eq!(spans(0).len(), 3);
+        assert_eq!(spans(0).len(), 4);
     }
 
     #[test]
