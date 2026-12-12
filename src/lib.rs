@@ -96,6 +96,7 @@ impl Default for SmoothPipelineConfig {
 }
 
 /// Resolved engine configuration passed to subcommand functions.
+#[derive(Clone)]
 pub struct EngineOpts {
     pub engine: GfaEngine,
     /// Syng GFA mode when `engine` is `GfaEngine::SyngNative` or
@@ -1270,6 +1271,10 @@ pub fn partitioned_gfa_pipeline(
         "[partitioned] Building {} partition graphs, {} at a time",
         total_partitions, workers
     );
+    // The workers share the threads: 32 workers with 32-thread SGD each
+    // took 64 GB instead of 12 GB on 12 yeast assemblies.
+    let mut part_opts = engine_opts.clone();
+    part_opts.pipeline.aln.num_threads = (total_threads / workers).max(1);
     let next = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
     let pipeline_start = Instant::now();
@@ -1281,7 +1286,7 @@ pub fn partitioned_gfa_pipeline(
             intervals,
             sequence_index,
             scoring_params,
-            engine_opts,
+            &part_opts,
         )?;
         let done = completed.fetch_add(1, Relaxed) + 1;
         info!(
