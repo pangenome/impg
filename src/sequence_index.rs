@@ -1,5 +1,4 @@
 use std::io;
-use std::path::Path;
 
 use crate::agc_index::AgcIndex;
 use crate::faidx::FastaIndex;
@@ -26,6 +25,24 @@ pub(crate) fn checked_range_len(
     Ok((end - start) as usize)
 }
 
+/// Format of a sequence file from its name: FASTA (.fa/.fasta/.fna, optionally .gz/.bgz) or AGC (.agc).
+fn sequence_file_format(path: &str) -> io::Result<&'static str> {
+    let plain = path
+        .strip_suffix(".gz")
+        .or_else(|| path.strip_suffix(".bgz"))
+        .unwrap_or(path);
+    if path.ends_with(".agc") {
+        Ok("AGC")
+    } else if [".fa", ".fasta", ".fna"].iter().any(|e| plain.ends_with(e)) {
+        Ok("FASTA")
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Unsupported sequence file '{path}': expected FASTA (.fa/.fasta/.fna, optionally .gz/.bgz) or AGC (.agc)"),
+        ))
+    }
+}
+
 // Enum to hold either FASTA or AGC index
 #[derive(Debug)]
 pub enum UnifiedSequenceIndex {
@@ -42,51 +59,26 @@ impl UnifiedSequenceIndex {
             ));
         }
 
-        // Check if all files have the same extension
-        let get_full_extension = |path: &str| -> String {
-            let p = Path::new(path);
-            let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-
-            // Handle compound extensions like .fa.gz, .fasta.gz, .fna.gz
-            if file_name.ends_with(".fa.gz") {
-                "fa.gz".to_string()
-            } else if file_name.ends_with(".fasta.gz") {
-                "fasta.gz".to_string()
-            } else if file_name.ends_with(".fna.gz") {
-                "fna.gz".to_string()
-            } else {
-                p.extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string()
+        // Files may differ in extension (a.fa.gz, b.fasta.gz) but must share one format
+        let format = sequence_file_format(&files[0])?;
+        for file in &files[1..] {
+            let other = sequence_file_format(file)?;
+            if other != format {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Mixed file types not supported: '{}' is {format}, '{file}' is {other}",
+                        files[0]
+                    ),
+                ));
             }
-        };
-
-        let first_ext = get_full_extension(&files[0]);
-
-        let all_same_type = files.iter().all(|f| get_full_extension(f) == first_ext);
-
-        if !all_same_type {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Mixed file types not supported. All files must be either .fa/.fasta/.fna/.fa.gz/.fasta.gz/.fna.gz or .agc",
-            ));
         }
 
-        match first_ext.as_str() {
-            "fa" | "fasta" | "fna" | "fa.gz" | "fasta.gz" | "fna.gz" => {
-                let index = FastaIndex::build_from_files(files)?;
-                Ok(UnifiedSequenceIndex::Fasta(index))
-            }
-            "agc" => {
-                let index = AgcIndex::build_from_files(files)?;
-                Ok(UnifiedSequenceIndex::Agc(index))
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Unsupported file extension: {first_ext}"),
-            )),
-        }
+        Ok(if format == "AGC" {
+            UnifiedSequenceIndex::Agc(AgcIndex::build_from_files(files)?)
+        } else {
+            UnifiedSequenceIndex::Fasta(FastaIndex::build_from_files(files)?)
+        })
     }
 }
 
@@ -125,5 +117,20 @@ impl SequenceIndex for AgcIndex {
 
     fn get_sequence_length(&self, seq_name: &str) -> io::Result<usize> {
         AgcIndex::get_sequence_length(self, seq_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sequence_file_format;
+
+    #[test]
+    fn sequence_file_format_ignores_fasta_extension_and_compression() {
+        for path in ["a.fa", "b.fasta.gz", "c.fna.bgz", "d.fa.gz"] {
+            assert_eq!(sequence_file_format(path).unwrap(), "FASTA");
+        }
+        assert_eq!(sequence_file_format("e.agc").unwrap(), "AGC");
+        assert!(sequence_file_format("f.agc.gz").is_err());
+        assert!(sequence_file_format("g.txt").is_err());
     }
 }
