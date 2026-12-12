@@ -81,7 +81,7 @@ seqwish = { git = "https://github.com/pangenome/seqwish", branch = "rust-3" }
 allwave = { git = "https://github.com/pangenome/allwave", rev = "5cfe01a96b299d46207c18fab9a6b9bc0dd78b98", default-features = false }
 
 # Dependencies for graph sorting
-gfasort = { git = "https://github.com/pangenome/gfasort", rev = "bd91280b23bfdbe0cb5db0bcfab326194159c109" }
+gfasort = { git = "https://github.com/pangenome/gfasort", rev = "de048280cccabbc9f7b0411039feef8e02eaba63" }
 povu = { package = "povu-rs", git = "https://github.com/pangenome/povu", rev = "0c9f21a40e7755293f5b21f33a7e2c894dc6cb15", default-features = false }
 
 [build-dependencies]
