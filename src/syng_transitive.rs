@@ -409,6 +409,24 @@ fn refine_by_linear_projection(
     (start.max(homolog.start), end.min(homolog.end))
 }
 
+/// Query span `(qs, qe)` of a chain's anchors, clipped to the queried range.
+fn anchored_query_span(
+    homolog: &HomologousIntervalWithAnchors,
+    query_start: u64,
+    query_end: u64,
+    syncmer_len: u64,
+) -> (u64, u64) {
+    let lo = homolog.anchors.iter().map(|a| a.query_pos).min();
+    let hi = homolog.anchors.iter().map(|a| a.query_pos + syncmer_len).max();
+    match (lo, hi) {
+        (Some(lo), Some(hi)) => {
+            let lo = lo.max(query_start).min(query_end);
+            (lo, hi.min(query_end).max(lo))
+        }
+        _ => (query_start, query_start),
+    }
+}
+
 /// Align one end of a chain with a pinned sub-query and one-sided
 /// ends-free target. Returns `(skip_outer_bp, cigar)` on success.
 ///
@@ -539,9 +557,11 @@ fn project_end_align(
 /// start, one from the last anchor forward to the query region end.
 /// Each is bounded on the target axis by `extend_budget` and by the
 /// neighbor chain's target edge on the same `(genome, strand)`.
-/// Returns refined forward-strand `(ts, te)`. Interior anchors are
-/// trusted — no CIGAR is emitted. Real CIGAR output would require
-/// per-anchor-pair interior BiWFA and is left as a future extension.
+/// Returns refined forward-strand `(ts, te)` and the query span `(qs, qe)`
+/// it covers: a query edge counts as reached when its gap to the outermost
+/// anchor is realigned. Interior anchors are trusted — no CIGAR is emitted.
+/// Real CIGAR output would require per-anchor-pair interior BiWFA and is
+/// left as a future extension.
 #[allow(clippy::too_many_arguments)]
 fn refine_ends_only(
     query_bytes_full: &[u8],
@@ -554,7 +574,7 @@ fn refine_ends_only(
     sequence_index: &UnifiedSequenceIndex,
     target_len: u64,
     syncmer_len: u64,
-) -> io::Result<Option<(u64, u64)>> {
+) -> io::Result<Option<((u64, u64), (u64, u64))>> {
     if hit.anchors.is_empty() {
         return Ok(None);
     }
@@ -811,6 +831,24 @@ fn refine_ends_only(
     if refined_te <= refined_ts {
         return Ok(None);
     }
+    // Query span: a realigned edge reaches the end of its sub-query (the
+    // region edge when the gap is within `extend_budget`); a failed one
+    // stays at the outermost anchor.
+    let query_span = (
+        match back_result {
+            Some(_) if back_query_gap < SKIP_BIWFA_MIN_GAP => query_region_start,
+            Some(_) => back_biwfa_q_lo,
+            None => a_first.query_pos.max(query_region_start),
+        },
+        match fwd_result {
+            Some(_) if fwd_query_gap < SKIP_BIWFA_MIN_GAP => query_region_end,
+            Some(_) => fwd_biwfa_q_hi,
+            None => a_last
+                .query_pos
+                .saturating_add(syncmer_len)
+                .min(query_region_end),
+        },
+    );
 
     // Interior anchors are trusted: refinement never cuts into the
     // anchored span inside the query region. Anchor parts outside the
@@ -828,10 +866,11 @@ fn refine_ends_only(
         let (lo, hi) = (t1.min(t2), t1.max(t2));
         anchored = Some(anchored.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
     }
-    match anchored {
-        Some((lo, hi)) => Ok(Some((refined_ts.min(lo), refined_te.max(hi)))),
-        None => Ok(Some((refined_ts, refined_te))),
-    }
+    let target_span = match anchored {
+        Some((lo, hi)) => (refined_ts.min(lo), refined_te.max(hi)),
+        None => (refined_ts, refined_te),
+    };
+    Ok(Some((target_span, query_span)))
 }
 
 /// Per-path strand dedupe: if a `+` and a `-` interval on the same
@@ -1067,6 +1106,46 @@ pub fn one_hop_ext_visited_with_seed_filter(
     max_chain_gap: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<HomologousInterval>> {
+    Ok(one_hop_with_query_spans(
+        syng_index,
+        query_name,
+        query_start,
+        query_end,
+        padding,
+        query_extension,
+        extend_budget,
+        min_chain_anchors,
+        min_chain_fraction,
+        visited_nodes,
+        seed_filter,
+        merge_distance,
+        max_chain_gap,
+        sequence_index,
+    )?
+    .into_iter()
+    .map(|(homolog, _)| homolog)
+    .collect())
+}
+
+/// [`one_hop_ext_visited_with_seed_filter`] that also returns, for each
+/// homolog, the span `(qs, qe)` of the queried range it covers.
+#[allow(clippy::too_many_arguments)]
+pub fn one_hop_with_query_spans(
+    syng_index: &SyngIndex,
+    query_name: &str,
+    query_start: u64,
+    query_end: u64,
+    padding: u64,
+    query_extension: u64,
+    extend_budget: u64,
+    min_chain_anchors: usize,
+    min_chain_fraction: f64,
+    visited_nodes: Option<&mut FxHashSet<u32>>,
+    seed_filter: SyngSeedFilter,
+    merge_distance: i32,
+    max_chain_gap: u64,
+    sequence_index: &UnifiedSequenceIndex,
+) -> io::Result<Vec<(HomologousInterval, (u64, u64))>> {
     use std::time::Instant;
     check_max_chain_gap(max_chain_gap)?;
     let prof = std::env::var("SYNG_PROFILE").is_ok();
@@ -1200,7 +1279,7 @@ pub fn one_hop_ext_visited_with_seed_filter(
         .iter()
         .filter(|(h, _, _)| h.anchors.len() < 2)
         .count();
-    let out: Vec<HomologousInterval> = hits_with_neighbors
+    let out: Vec<(HomologousInterval, (u64, u64))> = hits_with_neighbors
         .par_iter()
         .with_min_len(128)
         .filter_map(|(hit, prev_end, next_start)| {
@@ -1214,8 +1293,22 @@ pub fn one_hop_ext_visited_with_seed_filter(
                 }
             };
 
-            let (refined_start, refined_end) = if hit.anchors.len() < 2 {
-                refine_by_linear_projection(hit, query_start, query_end, syncmer_len, target_len)
+            // The linear projection reaches the query edges only through
+            // the chain's anchors, so it covers their query span.
+            let linear = || {
+                (
+                    refine_by_linear_projection(
+                        hit,
+                        query_start,
+                        query_end,
+                        syncmer_len,
+                        target_len,
+                    ),
+                    anchored_query_span(hit, query_start, query_end, syncmer_len),
+                )
+            };
+            let ((refined_start, refined_end), query_span) = if hit.anchors.len() < 2 {
+                linear()
             } else {
                 let projected = match qb_slice.map(|qb| {
                     refine_ends_only(
@@ -1235,26 +1328,21 @@ pub fn one_hop_ext_visited_with_seed_filter(
                     Some(Ok(p)) => p,
                     None => None,
                 };
-                projected.unwrap_or_else(|| {
-                    refine_by_linear_projection(
-                        hit,
-                        query_start,
-                        query_end,
-                        syncmer_len,
-                        target_len,
-                    )
-                })
+                projected.unwrap_or_else(linear)
             };
             if refined_end <= refined_start {
                 return None;
             }
-            Some(Ok(HomologousInterval {
-                genome: hit.genome.clone(),
-                start: refined_start,
-                end: refined_end,
-                strand: hit.strand,
-                cigar: None,
-            }))
+            Some(Ok((
+                HomologousInterval {
+                    genome: hit.genome.clone(),
+                    start: refined_start,
+                    end: refined_end,
+                    strand: hit.strand,
+                    cigar: None,
+                },
+                query_span,
+            )))
         })
         .collect::<io::Result<_>>()?;
     if prof {

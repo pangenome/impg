@@ -238,6 +238,10 @@ impg refine -a aln.paf -r chr1:1000-2000 -d 100k --support-output support.bed
 
 # Approximate mode: tracepoint input, no sequence files, CIGARs never read
 impg refine -a aln.1aln -r chr1:1000-2000 -d 100k --approximate
+
+# syng index: the one-hop query of `impg query`; a homolog spans an edge
+# when its chain's edge realignment reaches it (--syng-extend-budget)
+impg refine -a pan.syng -r chr1:1000-2000 -d 100k --sequence-files genomes.fa
 ```
 
 ### `similarity` — pairwise similarity / distance within a region

@@ -2,6 +2,8 @@ use crate::impg::AdjustedInterval;
 use crate::impg_index::ImpgIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::{apply_subset_filter, SubsetFilter};
+use crate::syng::SyngSeedFilter;
+use crate::syng_transitive::one_hop_with_query_spans;
 
 use coitrees::{COITree, Interval, IntervalTree};
 use log::{debug, info, warn};
@@ -35,6 +37,22 @@ pub struct RefineConfig<'a> {
     pub subset_filter: Option<&'a SubsetFilter>,
     pub blacklist: Option<&'a Blacklist>,
     pub approximate_mode: bool,
+    /// Set when the index is a SYNG index: the homologs of each candidate
+    /// region come from the one-hop syng query of `impg query`.
+    pub syng: Option<SyngRefine<'a>>,
+}
+
+/// Parameters of the one-hop syng query (see `impg query` on a SYNG index).
+pub struct SyngRefine<'a> {
+    /// Sequences for the boundary realignment of each homolog.
+    pub sequence_index: &'a UnifiedSequenceIndex,
+    pub padding: u64,
+    pub extension: u64,
+    pub extend_budget: u64,
+    pub min_chain_anchors: usize,
+    pub min_chain_fraction: f64,
+    pub seed_filter: SyngSeedFilter,
+    pub max_chain_gap: u64,
 }
 
 /// Summary for each refined interval produced by [`run_refine`].
@@ -108,6 +126,12 @@ pub fn run_refine(
     config: RefineConfig<'_>,
 ) -> io::Result<Vec<RefineRecord>> {
     validate_refine_config(&config)?;
+    if impg.syng_index_ref().is_some() != config.syng.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refine takes syng query parameters with a SYNG index, and only then",
+        ));
+    }
 
     info!(
         "Refining {} range(s) with support aggregated by {:?} (span_bp={}, max_extension={}, extension_step={})",
@@ -518,7 +542,49 @@ fn query_overlaps(
 ) -> io::Result<()> {
     buffer.clear();
 
-    let mut results = if config.use_transitive_bfs {
+    let mut results = if let (Some(syng), Some(index)) = (&config.syng, impg.syng_index_ref()) {
+        let name = impg.seq_index().name_of(target_id)?;
+        let hits = one_hop_with_query_spans(
+            index,
+            name,
+            range.0 as u64,
+            range.1 as u64,
+            syng.padding,
+            syng.extension,
+            syng.extend_budget,
+            syng.min_chain_anchors,
+            syng.min_chain_fraction,
+            None,
+            syng.seed_filter,
+            config.merge_distance,
+            syng.max_chain_gap,
+            syng.sequence_index,
+        )?;
+        // Each homolog with the span of the region it covers as its target.
+        hits.into_iter()
+            .map(|(h, (qs, qe))| {
+                let id = impg.seq_index().get_id(&h.genome).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "syng homolog sequence '{}' missing from the index",
+                            h.genome
+                        ),
+                    )
+                })?;
+                let (first, last) = if h.strand == '-' {
+                    (h.end as i32, h.start as i32)
+                } else {
+                    (h.start as i32, h.end as i32)
+                };
+                Ok((
+                    Interval::new(first, last, id),
+                    Vec::new(),
+                    Interval::new(qs as i32, qe as i32, target_id),
+                ))
+            })
+            .collect::<io::Result<Vec<AdjustedInterval>>>()?
+    } else if config.use_transitive_bfs {
         impg.query_transitive_bfs(
             target_id,
             range.0,
@@ -627,28 +693,33 @@ fn compute_max_entities(
         .get_name(target_id)
         .and_then(|name| sweepga::pansn::extract_pansn_key(name, level));
 
-    // Get or load the interval tree for this target (handles lazy loading)
-    if let Some(tree) = impg.get_or_load_tree(target_id) {
-        // Iterate through all intervals that align to this target
+    let mut add = |id: u32| {
+        if let Some(name) = impg.seq_index().get_name(id) {
+            // Apply subset filter if provided
+            if subset_filter.is_some_and(|filter| !filter.matches(name)) {
+                return;
+            }
+            if let Some(key) = sweepga::pansn::extract_pansn_key(name, level) {
+                // Exclude the target's entity key
+                if Some(&key) != target_key.as_ref() {
+                    unique_entities.insert(key);
+                }
+            }
+        }
+    };
+    if impg.syng_index_ref().is_some() {
+        // A SYNG index has no per-target alignments: every sequence in it
+        // can hold a homolog.
+        for id in impg.target_ids() {
+            add(id);
+        }
+    } else if let Some(tree) = impg.get_or_load_tree(target_id) {
+        // Get or load the interval tree for this target (handles lazy loading)
+        // and iterate through all intervals that align to this target
         for interval in tree.iter() {
             let query_id = interval.metadata.query_id();
-            if query_id == target_id {
-                continue; // Skip self-alignments
-            }
-            if let Some(name) = impg.seq_index().get_name(query_id) {
-                // Apply subset filter if provided
-                if let Some(filter) = subset_filter {
-                    if !filter.matches(name) {
-                        continue;
-                    }
-                }
-
-                if let Some(key) = sweepga::pansn::extract_pansn_key(name, level) {
-                    // Exclude the target's entity key
-                    if Some(&key) != target_key.as_ref() {
-                        unique_entities.insert(key);
-                    }
-                }
+            if query_id != target_id {
+                add(query_id); // Skip self-alignments
             }
         }
     }
@@ -1108,6 +1179,7 @@ mod tests {
             subset_filter: None,
             blacklist: None,
             approximate_mode: false,
+            syng: None,
         };
         assert_eq!(
             validate_refine_config(&config).unwrap_err().kind(),
