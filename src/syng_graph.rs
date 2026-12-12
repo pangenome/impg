@@ -19,7 +19,9 @@
 //! BiWFA returns a per-base CIGAR byte string (e.g., `b"MMMIMMM"`); we
 //! compact it to the `NumOp` form that PAF's `cg:Z:` tag expects.
 
-use lib_wfa2::affine_wavefront::{AffineWavefronts, AlignmentStatus, Distance, MemoryMode};
+use lib_wfa2::affine_wavefront::{
+    AffineWavefronts, AlignmentSpan, AlignmentStatus, Distance, MemoryMode,
+};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -670,7 +672,7 @@ pub fn anchor_seeded_biwfa_paf_strand(
     syncmer_len: usize,
     paf_strand: char,
 ) -> Option<String> {
-    let paf_cigar = anchor_seeded_cigar(a_seq, b_seq, anchors, syncmer_len)?;
+    let paf_cigar = anchor_seeded_cigar(a_seq, b_seq, anchors, syncmer_len, None)?;
     finalize_biwfa_paf_record(
         "anchor_seeded",
         a_name,
@@ -692,6 +694,7 @@ pub fn anchor_seeded_cigar(
     b_seq: &[u8],
     anchors: &[(usize, usize)],
     syncmer_len: usize,
+    indel_len: Option<usize>,
 ) -> Option<Vec<u8>> {
     if a_seq.is_empty() || b_seq.is_empty() || syncmer_len == 0 {
         return None;
@@ -739,10 +742,37 @@ pub fn anchor_seeded_cigar(
             }
             return true;
         }
+        // With `indel_len`, a gap whose sides differ by at least that much
+        // holds an indel of that size whatever the alignment: a short side
+        // under `indel_len` becomes pure indels, a longer one is aligned
+        // ends-free inside the long side, which avoids aligning the indel
+        // end to end (the cost of WFA grows with the alignment score).
+        let (a_n, b_n) = (a_gap.len(), b_gap.len());
+        let ends_free = matches!(indel_len, Some(l) if a_n.abs_diff(b_n) >= l);
+        if ends_free && a_n.min(b_n) < indel_len.unwrap() {
+            paf_cigar.extend(std::iter::repeat_n(b'I', a_n));
+            paf_cigar.extend(std::iter::repeat_n(b'D', b_n));
+            return true;
+        }
         // Align the gap pair with BiWFA; translate WFA→PAF CIGAR on the
         // fly (WFA's I consumes text=b=target, WFA's D consumes pattern
         // =a=query; PAF swaps those).
         let wfa_cig = with_pair_aligner(|aligner| {
+            let (a_free, b_free) = match ends_free {
+                true if a_n > b_n => (a_n as i32, 0),
+                true => (0, b_n as i32),
+                false => (0, 0),
+            };
+            aligner.set_alignment_span(if ends_free {
+                AlignmentSpan::EndsFree {
+                    pattern_begin_free: a_free,
+                    pattern_end_free: a_free,
+                    text_begin_free: b_free,
+                    text_end_free: b_free,
+                }
+            } else {
+                AlignmentSpan::End2End
+            });
             let status = aligner.align(a_gap, b_gap);
             if !matches!(status, AlignmentStatus::Completed) {
                 return None;
