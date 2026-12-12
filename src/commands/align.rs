@@ -21,11 +21,17 @@ use sweepga::library_api::SweepgaAlignConfig;
 /// settings, so `align`, `graph`, `query`/`partition -o gfa` and the library
 /// defaults ([`AlnOpts::default`]) cannot disagree.
 #[derive(clap::Parser, Debug, Clone)]
-// impg keeps many:many (sweepga's own default is 1:many) and runs wfmash at -p90
-#[command(mut_arg("num_mappings", |a| a.default_value("many:many").help(
+// impg's --num-mappings default depends on the aligner (sweepga's own default is 1:many),
+// FastGA uses haplotype seeds, and wfmash runs at -p90
+#[command(mut_arg("num_mappings", |a| a.default_value("auto").help(
     "n:m-best mappings kept in query:target dimensions. 1:1 (orthogonal), use ∞/many for \
-     unbounded. Default many:many: no mapping-axis filter before scaffolding. A bounded n:m \
-     also sets wfmash -n to the larger side; else wfmash keeps its default -n 1"
+     unbounded. Default auto: 1:1 with FastGA (haplotype seeds also align repeat copies \
+     across chromosomes), many:many with wfmash. A bounded n:m also sets wfmash -n to the \
+     larger side; else wfmash keeps its default -n 1"
+)))]
+#[command(mut_arg("fastga_haplotype_seeds", |a| a.help(
+    "FastGA seeds per target haplotype (FastGA -H), with --fastga-frequency 2 per haplotype \
+     unless given. The default with --aligner fastga; --fastga-global-seeds turns it off"
 )))]
 #[command(mut_arg("map_pct_identity", |a| a.default_value("90")))]
 pub struct AlnOpts {
@@ -36,6 +42,18 @@ pub struct AlnOpts {
     #[clap(long = "min-map-length", value_parser = |s: &str| sweepga::parse_metric_number(s.trim()),
            default_value = "0", help_heading = "Basic filtering")]
     pub min_map_length: u64,
+
+    /// FastGA seeds counted over all haplotypes together (no FastGA -H), with --fastga-frequency
+    /// = haplotypes x --fastga-frequency-multiplier unless given: impg's FastGA default before
+    /// haplotype seeds. A k-mer present once in every haplotype then reaches the cutoff, so a
+    /// distant haplotype loses most of its seeds. The old default is this with
+    /// `--num-mappings many:many`.
+    #[clap(
+        long = "fastga-global-seeds",
+        conflicts_with = "fastga_haplotype_seeds",
+        help_heading = "Alignment options"
+    )]
+    pub fastga_global_seeds: bool,
 }
 
 impl Default for AlnOpts {
@@ -56,14 +74,16 @@ impl AlnOpts {
     ) -> io::Result<SweepgaAlignConfig> {
         let sw = &self.sw;
         let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
-        if sw.aligner == "wfmash" && sw.fastga_haplotype_seeds {
+        let fastga = sw.aligner == "fastga";
+        if !fastga && (sw.fastga_haplotype_seeds || self.fastga_global_seeds) {
             return Err(invalid(
-                "--fastga-haplotype-seeds is only supported with --aligner fastga".into(),
+                "--fastga-haplotype-seeds and --fastga-global-seeds are only supported with --aligner fastga".into(),
             ));
         }
-        if sw.fastga_haplotype_seeds && sw.frequency.is_some_and(|f| f < 2) {
+        let haplotype_seeds = fastga && !self.fastga_global_seeds;
+        if haplotype_seeds && sw.frequency.is_some_and(|f| f < 2) {
             return Err(invalid(
-                "--fastga-frequency must be at least 2 with --fastga-haplotype-seeds: FastGA -H keeps seeds that occur fewer than this many times per haplotype, so 1 keeps none and writes no alignment".into(),
+                "--fastga-frequency must be at least 2 with haplotype seeds (the FastGA default; --fastga-global-seeds turns them off): FastGA -H keeps seeds that occur fewer than this many times per haplotype, so 1 keeps none and writes no alignment".into(),
             ));
         }
         if sw.aligner == "wfmash" && sw.frequency.is_some() {
@@ -73,11 +93,19 @@ impl AlnOpts {
         }
         Ok(SweepgaAlignConfig {
             num_threads,
-            kmer_frequency: sw.frequency,
+            kmer_frequency: if haplotype_seeds {
+                sw.frequency.or(Some(2))
+            } else {
+                sw.frequency
+            },
             kmer_frequency_multiplier: sw.fastga_frequency_multiplier,
             min_aln_length: sw.block_length.unwrap_or(0),
             no_filter: sw.no_filter,
-            num_mappings: sw.num_mappings.clone(),
+            num_mappings: match sw.num_mappings.as_str() {
+                "auto" if fastga => "1:1".into(),
+                "auto" => "many:many".into(),
+                n => n.into(),
+            },
             scaffold_jump: sw.scaffold_jump,
             scaffold_mass: sw.scaffold_mass,
             scaffold_filter: sw.scaffold_filter.clone(),
@@ -96,7 +124,7 @@ impl AlnOpts {
             aligner: sw.aligner.clone(),
             map_pct_identity: sw.map_pct_identity.clone(),
             batch_bytes: sw.batch_bytes.clone(),
-            fastga_haplotype_seeds: sw.fastga_haplotype_seeds,
+            fastga_haplotype_seeds: haplotype_seeds,
         })
     }
 }
@@ -365,6 +393,7 @@ fn write_fastga_joblist<W: Write>(
             haplotypes
         )
     );
+    let hap_seeds = config.sweepga.fastga_haplotype_seeds;
 
     let mut count = 0usize;
     for (file_i, file_j) in collect_file_pairs(pairs, sequences) {
@@ -385,14 +414,22 @@ fn write_fastga_joblist<W: Write>(
         let output_name = format!("{}_vs_{}.paf", stem_i, stem_j);
         let output_path = format!("{}/{}", output_dir, output_name);
 
+        // With -H, a file against itself runs FastGA's self mode (the file given once), as in
+        // the PAF path
+        let target = if hap_seeds && file_i == file_j {
+            String::new()
+        } else {
+            format!(" {file_j}")
+        };
         writeln!(
             writer,
-            "FastGA {} -T{} -l{} {} {} > {}",
+            "FastGA {}{} -T{} -l{} {}{} > {}",
             freq_arg,
+            if hap_seeds { " -H" } else { "" },
             config.sweepga.num_threads,
             config.sweepga.min_aln_length,
             file_i,
-            file_j,
+            target,
             output_path,
         )?;
         count += 1;
