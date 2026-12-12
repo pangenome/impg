@@ -229,6 +229,7 @@ pub struct SyngCosigtConfig<'a> {
     pub syng_extension: u64,
     pub min_anchors: usize,
     pub min_span_fraction: f64,
+    pub min_anchor_ratio: f64,
     pub keep_shared_nodes: bool,
 }
 
@@ -243,6 +244,9 @@ pub struct SyngCosigtQuery<'a> {
     pub syng_extension: u64,
     pub min_anchors: usize,
     pub min_span_fraction: f64,
+    /// Minimum anchors of a candidate as a fraction of the region's
+    /// best-anchored candidate (0 = no minimum).
+    pub min_anchor_ratio: f64,
     /// Largest gap between hits of one candidate copy, at most the region
     /// length; 0 = the region length.
     pub max_copy_gap: u64,
@@ -474,6 +478,14 @@ fn unique_anchor_extent(
     }
 }
 
+/// Keep the candidates with at least `min_ratio` times the anchors of the
+/// best-anchored one: a copy that shares a small fraction of the best copy's
+/// anchors is a paralog or a repeat reaching across the region, not an allele.
+fn retain_anchor_ratio(candidates: &mut Vec<HaplotypeCandidate>, min_ratio: f64) {
+    let best = candidates.iter().map(|c| c.anchors).max().unwrap_or(0);
+    candidates.retain(|c| c.anchors as f64 >= min_ratio * best as f64);
+}
+
 /// Candidate nodes that the panel also carries outside the candidates. A
 /// sample's reads on such a node come from every copy in its genome, while the
 /// candidate vectors count only the copies in this window, so a repeat shared
@@ -552,6 +564,7 @@ fn collect_syng_candidates(
     mode: CandidateMode,
     min_anchors: usize,
     min_span_fraction: f64,
+    min_anchor_ratio: f64,
     max_copy_gap: u64,
 ) -> io::Result<Vec<HaplotypeCandidate>> {
     let syncmer_len = syng_index.syncmer_length_bp() as u64;
@@ -628,6 +641,8 @@ fn collect_syng_candidates(
             }
         }
     }
+
+    retain_anchor_ratio(&mut candidates, min_anchor_ratio);
 
     candidates.sort_by(|a, b| {
         a.path_name
@@ -999,6 +1014,11 @@ pub fn write_syng_cosigt_report<W: Write>(
         "min_span_fraction",
         format!("{:.6}", config.min_span_fraction),
     )?;
+    write_report_kv(
+        out,
+        "min_anchor_ratio",
+        format!("{:.6}", config.min_anchor_ratio),
+    )?;
     write_report_kv(out, "pack_nonzero_nodes", coverage.nonzero_nodes)?;
     write_report_kv(
         out,
@@ -1209,6 +1229,7 @@ pub fn run_syng_cosigt<W: Write>(out: &mut W, config: &SyngCosigtConfig<'_>) -> 
         syng_extension: config.syng_extension,
         min_anchors: config.min_anchors,
         min_span_fraction: config.min_span_fraction,
+        min_anchor_ratio: config.min_anchor_ratio,
         max_copy_gap: 0,
         keep_shared_nodes: config.keep_shared_nodes,
     };
@@ -1245,6 +1266,12 @@ pub fn compute_syng_cosigt(
             "--min-span-fraction must be between 0 and 1",
         ));
     }
+    if !(0.0..=1.0).contains(&query.min_anchor_ratio) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--min-anchor-ratio must be between 0 and 1",
+        ));
+    }
 
     let (target_name, (range_start, range_end), region_name) =
         partition::parse_target_range(query.target_range)?;
@@ -1270,6 +1297,7 @@ pub fn compute_syng_cosigt(
         query.candidate_mode,
         query.min_anchors,
         query.min_span_fraction,
+        query.min_anchor_ratio,
         query.max_copy_gap,
     )?;
     if candidates.is_empty() {
@@ -2848,6 +2876,23 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, [("hapA", 1_000, 1), ("hapA", 400_000, 1)]);
+    }
+
+    #[test]
+    fn anchor_ratio_drops_weakly_anchored_copies() {
+        let copy = |path, anchors| {
+            let mut c = HaplotypeCandidate::new_for_test(path, 0, 1_000, '+');
+            c.anchors = anchors;
+            c
+        };
+        let mut candidates = vec![
+            copy("hapA", 5572),
+            copy("hapB", 316),
+            copy("hapA_paralog", 48),
+        ];
+        retain_anchor_ratio(&mut candidates, 0.05);
+        let kept: Vec<_> = candidates.iter().map(|c| c.path_name.as_str()).collect();
+        assert_eq!(kept, ["hapA", "hapB"]);
     }
 
     #[test]
