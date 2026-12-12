@@ -165,6 +165,19 @@ fn run_with_min_missing(
     dfs: bool,
     min_missing_size: i32,
 ) -> io::Result<String> {
+    run_full(index, starting_ids, mode, dfs, min_missing_size, false, false)
+}
+
+/// BED rows `name start end partition`, sorted, from either output layout.
+fn run_full(
+    index: &CountingIndex,
+    starting_ids: &[u32],
+    mode: &str,
+    dfs: bool,
+    min_missing_size: i32,
+    separate_files: bool,
+    rehome_singletons: bool,
+) -> io::Result<String> {
     let dir = tempfile::tempdir()?;
     let seeds = dir.path().join("seeds.txt");
     std::fs::write(
@@ -207,12 +220,25 @@ fn run_with_min_missing(
         None,
         false,
         false,
-        false,
+        separate_files,
         false,
         &engine,
-        false,
+        rehome_singletons,
     )?;
-    std::fs::read_to_string(dir.path().join("partitions.bed"))
+    if !separate_files {
+        return std::fs::read_to_string(dir.path().join("partitions.bed"));
+    }
+    let mut rows = Vec::new();
+    for entry in std::fs::read_dir(dir.path())? {
+        let name = entry?.file_name().into_string().unwrap();
+        if let Some(n) = name.strip_prefix("partition").and_then(|n| n.strip_suffix(".bed")) {
+            for line in std::fs::read_to_string(dir.path().join(&name))?.lines() {
+                rows.push(format!("{line}\t{n}\n"));
+            }
+        }
+    }
+    rows.sort();
+    Ok(rows.concat())
 }
 
 #[test]
@@ -336,4 +362,17 @@ fn minimum_missing_size_absorbs_small_residual_without_omitting_source() {
     assert_eq!(*index.calls.lock().unwrap(), vec![((0, 0, 100), 100)]);
     assert_eq!(bed.lines().count(), 2);
     assert!(bed.contains("sample1#0#chr1\t0\t100\t0"));
+}
+
+#[test]
+fn separate_files_rehome_singletons_like_single_file() {
+    let mut index = CountingIndex::new(&[200, 200]);
+    index.hits.insert((0, 0, 100), vec![(1, 0, 100)]);
+    let single = run_full(&index, &[0], "haplotype", true, 0, false, true).unwrap();
+    let mut single: Vec<&str> = single.lines().collect();
+    single.sort();
+    let separate = run_full(&index, &[0], "haplotype", true, 0, true, true).unwrap();
+    assert_eq!(separate.lines().collect::<Vec<_>>(), single);
+    // The homolog-less sliver joins the partition of its left flank
+    assert!(separate.contains("sample0#0#chr1\t100\t200\t0\n"));
 }
