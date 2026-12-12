@@ -47,6 +47,7 @@ read_alt\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60
         feature_id_mode: GraphFeatureIdMode::SegmentName,
         contribution_model: GraphContributionModel::Raw,
         read_contributions_path: None,
+        weight_queries: false,
     })
     .unwrap();
 
@@ -110,6 +111,7 @@ fn gfa_gaf_projection_rejects_unknown_gaf_segments() {
         feature_id_mode: GraphFeatureIdMode::SegmentName,
         contribution_model: GraphContributionModel::Raw,
         read_contributions_path: None,
+        weight_queries: false,
     })
     .unwrap_err();
 
@@ -215,6 +217,7 @@ fn gfa_gaf_projection_failure_leaves_no_read_contributions_file() {
         feature_id_mode: GraphFeatureIdMode::SegmentName,
         contribution_model: GraphContributionModel::Raw,
         read_contributions_path: Some(&debug),
+        weight_queries: false,
     })
     .err()
     .unwrap();
@@ -249,6 +252,7 @@ fn gfa_gaf_projection_never_truncates_its_input() {
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model: GraphContributionModel::Raw,
             read_contributions_path: Some(table),
+            weight_queries: false,
         })
     };
     let summary = config(&debug).unwrap();
@@ -258,4 +262,32 @@ fn gfa_gaf_projection_never_truncates_its_input() {
     let err = config(&gaf).err().unwrap();
     assert!(err.to_string().contains("is an input of this run"), "{err}");
     assert_eq!(std::fs::read_to_string(&gaf).unwrap(), reads, "the input GAF changed");
+}
+
+#[test]
+fn gfa_gaf_projection_weight_queries_divides_bases_by_records_per_query_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("locus.gfa");
+    let gaf = dir.path().join("reads.gaf");
+    let pack = dir.path().join("sample.pack.tsv");
+    std::fs::write(&graph, tiny_graph()).unwrap();
+    // read_x 0-3 has two records (weight 1/2 each), read_y 0-2 one record over 1 and 2 only
+    std::fs::write(
+        &gaf,
+        "read_x\t3\t0\t3\t+\t>1>2>4\t3\t0\t3\t3\t3\t60\nread_x\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60\nread_y\t2\t0\t2\t+\t>1>2>4\t3\t0\t2\t2\t2\t60\n",
+    )
+    .unwrap();
+    project_gaf_to_gfa(&GfaProjectionConfig {
+        gfa_path: &graph,
+        gaf_path: &gaf,
+        output_path: &pack,
+        output_format: GfaProjectionOutputFormat::PackTsv,
+        feature_id_mode: GraphFeatureIdMode::SegmentName,
+        contribution_model: GraphContributionModel::LengthNormalized,
+        read_contributions_path: None,
+        weight_queries: true,
+    })
+    .unwrap();
+    let text = std::fs::read_to_string(&pack).unwrap();
+    assert!(text.contains("#node_id\tcount\tweighted_bp\n1\t3\t2\n2\t2\t1.5\n3\t1\t0.5\n4\t2\t1\n"), "{text}");
 }

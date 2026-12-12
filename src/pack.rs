@@ -20,6 +20,9 @@ pub struct Coverage {
     pub nonzero_nodes: u64,
     pub retained_records: Option<u64>,
     pub syncmer_anchors: Option<u64>,
+    /// Third pack TSV column of `impg project --weight-queries`: aligned bases per node, each GAF
+    /// record divided by the number of records with its query name, start and end
+    pub weighted_bp: Option<FxHashMap<u32, f64>>,
 }
 
 pub fn is_binary_format(output_format: &str) -> bool {
@@ -196,6 +199,8 @@ pub fn read(path: &str) -> io::Result<Coverage> {
 fn read_tsv(path: &str) -> io::Result<Coverage> {
     let reader = auto_reader(path)?;
     let mut counts = FxHashMap::default();
+    let mut weighted_bp: Option<FxHashMap<u32, f64>> = None;
+    let mut rows = 0usize;
     for (line_no, line) in reader.lines().enumerate() {
         let line = line?;
         let line = line.trim();
@@ -233,6 +238,28 @@ fn read_tsv(path: &str) -> io::Result<Coverage> {
                     format!("invalid pack TSV count on line {}: {}", line_no + 1, e),
                 )
             })?;
+        rows += 1;
+        match (fields.next(), rows == 1, weighted_bp.as_mut()) {
+            (Some(raw), true, None) | (Some(raw), false, Some(_)) => {
+                let value = raw.parse::<f64>().map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid pack TSV weighted_bp on line {}: {}", line_no + 1, e),
+                    )
+                })?;
+                weighted_bp.get_or_insert_with(FxHashMap::default).insert(node_id, value);
+            }
+            (None, _, None) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "pack TSV line {} has a weighted_bp column unlike the rows before it",
+                        line_no + 1
+                    ),
+                ))
+            }
+        }
         if count > 0 {
             counts.insert(node_id, count);
         }
@@ -243,6 +270,7 @@ fn read_tsv(path: &str) -> io::Result<Coverage> {
         universe_nodes: None,
         retained_records: None,
         syncmer_anchors: None,
+        weighted_bp,
     })
 }
 
@@ -427,6 +455,7 @@ fn read_binary(mut file: File) -> io::Result<Coverage> {
         nonzero_nodes,
         retained_records: Some(retained_records),
         syncmer_anchors: Some(syncmer_anchors),
+        weighted_bp: None,
     })
 }
 

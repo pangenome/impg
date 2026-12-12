@@ -52,6 +52,9 @@ pub struct GfaProjectionConfig<'a> {
     pub feature_id_mode: GraphFeatureIdMode,
     pub contribution_model: GraphContributionModel,
     pub read_contributions_path: Option<&'a Path>,
+    /// Also count each record's aligned bases on each segment divided by the number of records
+    /// with the same query name, start and end, as gafpack --weight-queries does
+    pub weight_queries: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +116,7 @@ struct GafWalkStep {
 #[derive(Debug, Default)]
 struct ProjectionCounts {
     counts: FxHashMap<u32, u64>,
+    weighted_bp: Option<FxHashMap<u32, f64>>,
     total_records: u64,
     retained_records: u64,
     contributed_steps: u64,
@@ -200,11 +204,47 @@ fn parse_gaf_walk(path_field: &str, line_no: usize) -> io::Result<Vec<GafWalkSte
 /// Count the GFA segments each GAF record walks. The per-step contribution rows
 /// go to `contributions` when asked for: they used to be kept in memory for
 /// every step even when no file was written (226 MiB for 1,000,000 records).
+/// Number of GAF records per (query name, query start, query end), the key of gafpack --weight-queries.
+fn count_query_keys(gaf_path: &Path) -> io::Result<FxHashMap<(String, String, String), u32>> {
+    let mut keys = FxHashMap::default();
+    let file = File::open(gaf_path).map_err(|e| {
+        io::Error::new(e.kind(), format!("failed to open GAF '{}': {}", gaf_path.display(), e))
+    })?;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        if let (Some(name), Some(_), Some(start), Some(end)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        {
+            *keys
+                .entry((name.to_string(), start.to_string(), end.to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+    Ok(keys)
+}
+
 fn project_gaf_records(
     gaf_path: &Path,
     segment_by_name: &FxHashMap<String, SegmentInfo>,
     mut contributions: Option<&mut dyn Write>,
+    weight_queries: bool,
 ) -> io::Result<ProjectionCounts> {
+    let query_keys = if weight_queries {
+        let keys = count_query_keys(gaf_path)?;
+        log::info!(
+            "--weight-queries: {} distinct (query name, start, end) keys, {} of them on more than one GAF record",
+            keys.len(),
+            keys.values().filter(|&&n| n > 1).count()
+        );
+        Some(keys)
+    } else {
+        None
+    };
     let file = File::open(gaf_path).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -214,7 +254,10 @@ fn project_gaf_records(
     let mut reader = BufReader::new(file);
     let mut raw_line = String::new();
     let mut line_no = 0usize;
-    let mut projection = ProjectionCounts::default();
+    let mut projection = ProjectionCounts {
+        weighted_bp: weight_queries.then(FxHashMap::default),
+        ..Default::default()
+    };
     let mut field_bounds: Vec<(usize, usize)> = Vec::with_capacity(16);
     let mut segment_visits: FxHashMap<u32, u64> = FxHashMap::default();
 
@@ -273,6 +316,22 @@ fn project_gaf_records(
             ));
         }
 
+        let records_with_key = match &query_keys {
+            Some(keys) => {
+                let key = (
+                    read_name.to_string(),
+                    line[field_bounds[2].0..field_bounds[2].1].to_string(),
+                    line[field_bounds[3].0..field_bounds[3].1].to_string(),
+                );
+                keys.get(&key).copied().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("GAF line {line_no} has a query key the first pass did not see: the GAF changed while it was read"),
+                    )
+                })? as f64
+            }
+            None => 1.0,
+        };
         let walk = parse_gaf_walk(path_field, line_no)?;
         let mut cursor = 0u64;
         let mut retained = false;
@@ -304,6 +363,10 @@ fn project_gaf_records(
             retained = true;
             projection.contributed_steps += 1;
             *projection.counts.entry(segment.feature_id).or_insert(0) += 1;
+            if let Some(weighted) = projection.weighted_bp.as_mut() {
+                *weighted.entry(segment.feature_id).or_insert(0.0) +=
+                    (overlap_end - overlap_start) as f64 / records_with_key;
+            }
             let visit = segment_visits.entry(segment.feature_id).or_insert(0);
             *visit += 1;
             if let Some(out) = contributions.as_mut() {
@@ -351,6 +414,7 @@ fn sorted_counts(counts: &FxHashMap<u32, u64>) -> BTreeMap<u32, u64> {
 fn write_typed_pack_tsv(
     path: &Path,
     counts: &FxHashMap<u32, u64>,
+    weighted_bp: Option<&FxHashMap<u32, f64>>,
     graph_id: &str,
     feature_id_mode: &str,
     contribution_model: GraphContributionModel,
@@ -366,10 +430,20 @@ fn write_typed_pack_tsv(
         contribution_model.as_str()
     )?;
     writeln!(out, "#projection_method\t{}", GFA_PROJECTION_METHOD)?;
-    writeln!(out, "#node_id\tcount")?;
     let sorted = sorted_counts(counts);
-    for (feature_id, count) in &sorted {
-        writeln!(out, "{feature_id}\t{count}")?;
+    match weighted_bp {
+        None => {
+            writeln!(out, "#node_id\tcount")?;
+            for (feature_id, count) in &sorted {
+                writeln!(out, "{feature_id}\t{count}")?;
+            }
+        }
+        Some(weighted) => {
+            writeln!(out, "#node_id\tcount\tweighted_bp")?;
+            for (feature_id, count) in &sorted {
+                writeln!(out, "{feature_id}\t{count}\t{}", weighted[feature_id])?;
+            }
+        }
     }
     out.flush()?;
     Ok(sorted.len())
@@ -499,10 +573,17 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
         .as_deref()
         .map(|path| create_read_contributions(path, &inputs))
         .transpose()?;
+    if config.weight_queries && config.contribution_model != GraphContributionModel::LengthNormalized {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--weight-queries counts aligned bases, which genotyping divides by segment length: use it with --graph-contribution-model length-normalized",
+        ));
+    }
     let projection = project_gaf_records(
         config.gaf_path,
         &segment_by_name,
         debug_out.as_mut().map(|out| out as &mut dyn Write),
+        config.weight_queries,
     )?;
     let debug_tmp = debug_out
         .map(|out| out.into_inner().map_err(io::IntoInnerError::into_error))
@@ -517,6 +598,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
             let nonzero_features = write_typed_pack_tsv(
                 &pack_path,
                 &projection.counts,
+                projection.weighted_bp.as_ref(),
                 &graph.graph_id,
                 &feature_id_mode,
                 config.contribution_model,
@@ -566,6 +648,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
             let nonzero_features = write_typed_pack_tsv(
                 config.output_path,
                 &projection.counts,
+                projection.weighted_bp.as_ref(),
                 &graph.graph_id,
                 &feature_id_mode,
                 config.contribution_model,

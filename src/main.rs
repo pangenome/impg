@@ -5414,6 +5414,11 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
         graph_contribution_model: genotype::GraphContributionModel,
 
+        /// Also write each node's aligned bases with every GAF record divided by the number of records with its query
+        /// name, start and end (gafpack --weight-queries); genotyping then uses them. Needs --graph-contribution-model length-normalized
+        #[clap(long = "weight-queries", action)]
+        weight_queries: bool,
+
         // --- General ---
         #[clap(flatten)]
         common: CommonOpts,
@@ -8878,6 +8883,7 @@ fn run() -> io::Result<()> {
             read_contributions,
             graph_feature_id_mode,
             graph_contribution_model,
+            weight_queries,
             common,
         } => {
             initialize_threads_and_log(&common);
@@ -8901,6 +8907,7 @@ fn run() -> io::Result<()> {
                     feature_id_mode: graph_feature_id_mode,
                     contribution_model: graph_contribution_model,
                     read_contributions_path: read_contributions.as_deref().map(Path::new),
+                    weight_queries,
                 },
             )?;
             info!(

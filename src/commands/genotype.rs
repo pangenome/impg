@@ -2055,6 +2055,9 @@ fn sample_weights_for_graph(
     contribution_model: GraphContributionModel,
 ) -> io::Result<FxHashMap<u32, f64>> {
     let mut weights = FxHashMap::default();
+    if coverage.weighted_bp.is_some() {
+        info!("Sample weights from the pack's weighted_bp column (impg project --weight-queries)");
+    }
     for (&feature_id, &count) in &coverage.counts {
         let segment_idx = graph
             .feature_to_segment
@@ -2070,9 +2073,18 @@ fn sample_weights_for_graph(
                 )
             })?;
         let segment_len = graph.segments[segment_idx].length.max(1) as f64;
+        let value = match &coverage.weighted_bp {
+            Some(weighted) => *weighted.get(&feature_id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("sample graph pack has no weighted_bp for feature ID {}", feature_id),
+                )
+            })?,
+            None => count as f64,
+        };
         let weight = match contribution_model {
-            GraphContributionModel::Raw => count as f64,
-            GraphContributionModel::LengthNormalized => count as f64 / segment_len,
+            GraphContributionModel::Raw => value,
+            GraphContributionModel::LengthNormalized => value / segment_len,
         };
         if weight > 0.0 {
             weights.insert(feature_id, weight);
