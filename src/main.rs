@@ -5656,6 +5656,13 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(flatten)]
         alignment: AlignmentOpts,
 
+        // Required with a SYNG index, for the realignment of homolog edges
+        #[clap(flatten)]
+        sequence: SequenceOpts,
+
+        #[clap(flatten)]
+        syng: SyngQueryOpts,
+
         /// Enable transitive queries (with Breadth-First Search)
         #[arg(help_heading = "Transitive queries")]
         #[clap(short = 'x', long, action, conflicts_with = "transitive_dfs")]
@@ -9286,6 +9293,8 @@ fn run() -> io::Result<()> {
         }
         Args::Depth {
             alignment,
+            sequence,
+            syng,
             transitive,
             transitive_opts,
             fai_list,
@@ -9316,8 +9325,7 @@ fn run() -> io::Result<()> {
                     "--window-size must be positive, got {size}"
                 )));
             }
-            let alignment_files = resolve_alignment_files(&alignment)?;
-            let impg = initialize_index(&common, &alignment, &alignment_files, Vec::new())?;
+            let syng_prefix = resolve_syng_prefix(&alignment);
             let config = depth::DepthConfig {
                 transitive,
                 transitive_dfs: transitive_opts.transitive_dfs,
@@ -9326,7 +9334,8 @@ fn run() -> io::Result<()> {
                 min_distance_between_ranges: transitive_opts.min_distance_between_ranges,
                 merge_adjacent,
                 use_cigar_bfs: use_bfs,
-                bidirectional_index: !alignment.unidirectional,
+                // A SYNG query finds the homologs of any sequence
+                bidirectional_index: syng_prefix.is_some() || !alignment.unidirectional,
             };
 
             let regions = match (&target_range, &target_bed) {
@@ -9334,53 +9343,67 @@ fn run() -> io::Result<()> {
                 (None, Some(bed)) => Some(partition::parse_bed_file(bed)?),
                 (None, None) => None,
             };
-            if let Some(regions) = regions {
-                let regions: Vec<(String, (i32, i32))> = regions
+            let regions: Option<Vec<(String, (i32, i32))>> = regions.map(|regions| {
+                regions
                     .into_iter()
                     .map(|(name, range, _)| (name, range))
-                    .collect();
-                if regions.is_empty() {
-                    return Err(invalid("No regions found in the BED file".to_string()));
+                    .collect()
+            });
+            if regions.as_ref().is_some_and(|r| r.is_empty()) {
+                return Err(invalid("No regions found in the BED file".to_string()));
+            }
+            let sample_filter = match (samples, samples_file) {
+                (Some(list), _) => Some(list),
+                (None, Some(path)) => Some(impg::commands::read_list_file(&path)?),
+                (None, None) => None,
+            };
+            let sample_filter: Option<rustc_hash::FxHashSet<String>> = match sample_filter {
+                Some(list) if list.is_empty() => {
+                    return Err(invalid("The sample filter lists no samples".to_string()))
                 }
-                let sample_filter = match (samples, samples_file) {
-                    (Some(list), _) => Some(list),
-                    (None, Some(path)) => Some(impg::commands::read_list_file(&path)?),
-                    (None, None) => None,
-                };
-                let sample_filter: Option<rustc_hash::FxHashSet<String>> = match sample_filter {
-                    Some(list) if list.is_empty() => {
-                        return Err(invalid("The sample filter lists no samples".to_string()))
-                    }
-                    Some(list) => Some(list.into_iter().collect()),
-                    None => None,
-                };
-                if let Some(filter) = &sample_filter {
-                    info!("Sample filter active: {} samples", filter.len());
-                }
-                depth::compute_depth_regions(
-                    &impg,
+                Some(list) => Some(list.into_iter().collect()),
+                None => None,
+            };
+            if let (Some(filter), Some(_)) = (&sample_filter, &regions) {
+                info!("Sample filter active: {} samples", filter.len());
+            }
+            let global = depth::GlobalDepthOptions {
+                separator: &separator,
+                output_prefix: output_prefix.as_deref(),
+                fai_list: fai_list.as_deref(),
+                window_size,
+                merge_tolerance,
+                ref_sample: ref_sample.as_deref(),
+                ref_only,
+                min_seq_length: min_seq_length as i64,
+                stats,
+                combined_output,
+            };
+            if let Some(syng_prefix) = syng_prefix {
+                let sequence_index = sequence.build_sequence_index()?.ok_or_else(|| {
+                    invalid(
+                        "Sequence files are required for depth on a SYNG index (realignment of homolog edges). Use --sequence-files or --sequence-list"
+                            .to_string(),
+                    )
+                })?;
+                let (wrapper, params) = syng.load_one_hop(&syng_prefix, &sequence_index)?;
+                let index = impg::syng_one_hop::SyngOneHopIndex::new(&wrapper, params, 0);
+                run_depth_command(
+                    &index,
                     &config,
-                    &regions,
-                    &separator,
+                    regions.as_deref(),
                     sample_filter.as_ref(),
-                    output_prefix.as_deref(),
+                    &global,
                 )?;
             } else {
-                depth::compute_depth_global(
+                let alignment_files = resolve_alignment_files(&alignment)?;
+                let impg = initialize_index(&common, &alignment, &alignment_files, Vec::new())?;
+                run_depth_command(
                     &impg,
                     &config,
-                    &depth::GlobalDepthOptions {
-                        separator: &separator,
-                        output_prefix: output_prefix.as_deref(),
-                        fai_list: fai_list.as_deref(),
-                        window_size,
-                        merge_tolerance,
-                        ref_sample: ref_sample.as_deref(),
-                        ref_only,
-                        min_seq_length: min_seq_length as i64,
-                        stats,
-                        combined_output,
-                    },
+                    regions.as_deref(),
+                    sample_filter.as_ref(),
+                    &global,
                 )?;
             }
         }
@@ -11568,6 +11591,27 @@ fn render_graph_image(
 }
 
 /// Load/generate index based on common and alignment options
+/// Depth of the regions (with `-r`/`-b`) or of the whole pangenome on `impg`.
+fn run_depth_command(
+    impg: &impl ImpgIndex,
+    config: &depth::DepthConfig,
+    regions: Option<&[(String, (i32, i32))]>,
+    sample_filter: Option<&rustc_hash::FxHashSet<String>>,
+    global: &depth::GlobalDepthOptions,
+) -> io::Result<()> {
+    match regions {
+        Some(regions) => depth::compute_depth_regions(
+            impg,
+            config,
+            regions,
+            global.separator,
+            sample_filter,
+            global.output_prefix,
+        ),
+        None => depth::compute_depth_global(impg, config, global),
+    }
+}
+
 /// Untangle the queries of `opts` on `impg` and write the output (and the cut
 /// points) of `impg untangle`.
 fn run_untangle_command(

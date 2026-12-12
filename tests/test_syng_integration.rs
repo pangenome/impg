@@ -477,6 +477,63 @@ fn test_syng_untangle_scores_realigned_homologs_on_both_strands() {
 }
 
 #[test]
+fn test_syng_depth_leaves_a_deletion_uncovered() {
+    let _guard = lock_syng();
+    let bin = impg_binary().unwrap();
+    use std::io::Write;
+
+    // sampleB = sampleA without 3000-5000; sampleC = the reverse complement
+    // of sampleB. One chain of each bridges the deletion.
+    let dir = std::env::temp_dir().join("impg_test_syng_depth");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fasta, prefix) = (dir.join("panel.fa"), dir.join("panel.syng"));
+    let a = numeric_to_ascii(&make_sequence_numeric(8000, 13));
+    let b = [&a[..3000], &a[5000..]].concat();
+    let c = impg::graph::reverse_complement(&b);
+    let mut f = std::fs::File::create(&fasta).unwrap();
+    for (name, seq) in [("sampleA", &a), ("sampleB", &b), ("sampleC", &c)] {
+        writeln!(f, ">{name}#0#chr1\n{}", String::from_utf8_lossy(seq)).unwrap();
+    }
+    drop(f);
+    let (fa, pre) = (fasta.to_str().unwrap(), prefix.to_str().unwrap());
+    let build = Command::new(&bin)
+        .args(["syng", "--fasta", fa, "-o", pre])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let out_prefix = dir.join("depth");
+    let run = Command::new(&bin)
+        .args(["depth", "-a", pre, "--sequence-files", fa])
+        .args(["-r", "sampleA#0#chr1:0-8000", "-O"])
+        .arg(&out_prefix)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = std::fs::read_to_string(dir.join("depth.depth.tsv")).unwrap();
+    let depth_at = |pos: u64| {
+        out.lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .find(|r| r[1].parse::<u64>().unwrap() <= pos && pos < r[2].parse().unwrap())
+            .map(|r| r[3])
+    };
+    // sampleA alone over the deletion, all three samples elsewhere.
+    let depths = [1000, 4000, 7000].map(depth_at);
+    assert_eq!(depths, [Some("3"), Some("1"), Some("3")], "{out}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn test_syng_render_bundle_preserves_source_namespace() {
     let _guard = lock_syng();
     let Some(bin) = impg_binary() else {

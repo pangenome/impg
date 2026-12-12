@@ -1643,6 +1643,47 @@ pub fn query_transitive_ext_with_seed_filter(
     max_chain_gap: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<HomologousInterval>> {
+    let hits = query_transitive_with_sources(
+        syng_index,
+        query_name,
+        query_start,
+        query_end,
+        padding,
+        max_depth,
+        query_extension,
+        extend_budget,
+        min_chain_anchors,
+        min_chain_fraction,
+        seed_filter,
+        merge_distance,
+        max_chain_gap,
+        sequence_index,
+    )?;
+    Ok(merge_nearby_on_same_path(
+        hits.into_iter().map(|(hit, _)| hit).collect(),
+        merge_distance,
+    ))
+}
+
+/// [`query_transitive_ext_with_seed_filter`] before its final merge, each
+/// homolog with the range `(sequence, start, end)` of the hop that reached it.
+#[allow(clippy::too_many_arguments)]
+pub fn query_transitive_with_sources(
+    syng_index: &SyngIndex,
+    query_name: &str,
+    query_start: u64,
+    query_end: u64,
+    padding: u64,
+    max_depth: u16,
+    query_extension: u64,
+    extend_budget: u64,
+    min_chain_anchors: usize,
+    min_chain_fraction: f64,
+    seed_filter: SyngSeedFilter,
+    merge_distance: i32,
+    max_chain_gap: u64,
+    sequence_index: &UnifiedSequenceIndex,
+) -> io::Result<Vec<(HomologousInterval, (String, u64, u64))>> {
     check_max_chain_gap(max_chain_gap)?;
     let mut visited: FxHashSet<(String, u64, u64, char)> = FxHashSet::default();
     visited.insert((query_name.to_string(), query_start, query_end, '+'));
@@ -1655,7 +1696,7 @@ pub fn query_transitive_ext_with_seed_filter(
     // a hop's strand is relative to its frontier range, so the two compose.
     let mut frontier: Vec<(String, u64, u64, char)> =
         vec![(query_name.to_string(), query_start, query_end, '+')];
-    let mut all_hits: Vec<HomologousInterval> = Vec::new();
+    let mut all_hits: Vec<(HomologousInterval, (String, u64, u64))> = Vec::new();
 
     for depth in 0..max_depth {
         if frontier.is_empty() {
@@ -1667,7 +1708,7 @@ pub fn query_transitive_ext_with_seed_filter(
         let hop_extension = if depth == 0 { query_extension } else { 0 };
         let mut next_frontier: Vec<(String, u64, u64, char)> = Vec::new();
         for (q_name, q_start, q_end, q_strand) in &frontier {
-            let hits = one_hop_ext_visited_with_seed_filter(
+            let spanned = one_hop_with_query_spans(
                 syng_index,
                 q_name,
                 *q_start,
@@ -1689,22 +1730,43 @@ pub fn query_transitive_ext_with_seed_filter(
                     format!("syng-transitive hop {depth} failed for {q_name}:{q_start}-{q_end}: {e}"),
                 )
             })?;
-            let hits = merge_nearby_on_same_path(hits, merge_distance);
+            let hits = merge_nearby_on_same_path(
+                spanned.iter().map(|(hit, _)| hit.clone()).collect(),
+                merge_distance,
+            );
             for mut hit in hits {
+                // The part of the frontier range that the merged hit covers
+                let (s, e) = spanned
+                    .iter()
+                    .filter(|(h, _)| {
+                        h.genome == hit.genome
+                            && h.strand == hit.strand
+                            && hit.start <= h.start
+                            && h.end <= hit.end
+                    })
+                    .fold((u64::MAX, 0), |(s, e), (_, span)| {
+                        (s.min(span.0), e.max(span.1))
+                    });
+                if s > e {
+                    return Err(io::Error::other(format!(
+                        "syng-transitive hop {depth}: merged hit {}:{}-{} covers no hit of {q_name}:{q_start}-{q_end}",
+                        hit.genome, hit.start, hit.end
+                    )));
+                }
                 if *q_strand == '-' {
                     hit.strand = if hit.strand == '+' { '-' } else { '+' };
                 }
                 let key = (hit.genome.clone(), hit.start, hit.end, hit.strand);
                 if visited.insert(key) {
                     next_frontier.push((hit.genome.clone(), hit.start, hit.end, hit.strand));
-                    all_hits.push(hit);
+                    all_hits.push((hit, (q_name.clone(), s, e)));
                 }
             }
         }
         frontier = next_frontier;
     }
 
-    Ok(merge_nearby_on_same_path(all_hits, merge_distance))
+    Ok(all_hits)
 }
 
 /// Collapse nearby intervals that share the same
