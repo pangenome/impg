@@ -141,3 +141,15 @@ fn graph_pggb_uses_poa_scoring() {
     };
     assert_ne!(run("5,4,6,2,24,1", "default.gfa"), run("1,19,39,3,81,1", "other.gfa"));
 }
+
+/// A sequence shorter than a FastGA k-mer (a partition of 10 bases and 5,000 N
+/// on yeast) made GIXmake write past its k-mer split vector and crash.
+#[test]
+fn graph_of_a_sequence_shorter_than_a_kmer() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("short.fa");
+    std::fs::write(&fasta, ">A#0#chr1\nCCATCACCCC\n").unwrap();
+    let (out, gfa) = graph(dir.path(), &fasta, "pggb");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(gfa.lines().any(|l| l.starts_with("P\t")), "no paths");
+}
