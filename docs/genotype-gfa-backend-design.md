@@ -64,9 +64,12 @@ Implemented graph feature behavior:
   or `LN:i:` when the sequence is `*`.
 - GFA `P` paths and `W` walks become candidate haplotypes. W-line names are
   imported as Pan-SN-like `sample#hap#seqid` names.
-- `--target-path PATH[:start-end]` selects a path interval. Without an
-  interval, each graph path is scored as a full-path candidate. For interval
-  targets, the same path-coordinate interval is clipped across candidate paths.
+- `--target-path PATH[:start-end]` names the target path. A spec that is a
+  path name is that path, also when the name ends in `:start-end` as the
+  P-lines of `impg query -o gfa` do. An interval labels the region and sets
+  the span-fraction denominator. Each graph path is scored as a full-path
+  candidate, because offsets on the target are not homologous offsets on the
+  other paths.
 - `--graph-feature-id-mode auto|dense|segment-name` controls integer feature
   IDs. `auto` uses numeric segment names when all segment names are unique
   positive `u32`s, otherwise dense import order.

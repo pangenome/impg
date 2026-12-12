@@ -1982,7 +1982,13 @@ pub fn collect_graph_candidates(
     contribution_model: GraphContributionModel,
 ) -> io::Result<(Vec<GraphHaplotypeCandidate>, String, Option<String>)> {
     let (target_name, target_interval) = if let Some(target_path) = target_path {
-        let (name, interval) = parse_graph_path_spec(target_path)?;
+        // A P-line name can itself end in ':start-end' (impg query -o gfa writes such names), so
+        // the whole spec is a path name first and a PATH:start-end interval only otherwise.
+        let (name, interval) = if graph.path_name_to_index.contains_key(target_path) {
+            (target_path.to_string(), None)
+        } else {
+            parse_graph_path_spec(target_path)?
+        };
         let target_idx = graph.path_name_to_index.get(&name).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2009,16 +2015,21 @@ pub fn collect_graph_candidates(
     };
 
     let target_span = target_interval.map(|(start, end)| end - start).unwrap_or(0);
+    if let (Some(name), Some((start, end))) = (&target_name, target_interval) {
+        info!(
+            "Target interval {name}:{start}-{end} sets the region label and the span-fraction denominator; every candidate is scored on its whole path, because offsets on the target path are not homologous offsets on the other paths"
+        );
+    }
     let mut candidates = Vec::new();
     for path in &graph.paths {
-        let (start, end) = if let Some((start, end)) = target_interval {
-            (start.min(path.length), end.min(path.length))
-        } else {
-            (0, path.length)
-        };
-        if let Some(candidate) =
-            build_graph_candidate_for_path(graph, path, start, end, target_span, contribution_model)
-        {
+        if let Some(candidate) = build_graph_candidate_for_path(
+            graph,
+            path,
+            0,
+            path.length,
+            target_span,
+            contribution_model,
+        ) {
             candidates.push(candidate);
         }
     }
@@ -3003,8 +3014,8 @@ P\talt\t1+,3+\t*
             .iter()
             .find(|candidate| candidate.path_name == "ref")
             .unwrap();
-        assert_eq!(ref_candidate.features, vec![(1, 1), (2, 1)]);
-        assert_eq!(ref_candidate.anchors, 2);
+        assert_eq!(ref_candidate.features, vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(ref_candidate.anchors, 3);
         assert!((ref_candidate.query_span_fraction - 1.0).abs() < 1e-9);
     }
 
@@ -3044,11 +3055,9 @@ P\talt\t1+,3+\t*
             .iter()
             .find(|candidate| candidate.path_name == "ref")
             .unwrap();
-        assert_eq!(ref_candidate.features, vec![(1, 1), (2, 1)]);
-        assert_eq!(ref_candidate.anchors, 2);
-        assert_eq!(ref_candidate.scoring_features.len(), 2);
-        assert!((ref_candidate.scoring_features[0].1 - 0.25).abs() < 1e-12);
-        assert!((ref_candidate.scoring_features[1].1 - 0.5).abs() < 1e-12);
+        assert_eq!(ref_candidate.features, vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(ref_candidate.anchors, 3);
+        assert_eq!(ref_candidate.scoring_features, vec![(1, 1.0), (2, 1.0), (3, 1.0)]);
     }
 
     #[test]
@@ -3119,8 +3128,30 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             .iter()
             .find(|candidate| candidate.path_name == "sample#0#ins")
             .unwrap();
-        assert_eq!(ins.features, vec![(2, 1)]);
-        assert_eq!(ins.anchors, 1);
+        assert_eq!(ins.features, vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!(ins.anchors, 3);
+    }
+
+    #[test]
+    fn target_path_named_with_range_and_candidates_on_whole_paths() {
+        let gfa = "S\t1\tAAAA\nS\t2\tCC\nS\t3\tGGGGGG\nP\tref:10-16\t1+,2+\t*\nP\talt:5-17\t1+,3+,2+\t*\n";
+        let graph = parse_normalized_gfa(
+            gfa,
+            "test",
+            None,
+            None,
+            FeatureSpace::GfaSegment.as_str(),
+            GraphFeatureIdMode::SegmentName,
+        )
+        .unwrap();
+        let (_, region, target) =
+            collect_graph_candidates(&graph, Some("ref:10-16"), GraphContributionModel::Raw).unwrap();
+        assert_eq!((region.as_str(), target.as_deref()), ("ref:10-16", Some("ref:10-16")));
+        let (candidates, region, _) =
+            collect_graph_candidates(&graph, Some("ref:10-16:0-4"), GraphContributionModel::Raw).unwrap();
+        assert_eq!(region, "ref:10-16:0-4");
+        let alt = candidates.iter().find(|c| c.path_name == "alt:5-17").unwrap();
+        assert_eq!((alt.start, alt.end, alt.features.len()), (0, 12, 3));
     }
 
     #[test]
