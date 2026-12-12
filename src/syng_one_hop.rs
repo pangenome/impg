@@ -140,12 +140,13 @@ impl<'a> SyngOneHopIndex<'a> {
                 kept.push((o, q));
             }
         }
-        let ops = anchor_seeded_cigar(&other, &q, &kept, len as usize).ok_or_else(|| {
-            io::Error::other(format!(
-                "syng realignment failed: {}:{}-{}({}) against {query}:{qs}-{qe}",
-                h.genome, h.start, h.end, h.strand
-            ))
-        })?;
+        let ops = anchor_seeded_cigar(&other, &q, &kept, len as usize, Some(len as usize))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "syng realignment failed: {}:{}-{}({}) against {query}:{qs}-{qe}",
+                    h.genome, h.start, h.end, h.strand
+                ))
+            })?;
         // Anchor blocks and BiWFA matches are `M`: compare the bases to tell
         // matches from mismatches.
         let mut cigar = Vec::new();

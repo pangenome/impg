@@ -935,6 +935,50 @@ fn dedupe_strand_overlaps(
     out
 }
 
+/// One chain is one colinear alignment, and it bridges at most one
+/// anchor-free stretch of `band` bp, so it cannot explain more net
+/// insertion or deletion than that: split a chain at each anchor whose
+/// diagonal leaves `band` of the diagonal where its piece starts. Without
+/// this, a chain hops along a tandem array (a 22 kb query becomes a 148 kb
+/// homolog).
+fn split_off_band(
+    hits: Vec<HomologousIntervalWithAnchors>,
+    band: u64,
+    syncmer_len: u64,
+) -> Vec<HomologousIntervalWithAnchors> {
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let diagonal = |a: &Anchor| match hit.strand {
+            '-' => a.target_pos as i128 + a.query_pos as i128,
+            _ => a.target_pos as i128 - a.query_pos as i128,
+        };
+        let mut pieces: Vec<Vec<Anchor>> = Vec::new();
+        let mut start = i128::MIN;
+        for a in hit.anchors {
+            let d = diagonal(&a);
+            if pieces.is_empty() || (d - start).unsigned_abs() > band as u128 {
+                start = d;
+                pieces.push(Vec::new());
+            }
+            pieces.last_mut().unwrap().push(a);
+        }
+        for anchors in pieces {
+            out.push(HomologousIntervalWithAnchors {
+                genome: hit.genome.clone(),
+                start: anchors.iter().map(|a| a.target_pos).min().unwrap(),
+                end: anchors
+                    .iter()
+                    .map(|a| a.target_pos + syncmer_len)
+                    .max()
+                    .unwrap(),
+                strand: hit.strand,
+                anchors,
+            });
+        }
+    }
+    out
+}
+
 /// Default cap on the adaptive minimum anchor count per chain for emission.
 ///
 /// The actual threshold is derived from query length, syncmer density, and an
@@ -1231,6 +1275,7 @@ pub fn one_hop_with_anchors(
         chain_gap,
         (effective_min as u64).saturating_mul(syncmer_len),
     )?;
+    let hits = split_off_band(hits, chain_gap, syncmer_len);
     let pre_filter = hits.len();
     // Chain query-extent = a_last.query_pos + syncmer_len - a_first.query_pos.
     // Threshold in bp; 0 means "no extent filter".
@@ -2248,6 +2293,30 @@ mod tests {
         assert!(!out.is_empty());
         let max_len = out.iter().map(|iv| iv.anchors.len()).max().unwrap();
         assert!(max_len >= 3);
+    }
+
+    #[test]
+    fn split_off_band_cuts_a_chain_hopping_along_a_tandem_array() {
+        // Query 0..200 matches copy 1 at 1000; anchors 300.. hop to the
+        // next copy 9 kb further: the diagonal moves by 9,000 > band 5,000.
+        let anchors = [(0, 1000), (100, 1100), (300, 10300), (400, 10400)]
+            .map(|(q, t)| mk_anchor(q, t))
+            .to_vec();
+        let hit = HomologousIntervalWithAnchors {
+            genome: "g".into(),
+            start: 1000,
+            end: 10400 + TEST_SYNCMER_LEN,
+            strand: '+',
+            anchors,
+        };
+        let spans: Vec<(u64, u64)> = split_off_band(vec![hit], 5000, TEST_SYNCMER_LEN)
+            .iter()
+            .map(|h| (h.start, h.end))
+            .collect();
+        assert_eq!(
+            spans,
+            [(1000, 1100 + TEST_SYNCMER_LEN), (10300, 10400 + TEST_SYNCMER_LEN)]
+        );
     }
 
     #[test]
