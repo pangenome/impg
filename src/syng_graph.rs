@@ -670,6 +670,29 @@ pub fn anchor_seeded_biwfa_paf_strand(
     syncmer_len: usize,
     paf_strand: char,
 ) -> Option<String> {
+    let paf_cigar = anchor_seeded_cigar(a_seq, b_seq, anchors, syncmer_len)?;
+    finalize_biwfa_paf_record(
+        "anchor_seeded",
+        a_name,
+        a_seq,
+        paf_strand,
+        b_name,
+        b_seq,
+        &paf_cigar,
+    )
+}
+
+/// Byte CIGAR (one op per base, PAF convention: `I` consumes `a_seq`, `D`
+/// consumes `b_seq`) of the end-to-end alignment of [`anchor_seeded_biwfa_paf`]:
+/// each anchor is a match block of `syncmer_len` bases (`M`), and BiWFA aligns
+/// the gaps between anchors and the two ends, so the time grows with the
+/// gap lengths, not with the whole span.
+pub fn anchor_seeded_cigar(
+    a_seq: &[u8],
+    b_seq: &[u8],
+    anchors: &[(usize, usize)],
+    syncmer_len: usize,
+) -> Option<Vec<u8>> {
     if a_seq.is_empty() || b_seq.is_empty() || syncmer_len == 0 {
         return None;
     }
@@ -789,16 +812,7 @@ pub fn anchor_seeded_biwfa_paf_strand(
             return None;
         }
     }
-
-    finalize_biwfa_paf_record(
-        "anchor_seeded",
-        a_name,
-        a_seq,
-        paf_strand,
-        b_name,
-        b_seq,
-        &paf_cigar,
-    )
+    Some(paf_cigar)
 }
 
 /// Build a GFA from a set of named sequences using pairwise BiWFA for

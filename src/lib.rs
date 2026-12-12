@@ -34,6 +34,7 @@ pub mod syng;
 pub mod syng_ffi;
 pub mod syng_graph;
 pub mod syng_graph_norm;
+pub mod syng_one_hop;
 pub mod syng_parallel;
 pub mod syng_transitive;
 pub mod tpa_parser;

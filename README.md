@@ -295,6 +295,10 @@ impg untangle -a aln.paf -w 5k -n 0 -l 3000 --min-result-identity 0.95 > windows
 # table; -s 2 skips segments with self coverage above 2 (repeats)
 impg untangle -a aln.paf -w auto -m 1k -R references.txt -G > mosaics.tsv
 impg untangle -a aln.paf -w auto -m 1k -R references.txt -g -s 2 > gggenes.tsv
+
+# syng index: each homolog of the one-hop query of `impg query` is realigned
+# (BiWFA between its syncmer anchors) to the segment span it covers
+impg untangle -a pan.syng -w 1k -n 5 -R references.txt --sequence-files genomes.fa > untangle.bedpe
 ```
 
 ### `lace` — combine many per-window graphs into one

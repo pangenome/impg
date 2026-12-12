@@ -1146,6 +1146,48 @@ pub fn one_hop_with_query_spans(
     max_chain_gap: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<(HomologousInterval, (u64, u64))>> {
+    Ok(one_hop_with_anchors(
+        syng_index,
+        query_name,
+        query_start,
+        query_end,
+        padding,
+        query_extension,
+        extend_budget,
+        min_chain_anchors,
+        min_chain_fraction,
+        visited_nodes,
+        seed_filter,
+        merge_distance,
+        max_chain_gap,
+        sequence_index,
+        false,
+    )?
+    .into_iter()
+    .map(|(homolog, span, _)| (homolog, span))
+    .collect())
+}
+
+/// [`one_hop_with_query_spans`] that also returns the syncmer anchors of
+/// each homolog's chain when `keep_anchors` is set (empty otherwise).
+#[allow(clippy::too_many_arguments)]
+pub fn one_hop_with_anchors(
+    syng_index: &SyngIndex,
+    query_name: &str,
+    query_start: u64,
+    query_end: u64,
+    padding: u64,
+    query_extension: u64,
+    extend_budget: u64,
+    min_chain_anchors: usize,
+    min_chain_fraction: f64,
+    visited_nodes: Option<&mut FxHashSet<u32>>,
+    seed_filter: SyngSeedFilter,
+    merge_distance: i32,
+    max_chain_gap: u64,
+    sequence_index: &UnifiedSequenceIndex,
+    keep_anchors: bool,
+) -> io::Result<Vec<(HomologousInterval, (u64, u64), Vec<Anchor>)>> {
     use std::time::Instant;
     check_max_chain_gap(max_chain_gap)?;
     let prof = std::env::var("SYNG_PROFILE").is_ok();
@@ -1279,7 +1321,7 @@ pub fn one_hop_with_query_spans(
         .iter()
         .filter(|(h, _, _)| h.anchors.len() < 2)
         .count();
-    let out: Vec<(HomologousInterval, (u64, u64))> = hits_with_neighbors
+    let out: Vec<(HomologousInterval, (u64, u64), Vec<Anchor>)> = hits_with_neighbors
         .par_iter()
         .with_min_len(128)
         .filter_map(|(hit, prev_end, next_start)| {
@@ -1342,6 +1384,11 @@ pub fn one_hop_with_query_spans(
                     cigar: None,
                 },
                 query_span,
+                if keep_anchors {
+                    hit.anchors.clone()
+                } else {
+                    Vec::new()
+                },
             )))
         })
         .collect::<io::Result<_>>()?;
