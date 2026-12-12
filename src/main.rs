@@ -5288,6 +5288,9 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(flatten)]
         alignment: AlignmentOpts,
 
+        #[clap(flatten)]
+        syng: SyngQueryOpts,
+
         // --- Query-specific ---
         #[clap(flatten)]
         query: QueryOpts,
@@ -8362,6 +8365,7 @@ fn run() -> io::Result<()> {
         Args::Similarity {
             common,
             alignment,
+            syng,
             query,
             gfa_maf_fasta,
             distances,
@@ -8488,134 +8492,58 @@ fn run() -> io::Result<()> {
 
             let subset_filter = load_subset_filter_if_provided(&query.subset_sequence_list)?;
 
-            // Initialize impg after validation but before target range validation (which needs seq_index)
-            let impg = initialize_index(
-                &common,
-                &alignment,
-                alignment_files.as_slice(),
-                sequence_files_for_impg,
-            )?;
-
-            // Validate target_range and target_bed before any expensive operations
-            let target_ranges = {
-                let mut targets = Vec::new();
-
-                if let Some(target_range_str) = &query.target_range {
-                    let (target_name, target_range, name) = if target_range_str.contains(':') {
-                        partition::parse_target_range(target_range_str)?
-                    } else {
-                        // No interval specified: use the whole sequence [0, len)
-                        let seq_name = target_range_str;
-                        let seq_id = impg.seq_index().get_id(seq_name).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::NotFound,
-                                format!("Sequence '{seq_name}' not found in index"),
-                            )
-                        })?;
-                        let seq_len = impg.seq_index().get_len_from_id(seq_id).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("Could not get length for sequence '{seq_name}'"),
-                            )
-                        })? as i32;
-                        let name = format!("{}:{}-{}", seq_name, 0, seq_len);
-                        (seq_name.to_string(), (0, seq_len), name)
-                    };
-                    validate_sequence_range(
-                        &target_name,
-                        target_range.0,
-                        target_range.1,
-                        impg.seq_index(),
-                    )?;
-                    validate_region_size(
-                        target_range.0,
-                        target_range.1,
-                        "gfa",
-                        query.effective_merge_distance(),
-                        force_large_region,
-                    )?;
-                    targets.push((target_name, target_range, name));
-                }
-
-                if let Some(target_bed) = &query.target_bed {
-                    let bed_targets = partition::parse_bed_file(target_bed)?;
-                    for (target_name, target_range, name) in bed_targets {
-                        validate_sequence_range(
-                            &target_name,
-                            target_range.0,
-                            target_range.1,
-                            impg.seq_index(),
-                        )?;
-                        validate_region_size(
-                            target_range.0,
-                            target_range.1,
-                            "gfa",
-                            query.effective_merge_distance(),
-                            force_large_region,
-                        )?;
-                        targets.push((target_name, target_range, name));
-                    }
-                }
-
-                targets
-            };
-            // Note: Already validated that either target_range or target_bed is present
-
-            info!("Parsed {} target ranges from BED file", target_ranges.len());
-
-            // Query all regions serially (already parallelized internally)
-            let mut all_query_data = Vec::new();
-            for (target_name, target_range, _name) in target_ranges.into_iter() {
-                let mut results = perform_query(
-                    &impg,
-                    &target_name,
-                    target_range,
-                    false, // Don't need CIGAR for similarity
-                    query.min_result_identity,
-                    query.min_output_length,
-                    query.transitive,
-                    query.transitive_opts.transitive_dfs,
-                    &query.transitive_opts,
-                    Some(&sequence_index),
-                    query.approximate,
-                    subset_filter.as_ref(),
-                    true, // Similarity compares homologs of the region in its orientation
-                )?;
-
-                let region_label = format!("{}:{}-{}", target_name, target_range.0, target_range.1);
-
-                // Merge intervals if needed
-                merge_query_adjusted_intervals(
-                    &mut results,
-                    query.effective_merge_distance(),
-                    query.merge_strands_for_output("similarity"),
-                );
-
-                // Extract query intervals
-                let query_intervals: Vec<Interval<u32>> = results
-                    .iter()
-                    .map(|(query_interval, _, _)| *query_interval)
-                    .collect();
-
-                all_query_data.push((query_intervals, region_label));
-            }
-
-            // Process all regions in parallel
-            similarity::compute_and_output_similarities(
-                &impg,
-                all_query_data,
-                &sequence_index,
-                similarity_engine,
+            let output = SimilarityOutput {
+                engine: similarity_engine,
                 distances,
                 all,
                 delim,
                 delim_pos,
                 pca,
                 pca_components,
-                &pca_measure,
+                pca_measure,
                 polarize_n_prev,
-                polarize_guide_samples.as_deref(),
-            )?;
+                polarize_guide_samples,
+            };
+            if let Some(syng_prefix) = resolve_syng_prefix(&alignment) {
+                // The homologs of `impg query` on the SYNG index (one-hop,
+                // or its transitive query with -x)
+                if query.approximate {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--approximate needs tracepoint alignments (.1aln or .tpa), not a SYNG index",
+                    ));
+                }
+                let (wrapper, params) = syng.load_one_hop(&syng_prefix, &sequence_index)?;
+                let index = impg::syng_one_hop::SyngOneHopIndex::new(
+                    &wrapper,
+                    params,
+                    query.effective_merge_distance(),
+                );
+                run_similarity_command(
+                    &index,
+                    &query,
+                    force_large_region,
+                    &sequence_index,
+                    subset_filter.as_ref(),
+                    output,
+                )?;
+            } else {
+                // Initialize impg after validation but before target range validation (which needs seq_index)
+                let impg = initialize_index(
+                    &common,
+                    &alignment,
+                    alignment_files.as_slice(),
+                    sequence_files_for_impg,
+                )?;
+                run_similarity_command(
+                    &impg,
+                    &query,
+                    force_large_region,
+                    &sequence_index,
+                    subset_filter.as_ref(),
+                    output,
+                )?;
+            }
         }
         Args::Genotype { command } => match command {
             GenotypeCommand::Cos {
@@ -11591,6 +11519,153 @@ fn render_graph_image(
 }
 
 /// Load/generate index based on common and alignment options
+/// Output settings of `impg similarity`.
+struct SimilarityOutput {
+    engine: similarity::SimilarityEngine,
+    distances: bool,
+    all: bool,
+    delim: Option<char>,
+    delim_pos: u16,
+    pca: bool,
+    pca_components: usize,
+    pca_measure: String,
+    polarize_n_prev: usize,
+    polarize_guide_samples: Option<Vec<String>>,
+}
+
+/// Query the regions of `query` on `impg` and write the similarities (or
+/// the PCA) of `impg similarity`.
+fn run_similarity_command(
+    impg: &impl ImpgIndex,
+    query: &QueryOpts,
+    force_large_region: bool,
+    sequence_index: &UnifiedSequenceIndex,
+    subset_filter: Option<&SubsetFilter>,
+    output: SimilarityOutput,
+) -> io::Result<()> {
+    // Validate target_range and target_bed before any expensive operations
+    let target_ranges = {
+        let mut targets = Vec::new();
+
+        if let Some(target_range_str) = &query.target_range {
+            let (target_name, target_range, name) = if target_range_str.contains(':') {
+                partition::parse_target_range(target_range_str)?
+            } else {
+                // No interval specified: use the whole sequence [0, len)
+                let seq_name = target_range_str;
+                let seq_id = impg.seq_index().get_id(seq_name).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("Sequence '{seq_name}' not found in index"),
+                    )
+                })?;
+                let seq_len = impg.seq_index().get_len_from_id(seq_id).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Could not get length for sequence '{seq_name}'"),
+                    )
+                })? as i32;
+                let name = format!("{}:{}-{}", seq_name, 0, seq_len);
+                (seq_name.to_string(), (0, seq_len), name)
+            };
+            validate_sequence_range(
+                &target_name,
+                target_range.0,
+                target_range.1,
+                impg.seq_index(),
+            )?;
+            validate_region_size(
+                target_range.0,
+                target_range.1,
+                "gfa",
+                query.effective_merge_distance(),
+                force_large_region,
+            )?;
+            targets.push((target_name, target_range, name));
+        }
+
+        if let Some(target_bed) = &query.target_bed {
+            let bed_targets = partition::parse_bed_file(target_bed)?;
+            for (target_name, target_range, name) in bed_targets {
+                validate_sequence_range(
+                    &target_name,
+                    target_range.0,
+                    target_range.1,
+                    impg.seq_index(),
+                )?;
+                validate_region_size(
+                    target_range.0,
+                    target_range.1,
+                    "gfa",
+                    query.effective_merge_distance(),
+                    force_large_region,
+                )?;
+                targets.push((target_name, target_range, name));
+            }
+        }
+
+        targets
+    };
+    // Note: Already validated that either target_range or target_bed is present
+
+    info!("Parsed {} target ranges from BED file", target_ranges.len());
+
+    // Query all regions serially (already parallelized internally)
+    let mut all_query_data = Vec::new();
+    for (target_name, target_range, _name) in target_ranges.into_iter() {
+        let mut results = perform_query(
+            impg,
+            &target_name,
+            target_range,
+            false, // Don't need CIGAR for similarity
+            query.min_result_identity,
+            query.min_output_length,
+            query.transitive,
+            query.transitive_opts.transitive_dfs,
+            &query.transitive_opts,
+            Some(sequence_index),
+            query.approximate,
+            subset_filter,
+            true, // Similarity compares homologs of the region in its orientation
+        )?;
+
+        let region_label = format!("{}:{}-{}", target_name, target_range.0, target_range.1);
+
+        // Merge intervals if needed
+        merge_query_adjusted_intervals(
+            &mut results,
+            query.effective_merge_distance(),
+            query.merge_strands_for_output("similarity"),
+        );
+
+        // Extract query intervals
+        let query_intervals: Vec<Interval<u32>> = results
+            .iter()
+            .map(|(query_interval, _, _)| *query_interval)
+            .collect();
+
+        all_query_data.push((query_intervals, region_label));
+    }
+
+    // Process all regions in parallel
+    similarity::compute_and_output_similarities(
+        impg,
+        all_query_data,
+        sequence_index,
+        output.engine,
+        output.distances,
+        output.all,
+        output.delim,
+        output.delim_pos,
+        output.pca,
+        output.pca_components,
+        &output.pca_measure,
+        output.polarize_n_prev,
+        output.polarize_guide_samples.as_deref(),
+    )?;
+    Ok(())
+}
+
 /// Depth of the regions (with `-r`/`-b`) or of the whole pangenome on `impg`.
 fn run_depth_command(
     impg: &impl ImpgIndex,
