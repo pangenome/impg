@@ -2542,7 +2542,7 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 [[package]]
 name = "ragc-common"
 version = "0.1.1"
-source = "git+https://github.com/AndreaGuarracino/ragc?rev=6917399e8be9dad8325d4dcc0af79c89a0baa33b#6917399e8be9dad8325d4dcc0af79c89a0baa33b"
+source = "git+https://github.com/AndreaGuarracino/ragc?rev=35284864e425678613f815c8a2edda9f5f06406b#35284864e425678613f815c8a2edda9f5f06406b"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2557,7 +2557,7 @@ dependencies = [
 [[package]]
 name = "ragc-core"
 version = "0.1.1"
-source = "git+https://github.com/AndreaGuarracino/ragc?rev=6917399e8be9dad8325d4dcc0af79c89a0baa33b#6917399e8be9dad8325d4dcc0af79c89a0baa33b"
+source = "git+https://github.com/AndreaGuarracino/ragc?rev=35284864e425678613f815c8a2edda9f5f06406b#35284864e425678613f815c8a2edda9f5f06406b"
 dependencies = [
  "ahash",
  "anyhow",
