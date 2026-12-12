@@ -11820,7 +11820,7 @@ fn initialize_index(
         }
     };
 
-    if use_per_file {
+    let impg = if use_per_file {
         load_or_build_per_file_index(
             alignment_files,
             common.threads,
@@ -11828,18 +11828,64 @@ fn initialize_index(
             seq_files_opt,
             alignment.alignment_list.as_deref(),
             !alignment.unidirectional,
-        )
+        )?
     } else {
-        let impg = load_or_build_single_index(
+        ImpgWrapper::from_single(load_or_build_single_index(
             alignment_files,
             common.threads,
             alignment.index.as_deref(),
             seq_files_opt,
             alignment.force_reindex,
             !alignment.unidirectional,
-        )?;
-        Ok(ImpgWrapper::from_single(impg))
+        )?)
+    };
+    check_tracepoint_sequences(&impg, alignment_files, &sequence_files)?;
+    Ok(impg)
+}
+
+/// Refuse sequence files that lack sequences of tracepoint alignments (.1aln/.tpa). Rebuilding a
+/// CIGAR from tracepoints fetches both sequences of every record a query touches, so a missing
+/// sequence would otherwise stop the run in the middle of a query.
+fn check_tracepoint_sequences(
+    impg: &ImpgWrapper,
+    alignment_files: &[String],
+    sequence_files: &[String],
+) -> io::Result<()> {
+    if sequence_files.is_empty()
+        || !alignment_files.iter().any(|f| f.ends_with(".1aln") || f.ends_with(".tpa"))
+    {
+        return Ok(());
     }
+    let index = UnifiedSequenceIndex::from_files(sequence_files)?;
+    let mut missing = Vec::new();
+    for name in impg.seq_index().name_to_id.keys() {
+        match index.get_sequence_length(name) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(name.as_str()),
+            Err(e) => return Err(e),
+        }
+    }
+    missing.sort_unstable();
+    info!(
+        "Checked the {} sequences of the tracepoint alignments against {} sequence file(s): {} missing",
+        impg.seq_index().len(),
+        sequence_files.len(),
+        missing.len()
+    );
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{} of the {} sequences of the tracepoint alignments are not in the sequence files ({}): {}{}. Tracepoint alignments need every sequence they align, to rebuild CIGARs",
+            missing.len(),
+            impg.seq_index().len(),
+            sequence_files.join(", "),
+            missing[..missing.len().min(5)].join(", "),
+            if missing.len() > 5 { ", ..." } else { "" }
+        ),
+    ))
 }
 
 /// Initialize MultiImpg from per-file indices
