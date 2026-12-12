@@ -957,15 +957,14 @@ fn merge_intervals(mut intervals: Vec<SampleInterval>, merge_distance: i32) -> V
 }
 
 /// Two intervals of the same sequence merge when they overlap, or when the gap
-/// between them is at most `merge_distance`, on the query or the target axis.
+/// between them is at most `merge_distance`, on the query (homolog) axis.
+/// Overlap on the target axis alone does not merge: paralogs far apart on the
+/// homolog would otherwise join the ortholog and count as one spanning copy.
 /// A negative `merge_distance` disables merging.
 fn should_merge(a: &SampleInterval, b: &SampleInterval, merge_distance: i32) -> bool {
-    if merge_distance < 0 {
-        return false;
-    }
-    let distance = i64::from(merge_distance);
-    interval_gap(a.query_start, a.query_end, b.query_start, b.query_end) <= distance
-        || interval_gap(a.target_start, a.target_end, b.target_start, b.target_end) <= distance
+    merge_distance >= 0
+        && interval_gap(a.query_start, a.query_end, b.query_start, b.query_end)
+            <= i64::from(merge_distance)
 }
 
 /// Gap in bp between `[a0, a1)` and `[b0, b1)`: 0 when they overlap or touch.
@@ -1134,6 +1133,13 @@ mod tests {
         assert!(!merges((i32::MIN + 20_000, 0), (i32::MAX - 20_000, i32::MAX - 10_001), 100));
         // A negative merge distance disables merging, even for overlaps
         assert!(!merges((0, 10_000), (5_000, 15_000), -1));
+        // Overlap on the target axis alone does not merge (a paralog 1 Mb away)
+        let paralog = SampleInterval {
+            query_start: 1_000_000,
+            query_end: 1_010_000,
+            ..interval(0, 10_000)
+        };
+        assert!(!should_merge(&interval(0, 10_000), &paralog, 100));
     }
 
     #[test]
