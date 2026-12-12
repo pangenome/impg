@@ -3352,6 +3352,32 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
         "phase-block infer on duplicated haplotype failed: {}",
         String::from_utf8_lossy(&infer_blocks.stderr)
     );
+    // Block 600-1200 lies entirely inside the copy that sampleDouble carries
+    // twice: every syncmer of the block lies at two places of sampleDouble,
+    // so which copy is the allele is ambiguous and none anchors a candidate.
+    // sampleSingle's nodes all occur on sampleDouble outside the candidates,
+    // so the shared-node mask leaves no feature and the block has no call.
+    let blocks_stdout = String::from_utf8_lossy(&infer_blocks.stdout);
+    let block1: Vec<&str> = blocks_stdout
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| line.split('\t').nth(1) == Some("0#block1"))
+        .collect();
+    assert!(
+        block1.len() == 1
+            && block1[0]
+                .ends_with("NO_CALL:sample pack has zero coverage over candidate graph features"),
+        "a block inside the duplicated unit should have no call:\n{}",
+        blocks_stdout
+    );
+    assert!(
+        blocks_stdout.lines().any(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            f.len() > 9 && f[1] == "0#block2" && f[9] == "sampleDouble#0#chr1"
+        }),
+        "blocks reaching unique flanks should keep the duplicated haplotype candidate:\n{}",
+        blocks_stdout
+    );
     let mosaic = std::fs::read_to_string(&mosaic_path).unwrap();
     let rows: Vec<Vec<&str>> = mosaic
         .lines()
@@ -3359,18 +3385,13 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
         .map(|line| line.split('\t').collect())
         .collect();
     assert!(
-        rows.len() >= 3,
-        "phase-block CNV mosaic should emit multiple phased blocks:\n{}",
-        mosaic
-    );
-    assert!(
-        rows.iter().any(|row| row[5] == "sampleDouble#0#chr1"),
-        "phase-block CNV mosaic should retain the duplicated haplotype candidate:\n{}",
+        rows.iter().map(|row| row[1]).collect::<Vec<_>>() == ["0#block0", "0#block2"],
+        "phase-block CNV mosaic should emit the two blocks that reach unique flanks:\n{}",
         mosaic
     );
     assert!(
         rows.iter()
-            .skip(2)
+            .skip(1)
             .any(|row| row[16].parse::<f64>().unwrap() > 0.0),
         "repeated-node read walks should still contribute nonzero transition reward:\n{}",
         mosaic
