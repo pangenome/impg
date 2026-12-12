@@ -11883,7 +11883,7 @@ fn check_tracepoint_sequences(
             impg.seq_index().len(),
             sequence_files.join(", "),
             missing[..missing.len().min(5)].join(", "),
-            if missing.len() > 5 { ", ..." } else { "" }
+            if missing.len() > 5 { format!(" and {} more", missing.len() - 5) } else { String::new() }
         ),
     ))
 }
