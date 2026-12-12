@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
+use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use sweepga::pansn::PanSnLevel;
 
 /// Blacklist data structure: sequence name -> interval tree of blacklisted ranges
@@ -302,15 +303,6 @@ fn refine_single_range(
             &cigar_cache,
         )
     };
-    let reduce_candidates =
-        |candidates: Vec<io::Result<CandidateResult>>| -> io::Result<Option<CandidateResult>> {
-            let mut best = None;
-            for candidate in candidates {
-                best = update_best_candidate(best, candidate?);
-            }
-            Ok(best)
-        };
-
     // Helper to check if candidate has reached maximum support
     let check_max = |candidate: &Option<CandidateResult>| -> bool {
         if let (Some(max), Some(c)) = (max_entities, candidate.as_ref()) {
@@ -320,18 +312,12 @@ fn refine_single_range(
         }
     };
 
-    let mut best_candidate: Option<CandidateResult> = None;
-
     // Evaluate baseline (0,0) first
-    let baseline_candidate = evaluate(0, 0)?;
-    let original_support_count = baseline_candidate
+    let mut best_candidate = evaluate(0, 0)?;
+    let original_support_count = best_candidate
         .as_ref()
         .map(|c| c.support_count)
         .unwrap_or(0);
-
-    if let Some(candidate) = baseline_candidate {
-        best_candidate = Some(candidate);
-    }
 
     // If baseline already at max, skip all exploration
     if check_max(&best_candidate) {
@@ -344,83 +330,44 @@ fn refine_single_range(
             orig_end
         );
     } else {
-        // Search for minimal left extension, excluding 0 (already evaluated as baseline)
-        if let Some(candidate) = reduce_candidates(
-            flanks
-                .par_iter()
-                .filter(|&&left| left > 0)
-                .filter_map(|&left| match evaluate(left, 0) {
-                    Ok(Some(candidate)) => Some(Ok(candidate)),
-                    Ok(None) => None,
-                    Err(err) => Some(Err(err)),
-                })
-                .collect(),
-        )? {
-            best_candidate = update_best_candidate(best_candidate, candidate);
-        }
-
-        // Early exit if we've reached maximum support
-        if check_max(&best_candidate) {
-            debug!(
-            "Reached maximum support ({}/{}) after left extension, skipping further exploration for {}:{}-{}",
-            best_candidate.as_ref().unwrap().support_count,
-            max_entities.unwrap(),
+        // Search both edges jointly: every (left, right) pair of the flank grid,
+        // clipped to the sequence ends, ordered as compare_candidates breaks ties.
+        let mut pairs: Vec<(i32, i32)> = flanks
+            .iter()
+            .flat_map(|&l| flanks.iter().map(move |&r| (l, r)))
+            .map(|(l, r)| (l.min(orig_start), r.min(seq_len - orig_end)))
+            .filter(|&pair| pair != (0, 0))
+            .collect();
+        pairs.sort_unstable_by_key(|&(l, r)| (i64::from(l) + i64::from(r), l));
+        pairs.dedup();
+        // Once a pair reaches maximum support, pairs with a larger total extension cannot win.
+        let max_total = AtomicI64::new(i64::MAX);
+        let candidates: Vec<io::Result<CandidateResult>> = pairs
+            .par_iter()
+            .filter_map(|&(l, r)| {
+                let total = i64::from(l) + i64::from(r);
+                if total > max_total.load(AtomicOrdering::Relaxed) {
+                    return None;
+                }
+                let candidate = evaluate(l, r).transpose()?;
+                if let (Ok(c), Some(max)) = (&candidate, max_entities) {
+                    if c.support_count >= max {
+                        max_total.fetch_min(total, AtomicOrdering::Relaxed);
+                    }
+                }
+                Some(candidate)
+            })
+            .collect();
+        debug!(
+            "Evaluated {} of {} flank pairs for region {}:{}-{}",
+            candidates.len(),
+            pairs.len(),
             chrom,
             orig_start,
             orig_end
         );
-        } else {
-            let left_fixed = best_candidate
-                .as_ref()
-                .map(|c| c.left_extension)
-                .unwrap_or(0);
-
-            // Next, keep the chosen left flank fixed and look for the best right expansion.
-            if let Some(candidate) = reduce_candidates(
-                flanks
-                    .par_iter()
-                    .filter(|&&right| right != 0)
-                    .filter_map(|&right| match evaluate(left_fixed, right) {
-                        Ok(Some(candidate)) => Some(Ok(candidate)),
-                        Ok(None) => None,
-                        Err(err) => Some(Err(err)),
-                    })
-                    .collect(),
-            )? {
-                best_candidate = update_best_candidate(best_candidate, candidate);
-            }
-
-            // Early exit if we've reached maximum support
-            if check_max(&best_candidate) {
-                debug!(
-                "Reached maximum support ({}/{}) after right extension, skipping re-optimization for {}:{}-{}",
-                best_candidate.as_ref().unwrap().support_count,
-                max_entities.unwrap(),
-                chrom,
-                orig_start,
-                orig_end
-            );
-            } else {
-                let right_fixed = best_candidate
-                    .as_ref()
-                    .map(|c| c.right_extension)
-                    .unwrap_or(0);
-
-                // Finally, re-optimise the left flank while holding the right flank steady to capture asymmetric trade-offs.
-                if let Some(candidate) = reduce_candidates(
-                    flanks
-                        .par_iter()
-                        .filter(|&&left| left != left_fixed)
-                        .filter_map(|&left| match evaluate(left, right_fixed) {
-                            Ok(Some(candidate)) => Some(Ok(candidate)),
-                            Ok(None) => None,
-                            Err(err) => Some(Err(err)),
-                        })
-                        .collect(),
-                )? {
-                    best_candidate = update_best_candidate(best_candidate, candidate);
-                }
-            }
+        for candidate in candidates {
+            best_candidate = update_best_candidate(best_candidate, candidate?);
         }
     }
 
@@ -660,16 +607,7 @@ fn compare_candidates(a: &CandidateResult, b: &CandidateResult) -> Ordering {
             let b_total = b.left_extension + b.right_extension;
             b_total.cmp(&a_total)
         })
-        .then_with(|| {
-            let a_max = a.left_extension.max(a.right_extension);
-            let b_max = b.left_extension.max(b.right_extension);
-            b_max.cmp(&a_max)
-        })
-        .then_with(|| {
-            let a_len = a.end - a.start;
-            let b_len = b.end - b.start;
-            b_len.cmp(&a_len)
-        })
+        .then_with(|| b.left_extension.cmp(&a.left_extension))
 }
 
 struct SupportStats {
