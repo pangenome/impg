@@ -644,7 +644,7 @@ doesn't meet your need.
 
 # Alignment filtering (sweepga, seqwish + pggb only)
 --no-filter                   # skip post-alignment filtering
---num-mappings many:many      # plane-sweep cardinality
+--num-mappings auto           # plane-sweep cardinality: 1:1 with fastga, many:many with wfmash
 --scaffold-jump 50000         # scaffold chaining gap (0 = off)
 --scaffold-mass 10000         # min scaffold chain length
 --overlap 0.95
@@ -655,6 +655,8 @@ doesn't meet your need.
 --sparsify none               # default; pair selection (subsets need wfmash)
 --map-pct-identity 90         # wfmash -p value
 --fastga-frequency / --fastga-frequency-multiplier   # fastga-only
+--fastga-global-seeds         # fastga: seeds over all haplotypes (no -H); default is
+                              # seeds per haplotype (-H) at --fastga-frequency 2
 
 # Temp files (can be large)
 --temp-dir /scratch/tmp       # explicit path
@@ -663,6 +665,15 @@ doesn't meet your need.
 
 Combining `--aligner wfmash` with `--fastga-frequency`, or `--aligner fastga`
 with a `wfmash:` density, is rejected at parse time.
+
+FastGA counts seed frequency per target haplotype by default (FastGA `-H`,
+`--fastga-frequency 2`) and keeps `--num-mappings 1:1`: with seeds counted over
+all haplotypes, a k-mer present once in every haplotype reaches the cutoff, and
+a distant species loses most of its alignments (on 7 S. cerevisiae, 2 S.
+paradoxus and 3 S. kudriavzevii haplotypes, S. kudriavzevii covers 1.2-1.4 Mb
+of the 12.2 Mb of S288C instead of 10.1 Mb). 1:1 drops the repeat copies on
+other chromosomes that per-haplotype seeds also align. The previous default is
+`--fastga-global-seeds --num-mappings many:many`.
 
 `impg align`, `impg graph` and `-o gfa` resolve these settings in one place, so
 with the same settings they keep the same alignments. wfmash `-n` (mappings
