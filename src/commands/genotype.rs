@@ -1,5 +1,5 @@
 use clap::ValueEnum;
-use log::info;
+use log::{info, warn};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -759,7 +759,6 @@ fn rank_candidates_with<C: CosigtCandidate>(
     candidates: &mut Vec<C>,
     candidate_top_k: usize,
     top_n: usize,
-    empty_error: &str,
     feature_universe_fn: impl Fn(&[C]) -> Vec<u32>,
     sample_norm_sq_fn: impl Fn(&[u32]) -> f64,
     single_cosine_fn: impl Fn(&[(u32, C::Weight)], f64) -> io::Result<f64>,
@@ -788,8 +787,9 @@ fn rank_candidates_with<C: CosigtCandidate>(
 
     let selected_features = feature_universe_fn(candidates);
     let sample_norm_sq = sample_norm_sq_fn(&selected_features);
+    // Zero sample coverage over the candidates: no results, written as a no-call.
     if sample_norm_sq == 0.0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, empty_error));
+        return Ok((Vec::new(), selected_features));
     }
 
     let candidate_features: Vec<&[(u32, C::Weight)]> = candidates
@@ -814,7 +814,6 @@ fn rank_cosigt(
         candidates,
         candidate_top_k,
         usize::MAX,
-        "sample pack has zero coverage over candidate graph features",
         |cands| genotyping::feature_universe(cands.iter().map(CosigtCandidate::scoring_features)),
         |features| genotyping::sample_norm_sq_for_features(sample_counts, features),
         |features, norm_sq| genotyping::cosine_for_feature_counts(features, sample_counts, norm_sq),
@@ -889,6 +888,12 @@ fn write_cosigt_result_rows<W: Write, C: CosigtCandidate>(
     results: &[CosigtResult],
     include_indices: bool,
 ) -> io::Result<()> {
+    if results.is_empty() {
+        let indices = if include_indices { ".\t" } else { "" };
+        writeln!(out, "#no_call\tzero coverage")?;
+        let method = ScoringMethod::Cos.as_str();
+        writeln!(out, "1\t{method}\t{ploidy}\tNA\tNA\tNA\t0.000000\tNA\t{indices}.\t.\t.\t.")?;
+    }
     for (rank, genotype_result) in results.iter().enumerate() {
         let (haplotypes, regions, anchors, spans) =
             format_combination_columns_impl(candidates, &genotype_result.combination);
@@ -1253,6 +1258,9 @@ pub fn run_syng_cosigt<W: Write>(out: &mut W, config: &SyngCosigtConfig<'_>) -> 
         keep_shared_nodes: config.keep_shared_nodes,
     };
     let result = compute_syng_cosigt(&syng_index, &coverage, &query)?;
+    if result.results.is_empty() {
+        warn!("{}: sample {} has zero coverage over the candidate features, NO_CALL", result.region_name, config.pack_path);
+    }
     write_syng_cosigt_output(out, &result)?;
     if let Some(path) = config.emit_report_path {
         let mut report = BufWriter::new(File::create(path)?);
@@ -2124,7 +2132,6 @@ fn rank_graph_cosigt(
         candidates,
         candidate_top_k,
         top_n,
-        "sample graph pack has zero coverage over candidate graph features",
         |cands| genotyping::feature_universe_f64(cands.iter().map(CosigtCandidate::scoring_features)),
         |features| genotyping::sample_norm_sq_for_weight_features(sample_weights, features),
         |features, norm_sq| {
@@ -2305,6 +2312,9 @@ fn validate_graph_pack_compatibility(
 
 pub fn run_graph_cosigt<W: Write>(out: &mut W, config: &GraphCosigtConfig<'_>) -> io::Result<()> {
     let output = compute_graph_cosigt(config)?;
+    if output.results.is_empty() {
+        warn!("{}: sample {} has zero coverage over the candidate features, NO_CALL", output.region_name, config.pack_path);
+    }
     write_graph_cosigt_output(out, &output)?;
     if let Some(path) = config.emit_report_path {
         let mut report = BufWriter::new(File::create(path)?);
@@ -3219,6 +3229,20 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             .collect();
         assert_eq!(best_haps, vec!["h1", "h2"]);
         assert!((best.similarity - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_coverage_sample_is_a_no_call_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = write_pack(dir.path(), &[(1, 0), (2, 0), (3, 0), (4, 0)], true);
+        let config = graph_config(TWO_HAP_GFA, pack.to_str().unwrap(), GraphContributionModel::Raw);
+        let mut out = Vec::new();
+        run_graph_cosigt(&mut out, &config).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let rows: Vec<&str> = text.lines().filter(|l| !l.starts_with('#') || l.starts_with("#no_call")).collect();
+        let ploidy = config.ploidy;
+        let expected = format!("#no_call\tzero coverage\n1\tcos\t{ploidy}\tNA\tNA\tNA\t0.000000\tNA\t.\t.\t.\t.");
+        assert_eq!(rows.join("\n"), expected, "{text}");
     }
 
     #[test]

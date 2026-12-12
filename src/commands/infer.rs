@@ -1,5 +1,5 @@
 use clap::ValueEnum;
-use log::info;
+use log::{info, warn};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -486,6 +486,14 @@ fn compute_local_call_sets(
                 .map_or(0, |d| d.merge_distance.max(0) as u64),
         };
         match genotype::compute_syng_cosigt(syng_index, coverage, &query) {
+            Ok(output) if output.results.is_empty() => {
+                warn!("{}: sample {} has zero coverage over the candidate features, NO_CALL", output.region_name, config.pack_path);
+                call_sets.push(LocalCallSet {
+                    target: target.clone(),
+                    output: None,
+                    error: Some("sample pack has zero coverage over candidate graph features".into()),
+                })
+            }
             Ok(output) => call_sets.push(LocalCallSet {
                 target: target.clone(),
                 output: Some(output),
@@ -1636,13 +1644,10 @@ pub fn run_syng_pack_infer<W: Write>(out: &mut W, config: &InferConfig<'_>) -> i
         } else {
             None
         };
-        let mosaic =
-            stitch_mosaic(&call_sets, config, read_evidence.as_ref())?.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "no PASS local calls available to stitch into a mosaic",
-                )
-            })?;
+        let mosaic = stitch_mosaic(&call_sets, config, read_evidence.as_ref())?.unwrap_or_else(|| {
+            warn!("No PASS local call among {} target(s): the mosaic is empty", call_sets.len());
+            MosaicPath { score: 0.0, steps: Vec::new() }
+        });
         if let Some(path) = config.emit_mosaic {
             write_mosaic_tsv(path, &mosaic, &call_sets)?;
         }
