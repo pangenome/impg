@@ -354,6 +354,48 @@ fn test_syng_query_reports_the_query_range() {
 }
 
 #[test]
+fn test_syng_refine_extends_to_the_haplotype_that_spans_both_edges() {
+    let _guard = lock_syng();
+    let bin = impg_binary().unwrap();
+    use std::io::Write;
+
+    // sampleB = sampleA with a SNP every 499 bp; sampleC = sampleA with
+    // 2000..3000 replaced, so it has no syncmer anchor near 2500.
+    let dir = std::env::temp_dir().join("impg_test_syng_refine");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fasta, prefix) = (dir.join("panel.fa"), dir.join("panel.syng"));
+    let a = numeric_to_ascii(&make_sequence_numeric(6000, 11));
+    let b = mutate_ascii_every(&a, 250, 499);
+    let mut c = a.clone();
+    c[2000..3000].copy_from_slice(&numeric_to_ascii(&make_sequence_numeric(1000, 99)));
+    let mut f = std::fs::File::create(&fasta).unwrap();
+    for (name, seq) in [("sampleA", &a), ("sampleB", &b), ("sampleC", &c)] {
+        writeln!(f, ">{name}#0#chr1\n{}", String::from_utf8_lossy(seq)).unwrap();
+    }
+    drop(f);
+    let (fa, pre) = (fasta.to_str().unwrap(), prefix.to_str().unwrap());
+    let build = Command::new(&bin).args(["syng", "--fasta", fa, "-o", pre]).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+
+    // The left edge 2500 is 500 bp inside sampleC's replaced block, beyond
+    // the 300 bp edge realignment: only sampleB spans the region, and
+    // sampleC spans it once the left edge moves to 1500.
+    let run = Command::new(&bin)
+        .args(["refine", "-a", pre, "--sequence-files", fa, "-r", "sampleA#0#chr1:2500-4500"])
+        .args(["-d", "0", "--pansn-mode", "haplotype", "--syng-extend-budget", "300"])
+        .args(["--max-extension", "1500", "--extension-step", "500"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let out = String::from_utf8(run.stdout).unwrap();
+    let row: Vec<&str> = out.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(row[1..3], ["1500", "4500"], "{out}");
+    assert_eq!(row[4..8], ["1", "2", "1000", "0"], "{out}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn test_syng_render_bundle_preserves_source_namespace() {
     let _guard = lock_syng();
     let Some(bin) = impg_binary() else {

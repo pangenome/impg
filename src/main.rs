@@ -4308,6 +4308,122 @@ impl QueryOpts {
     }
 }
 
+/// Options of the syng query on a SYNG index (`query`, `refine`)
+#[derive(Parser, Debug, Clone)]
+struct SyngQueryOpts {
+    /// Boundary padding in bp for syng queries (default: 120 = 2× syncmer length)
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = 120)]
+    syng_padding: u64,
+
+    /// Source-side window extension (bp) for syncmer lookup. Widens the
+    /// query interval during syncmer discovery only; boundaries remain
+    /// clipped by BiWFA refinement. Helps when the query lands just past
+    /// the end of a conserved syncmer block (default: 0)
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = 0)]
+    syng_extension: u64,
+
+    /// Boundary-extension budget (bp) per cluster in syng queries.
+    /// `refine_homolog_by_alignment` expands the anchor-supported
+    /// sub-query and the refinement target window outward by this
+    /// amount on each side before BiWFA. Target extension clips to
+    /// neighbor-cluster bounds on the same `(genome, strand)`;
+    /// source extension clips to the user's query region and to
+    /// half the clipped target span (keeps BiWFA's two inputs
+    /// similarly-sized, avoiding the O(s²) pathology of a wide
+    /// query forced into a narrow target). The default 1 kb
+    /// recovers most indel-bounded block boundaries (typical
+    /// intra-homology indels are &lt; 500 bp) while staying
+    /// tractable on repeat-dense queries with tens of thousands
+    /// of clusters. Raise for sparser pangenomes with longer
+    /// conserved blocks.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = 1_000)]
+    syng_extend_budget: u64,
+
+    /// Maximum gap (bp), on the query and on the target, between
+    /// syncmer blocks joined into one syng chain. Without this cap
+    /// the gap grows with the query length, so on long queries
+    /// dispersed repeat copies (Ty elements, subtelomeric Y'
+    /// elements) hundreds of kb apart join into one chain that
+    /// spans all the sequence between them. Raise it above the
+    /// largest insertion or deletion expected between the query and
+    /// its homologs to keep large CNV/SV alleles, such as C4 copy
+    /// number variants, in one chain. Must be at least 1. Ignored with
+    /// --syng-raw: only boundary realignment applies it.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MAX_CHAIN_GAP_BP)]
+    syng_max_chain_gap: u64,
+
+    /// Maximum adaptive minimum anchor count for a syng scaffold chain
+    /// to be emitted. The effective threshold is estimated from query
+    /// span, syncmer density, and 95% identity, then capped by this
+    /// value. The default keeps short queries proportional while avoiding
+    /// dropout in large CNV/SV loci whose valid scaffold chains are local.
+    /// Set 0 to disable anchor-count filtering.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MIN_CHAIN_ANCHORS)]
+    syng_min_chain_anchors: usize,
+
+    /// Minimum chain query-extent as a fraction of the queried
+    /// range (0.0 to 1.0). Chains whose anchor span on the query
+    /// axis covers less than `fraction × query_range_len` are
+    /// dropped. Default 0.0 leaves short-hit suppression to the
+    /// SweepGA scaffold filter, which is safer for large CNV and
+    /// multi-bubble loci. Raise for strict locus-scale projection.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = 0.0)]
+    syng_min_chain_fraction: f64,
+
+    /// Drop this fraction of the query syncmer seed nodes with the
+    /// highest GBWT occurrence counts before locating hits. Default
+    /// 0.0005 drops the top 0.05% most repetitive query-local
+    /// seeds, minimizer-style, without making frequency filtering
+    /// carry the query algorithm.
+    /// Set to 0 to disable.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = 0.0005)]
+    syng_seed_drop_top_fraction: f64,
+
+    /// Drop syncmer seed nodes occurring more than this many times
+    /// across both GBWT orientations before locating hits. Default
+    /// 0 disables the absolute cap; use this only when you want a
+    /// hard occurrence ceiling for a specific panel size.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = 0)]
+    syng_seed_max_occurrences: u32,
+
+    /// Consecutive syncmers per bounded exact GBWT walk seed. Default
+    /// 5 prevents isolated high-copy syncmers from seeding ranges, but
+    /// a seed then needs about 5 adjacent identical syncmers: on yeast
+    /// at 87% identity (S. paradoxus vs S. cerevisiae) 0.17% of seeds
+    /// hit. Set 3, or 1 with a shorter syncmer length, for divergent
+    /// homologs, at the cost of more off-target ranges.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = impg::syng::DEFAULT_WALK_SEED_ANCHORS)]
+    syng_seed_walk_anchors: usize,
+}
+
+impl SyngQueryOpts {
+    fn seed_filter(&self) -> io::Result<impg::syng::SyngSeedFilter> {
+        if !self.syng_seed_drop_top_fraction.is_finite()
+            || !(0.0..1.0).contains(&self.syng_seed_drop_top_fraction)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--syng-seed-drop-top-fraction must be finite and in [0, 1)",
+            ));
+        }
+        Ok(impg::syng::SyngSeedFilter {
+            max_occurrences: (self.syng_seed_max_occurrences > 0)
+                .then_some(self.syng_seed_max_occurrences),
+            drop_top_fraction: self.syng_seed_drop_top_fraction,
+            walk_anchors: self.syng_seed_walk_anchors.max(1),
+        })
+    }
+}
+
 /// Refinement-specific options
 #[derive(Parser, Debug)]
 #[command(next_help_heading = "Refinement options")]
@@ -5003,98 +5119,8 @@ GFA engine shorthand:
         #[clap(flatten)]
         alignment: AlignmentOpts,
 
-        /// Boundary padding in bp for syng queries (default: 120 = 2× syncmer length)
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = 120)]
-        syng_padding: u64,
-
-        /// Source-side window extension (bp) for syncmer lookup. Widens the
-        /// query interval during syncmer discovery only; boundaries remain
-        /// clipped by BiWFA refinement. Helps when the query lands just past
-        /// the end of a conserved syncmer block (default: 0)
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = 0)]
-        syng_extension: u64,
-
-        /// Boundary-extension budget (bp) per cluster in syng queries.
-        /// `refine_homolog_by_alignment` expands the anchor-supported
-        /// sub-query and the refinement target window outward by this
-        /// amount on each side before BiWFA. Target extension clips to
-        /// neighbor-cluster bounds on the same `(genome, strand)`;
-        /// source extension clips to the user's query region and to
-        /// half the clipped target span (keeps BiWFA's two inputs
-        /// similarly-sized, avoiding the O(s²) pathology of a wide
-        /// query forced into a narrow target). The default 1 kb
-        /// recovers most indel-bounded block boundaries (typical
-        /// intra-homology indels are &lt; 500 bp) while staying
-        /// tractable on repeat-dense queries with tens of thousands
-        /// of clusters. Raise for sparser pangenomes with longer
-        /// conserved blocks.
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = 1_000)]
-        syng_extend_budget: u64,
-
-        /// Maximum gap (bp), on the query and on the target, between
-        /// syncmer blocks joined into one syng chain. Without this cap
-        /// the gap grows with the query length, so on long queries
-        /// dispersed repeat copies (Ty elements, subtelomeric Y'
-        /// elements) hundreds of kb apart join into one chain that
-        /// spans all the sequence between them. Raise it above the
-        /// largest insertion or deletion expected between the query and
-        /// its homologs to keep large CNV/SV alleles, such as C4 copy
-        /// number variants, in one chain. Must be at least 1. Ignored with
-        /// --syng-raw: only boundary realignment applies it.
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MAX_CHAIN_GAP_BP)]
-        syng_max_chain_gap: u64,
-
-        /// Maximum adaptive minimum anchor count for a syng scaffold chain
-        /// to be emitted. The effective threshold is estimated from query
-        /// span, syncmer density, and 95% identity, then capped by this
-        /// value. The default keeps short queries proportional while avoiding
-        /// dropout in large CNV/SV loci whose valid scaffold chains are local.
-        /// Set 0 to disable anchor-count filtering.
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MIN_CHAIN_ANCHORS)]
-        syng_min_chain_anchors: usize,
-
-        /// Minimum chain query-extent as a fraction of the queried
-        /// range (0.0 to 1.0). Chains whose anchor span on the query
-        /// axis covers less than `fraction × query_range_len` are
-        /// dropped. Default 0.0 leaves short-hit suppression to the
-        /// SweepGA scaffold filter, which is safer for large CNV and
-        /// multi-bubble loci. Raise for strict locus-scale projection.
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = 0.0)]
-        syng_min_chain_fraction: f64,
-
-        /// Drop this fraction of the query syncmer seed nodes with the
-        /// highest GBWT occurrence counts before locating hits. Default
-        /// 0.0005 drops the top 0.05% most repetitive query-local
-        /// seeds, minimizer-style, without making frequency filtering
-        /// carry the query algorithm.
-        /// Set to 0 to disable.
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = 0.0005)]
-        syng_seed_drop_top_fraction: f64,
-
-        /// Drop syncmer seed nodes occurring more than this many times
-        /// across both GBWT orientations before locating hits. Default
-        /// 0 disables the absolute cap; use this only when you want a
-        /// hard occurrence ceiling for a specific panel size.
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = 0)]
-        syng_seed_max_occurrences: u32,
-
-        /// Consecutive syncmers per bounded exact GBWT walk seed. Default
-        /// 5 prevents isolated high-copy syncmers from seeding ranges, but
-        /// a seed then needs about 5 adjacent identical syncmers: on yeast
-        /// at 87% identity (S. paradoxus vs S. cerevisiae) 0.17% of seeds
-        /// hit. Set 3, or 1 with a shorter syncmer length, for divergent
-        /// homologs, at the cost of more off-target ranges.
-        #[arg(help_heading = "Syng input")]
-        #[clap(long, value_parser, default_value_t = impg::syng::DEFAULT_WALK_SEED_ANCHORS)]
-        syng_seed_walk_anchors: usize,
+        #[clap(flatten)]
+        syng: SyngQueryOpts,
 
         /// Debug-only: skip boundary realignment and emit raw syncmer-resolution
         /// intervals from syng's query_region. The default syng path runs
@@ -5145,6 +5171,9 @@ GFA engine shorthand:
         // --- Input ---
         #[clap(flatten)]
         alignment: AlignmentOpts,
+
+        #[clap(flatten)]
+        syng: SyngQueryOpts,
 
         // --- Refine-specific ---
         #[clap(flatten)]
@@ -6973,15 +7002,7 @@ fn run() -> io::Result<()> {
         Args::Query {
             common,
             alignment,
-            syng_padding,
-            syng_extension,
-            syng_extend_budget,
-            syng_max_chain_gap,
-            syng_min_chain_anchors,
-            syng_min_chain_fraction,
-            syng_seed_drop_top_fraction,
-            syng_seed_max_occurrences,
-            syng_seed_walk_anchors,
+            syng,
             syng_raw,
             query,
             output_format,
@@ -6995,14 +7016,16 @@ fn run() -> io::Result<()> {
             let mut engine_cli = engine_cli;
             let output_format = apply_gfa_output_engine_shorthand(output_format, &mut engine_cli)?;
             query.validate_merge_distance("query")?;
-            if !syng_seed_drop_top_fraction.is_finite()
-                || !(0.0..1.0).contains(&syng_seed_drop_top_fraction)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--syng-seed-drop-top-fraction must be finite and in [0, 1)",
-                ));
-            }
+            let syng_seed_filter = syng.seed_filter()?;
+            let SyngQueryOpts {
+                syng_padding,
+                syng_extension,
+                syng_extend_budget,
+                syng_max_chain_gap,
+                syng_min_chain_anchors,
+                syng_min_chain_fraction,
+                ..
+            } = syng;
 
             // Migration errors for removed format strings
             if output_format == "gfa-poa" {
@@ -7109,12 +7132,6 @@ fn run() -> io::Result<()> {
                 let seq_index_built = syng_index.build_seq_index();
                 // Wrap once; wrapper owns syng_index and seq_index for the rest of the path.
                 let wrapper = impg::SyngImpgWrapper::new(syng_index, seq_index_built, syng_padding);
-                let syng_seed_filter = impg::syng::SyngSeedFilter {
-                    max_occurrences: (syng_seed_max_occurrences > 0)
-                        .then_some(syng_seed_max_occurrences),
-                    drop_top_fraction: syng_seed_drop_top_fraction,
-                    walk_anchors: syng_seed_walk_anchors.max(1),
-                };
 
                 // Parse target ranges
                 let target_ranges: Vec<(String, (i32, i32), String)> =
@@ -8198,6 +8215,7 @@ fn run() -> io::Result<()> {
         }
         Args::Refine {
             alignment,
+            syng,
             refine,
             common,
         } => {
@@ -8205,178 +8223,99 @@ fn run() -> io::Result<()> {
             refine.validate()?;
             refine.query.validate_merge_distance("refine")?;
 
-            let alignment_files = resolve_alignment_files(&alignment)?;
-            let sequence_files = refine.sequence.resolve_sequence_files()?;
-
-            if refine.query.approximate {
-                // Approximate mode interpolates from the tracepoint boundaries
-                // and never reads a CIGAR, so it needs tracepoint input and no
-                // sequence files.
-                let non_tracepoint_files: Vec<&String> = alignment_files
-                    .iter()
-                    .filter(|f| !f.ends_with(".1aln") && !f.ends_with(".tpa"))
-                    .collect();
-                if !non_tracepoint_files.is_empty() {
+            if let Some(syng_prefix) = resolve_syng_prefix(&alignment) {
+                // The one-hop syng query of `impg query` gives each homolog
+                // with the span of the region it covers; options of the
+                // alignment backend have no meaning on it.
+                let unsupported: Vec<&str> = [
+                    (refine.query.approximate, "--approximate"),
+                    (refine.query.transitive, "-x/--transitive"),
+                    (
+                        refine.query.transitive_opts.transitive_dfs,
+                        "--transitive-dfs",
+                    ),
+                    (
+                        refine.query.min_result_identity.is_some(),
+                        "--min-result-identity",
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(set, name)| set.then_some(name))
+                .collect();
+                if !unsupported.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "--approximate mode only works with tracepoint alignment files (.1aln or .tpa), found {} incompatible files in refine.",
-                            non_tracepoint_files.len()
+                            "refine on a SYNG index does not support {}",
+                            unsupported.join(", ")
                         ),
                     ));
                 }
-            } else {
-                // Check if we have .1aln files and validate sequence files are provided
-                let has_onealn_files = alignment_files.iter().any(|f| f.ends_with(".1aln"));
-                if has_onealn_files && sequence_files.is_empty() {
-                    return Err(io::Error::new(
+                let seed_filter = syng.seed_filter()?;
+                let sequence_index = refine.sequence.build_sequence_index()?.ok_or_else(|| {
+                    io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "Sequence files (FASTA or AGC) are required for the 'refine' command with .1aln alignment files to convert tracepoints to CIGAR strings. Use --sequence-files or --sequence-list"
-                            .to_string(),
-                    ));
-                }
-            }
-
-            let impg = initialize_index(
-                &common,
-                &alignment,
-                alignment_files.as_slice(),
-                sequence_files,
-            )?;
-            let subset_filter = load_subset_filter_if_provided(&refine.query.subset_sequence_list)?;
-
-            let target_ranges = if let Some(target_range_str) = &refine.query.target_range {
-                let (target_name, target_range, name) =
-                    partition::parse_target_range(target_range_str)?;
-                validate_sequence_range(
-                    &target_name,
-                    target_range.0,
-                    target_range.1,
-                    impg.seq_index(),
+                        "Sequence files are required for refine on a SYNG index (boundary realignment of each homolog). Use --sequence-files or --sequence-list",
+                    )
+                })?;
+                info!("Loading syng index from prefix: {}", syng_prefix);
+                let syng_index = impg::syng::SyngIndex::load(
+                    &syng_prefix,
+                    impg::syng::SyncmerParams::default(),
                 )?;
-                validate_range_min_length(
-                    target_range.0,
-                    target_range.1,
-                    &name,
-                    refine.query.transitive_opts.effective_min_transitive_len(),
-                )?;
-                vec![(target_name, target_range, name)]
-            } else if let Some(target_bed) = &refine.query.target_bed {
-                let targets = partition::parse_bed_file(target_bed)?;
-                let mut validated = Vec::with_capacity(targets.len());
-                for (seq_name, (start, end), name) in targets {
-                    validate_sequence_range(&seq_name, start, end, impg.seq_index())?;
-                    validate_range_min_length(
-                        start,
-                        end,
-                        &name,
-                        refine.query.transitive_opts.effective_min_transitive_len(),
-                    )?;
-                    validated.push((seq_name, (start, end), name));
-                }
-                validated
+                let seq_index = syng_index.build_seq_index();
+                let wrapper = impg::SyngImpgWrapper::new(syng_index, seq_index, syng.syng_padding);
+                let syng_refine = refine::SyngRefine {
+                    sequence_index: &sequence_index,
+                    padding: syng.syng_padding,
+                    extension: syng.syng_extension,
+                    extend_budget: syng.syng_extend_budget,
+                    min_chain_anchors: syng.syng_min_chain_anchors,
+                    min_chain_fraction: syng.syng_min_chain_fraction,
+                    seed_filter,
+                    max_chain_gap: syng.syng_max_chain_gap,
+                };
+                run_refine_command(&wrapper, &refine, Some(syng_refine))?;
             } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Either --target-range or --target-bed must be provided",
-                ));
-            };
+                let alignment_files = resolve_alignment_files(&alignment)?;
+                let sequence_files = refine.sequence.resolve_sequence_files()?;
 
-            // Parse blacklist BED file if provided
-            let blacklist = if let Some(ref blacklist_path) = refine.blacklist_bed {
-                Some(refine::parse_blacklist_bed(blacklist_path)?)
-            } else {
-                None
-            };
-
-            let support_level = refine
-                .pansn_mode
-                .unwrap_or(sweepga::pansn::PanSnLevel::Sequence);
-
-            let config = refine::RefineConfig {
-                span_bp: refine.span_bp,
-                max_extension: refine.max_extension,
-                extension_step: refine.extension_step,
-                support_level,
-                merge_distance: refine.query.effective_merge_distance(),
-                min_identity: refine.query.min_result_identity,
-                use_transitive_bfs: refine.query.transitive,
-                use_transitive_dfs: refine.query.transitive_opts.transitive_dfs,
-                max_transitive_depth: refine.query.transitive_opts.max_depth,
-                min_transitive_len: refine.query.transitive_opts.effective_min_transitive_len(),
-                min_distance_between_ranges: refine
-                    .query
-                    .transitive_opts
-                    .min_distance_between_ranges,
-                subset_filter: subset_filter.as_ref(),
-                blacklist: blacklist.as_ref(),
-                approximate_mode: refine.query.approximate,
-            };
-
-            let mut records = refine::run_refine(&impg, &target_ranges, config)?;
-            info!(
-                "Refining {} targets with max_extension={} (level: {:?})",
-                target_ranges.len(),
-                refine.max_extension,
-                support_level
-            );
-            let mut writer = BufWriter::new(io::stdout());
-            let mut support_writer = if let Some(path) = &refine.support_output {
-                let support_path = Path::new(path);
-                if let Some(parent) = support_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
+                if refine.query.approximate {
+                    // Approximate mode interpolates from the tracepoint boundaries
+                    // and never reads a CIGAR, so it needs tracepoint input and no
+                    // sequence files.
+                    let non_tracepoint_files: Vec<&String> = alignment_files
+                        .iter()
+                        .filter(|f| !f.ends_with(".1aln") && !f.ends_with(".tpa"))
+                        .collect();
+                    if !non_tracepoint_files.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "--approximate mode only works with tracepoint alignment files (.1aln or .tpa), found {} incompatible files in refine.",
+                                non_tracepoint_files.len()
+                            ),
+                        ));
+                    }
+                } else {
+                    // Check if we have .1aln files and validate sequence files are provided
+                    let has_onealn_files = alignment_files.iter().any(|f| f.ends_with(".1aln"));
+                    if has_onealn_files && sequence_files.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Sequence files (FASTA or AGC) are required for the 'refine' command with .1aln alignment files to convert tracepoints to CIGAR strings. Use --sequence-files or --sequence-list"
+                                .to_string(),
+                        ));
                     }
                 }
-                Some(BufWriter::new(File::create(support_path)?))
-            } else {
-                None
-            };
 
-            // Write header
-            writeln!(
-                writer,
-                "#chrom\tstart\tend\tname\toriginal.support\tnew.support\tleft.extension.bp\tright.extension.bp"
-            )?;
-
-            for record in records.drain(..) {
-                let original_range = format!(
-                    "{}:{}-{}",
-                    record.chrom, record.original_start, record.original_end
-                );
-                let mut name_field = record.label.clone();
-                if name_field.trim().is_empty() || name_field == "." {
-                    name_field = original_range.clone();
-                }
-
-                // Emit an informative BED-like row: chrom start end name new_support old_support left_extension right_extension.
-                // Maximizing the sample count while minimizing the expansion helps avoid loci that start or end inside SVs.
-                writeln!(
-                    writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    record.chrom,
-                    record.refined_start,
-                    record.refined_end,
-                    name_field,
-                    record.original_support_count,
-                    record.support_count,
-                    record.applied_left_extension,
-                    record.applied_right_extension
+                let impg = initialize_index(
+                    &common,
+                    &alignment,
+                    alignment_files.as_slice(),
+                    sequence_files,
                 )?;
-
-                if let Some(ref mut support_out) = support_writer {
-                    for entity in &record.support_entities {
-                        writeln!(
-                            support_out,
-                            "{}\t{}\t{}\t{}",
-                            entity.sequence, entity.start, entity.end, name_field
-                        )?;
-                    }
-                }
-            }
-            writer.flush()?;
-            if let Some(mut support_out) = support_writer {
-                support_out.flush()?;
+                run_refine_command(&impg, &refine, None)?;
             }
         }
         Args::Similarity {
@@ -11632,6 +11571,149 @@ fn render_graph_image(
 }
 
 /// Load/generate index based on common and alignment options
+/// Refine the regions of `refine` on `impg` and write the table (and the
+/// support BED) of `impg refine`.
+fn run_refine_command(
+    impg: &impl ImpgIndex,
+    refine: &RefineOpts,
+    syng: Option<refine::SyngRefine<'_>>,
+) -> io::Result<()> {
+    let subset_filter = load_subset_filter_if_provided(&refine.query.subset_sequence_list)?;
+
+    let target_ranges = if let Some(target_range_str) = &refine.query.target_range {
+        let (target_name, target_range, name) = partition::parse_target_range(target_range_str)?;
+        validate_sequence_range(
+            &target_name,
+            target_range.0,
+            target_range.1,
+            impg.seq_index(),
+        )?;
+        validate_range_min_length(
+            target_range.0,
+            target_range.1,
+            &name,
+            refine.query.transitive_opts.effective_min_transitive_len(),
+        )?;
+        vec![(target_name, target_range, name)]
+    } else if let Some(target_bed) = &refine.query.target_bed {
+        let targets = partition::parse_bed_file(target_bed)?;
+        let mut validated = Vec::with_capacity(targets.len());
+        for (seq_name, (start, end), name) in targets {
+            validate_sequence_range(&seq_name, start, end, impg.seq_index())?;
+            validate_range_min_length(
+                start,
+                end,
+                &name,
+                refine.query.transitive_opts.effective_min_transitive_len(),
+            )?;
+            validated.push((seq_name, (start, end), name));
+        }
+        validated
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Either --target-range or --target-bed must be provided",
+        ));
+    };
+
+    // Parse blacklist BED file if provided
+    let blacklist = if let Some(ref blacklist_path) = refine.blacklist_bed {
+        Some(refine::parse_blacklist_bed(blacklist_path)?)
+    } else {
+        None
+    };
+
+    let support_level = refine
+        .pansn_mode
+        .unwrap_or(sweepga::pansn::PanSnLevel::Sequence);
+
+    let config = refine::RefineConfig {
+        span_bp: refine.span_bp,
+        max_extension: refine.max_extension,
+        extension_step: refine.extension_step,
+        support_level,
+        merge_distance: refine.query.effective_merge_distance(),
+        min_identity: refine.query.min_result_identity,
+        use_transitive_bfs: refine.query.transitive,
+        use_transitive_dfs: refine.query.transitive_opts.transitive_dfs,
+        max_transitive_depth: refine.query.transitive_opts.max_depth,
+        min_transitive_len: refine.query.transitive_opts.effective_min_transitive_len(),
+        min_distance_between_ranges: refine.query.transitive_opts.min_distance_between_ranges,
+        subset_filter: subset_filter.as_ref(),
+        blacklist: blacklist.as_ref(),
+        approximate_mode: refine.query.approximate,
+        syng,
+    };
+
+    let mut records = refine::run_refine(impg, &target_ranges, config)?;
+    info!(
+        "Refining {} targets with max_extension={} (level: {:?})",
+        target_ranges.len(),
+        refine.max_extension,
+        support_level
+    );
+    let mut writer = BufWriter::new(io::stdout());
+    let mut support_writer = if let Some(path) = &refine.support_output {
+        let support_path = Path::new(path);
+        if let Some(parent) = support_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Some(BufWriter::new(File::create(support_path)?))
+    } else {
+        None
+    };
+
+    // Write header
+    writeln!(
+        writer,
+        "#chrom\tstart\tend\tname\toriginal.support\tnew.support\tleft.extension.bp\tright.extension.bp"
+    )?;
+
+    for record in records.drain(..) {
+        let original_range = format!(
+            "{}:{}-{}",
+            record.chrom, record.original_start, record.original_end
+        );
+        let mut name_field = record.label.clone();
+        if name_field.trim().is_empty() || name_field == "." {
+            name_field = original_range.clone();
+        }
+
+        // Emit an informative BED-like row: chrom start end name new_support old_support left_extension right_extension.
+        // Maximizing the sample count while minimizing the expansion helps avoid loci that start or end inside SVs.
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            record.chrom,
+            record.refined_start,
+            record.refined_end,
+            name_field,
+            record.original_support_count,
+            record.support_count,
+            record.applied_left_extension,
+            record.applied_right_extension
+        )?;
+
+        if let Some(ref mut support_out) = support_writer {
+            for entity in &record.support_entities {
+                writeln!(
+                    support_out,
+                    "{}\t{}\t{}\t{}",
+                    entity.sequence, entity.start, entity.end, name_field
+                )?;
+            }
+        }
+    }
+    writer.flush()?;
+    if let Some(mut support_out) = support_writer {
+        support_out.flush()?;
+    }
+
+    Ok(())
+}
+
 fn initialize_index(
     common: &CommonOpts,
     alignment: &AlignmentOpts,
