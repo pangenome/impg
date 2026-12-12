@@ -9179,6 +9179,9 @@ fn seqwish_replacement_config(
         ..crate::commands::graph::GraphBuildConfig::default()
     };
     let aln = &mut graph.aln;
+    // Bubble-local alignment keeps global FastGA seeds: its k-mer frequency is per bubble
+    aln.fastga_haplotype_seeds = false;
+    aln.kmer_frequency = None;
     aln.num_threads = rayon::current_num_threads().max(1);
     aln.min_aln_length = 0;
     aln.min_map_length = min_map_length;
@@ -9665,6 +9668,7 @@ fn build_sweepga_seqwish_replacement_with_tail_mode(
     let mut align_config = crate::commands::graph::GraphBuildConfig::default().aln;
     align_config.num_threads = rayon::current_num_threads().max(1);
     align_config.kmer_frequency = Some(kmer_frequency);
+    align_config.fastga_haplotype_seeds = false;
     align_config.min_aln_length = config.sweepga_min_aln_length;
     // Normal per-bubble sweepga keeps the historical raw all-vs-all PAF
     // and lets the shared seqwish tail filter it. Top-flubble mode instead
