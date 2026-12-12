@@ -50,6 +50,19 @@ fn align_min_aln_identity_ani_preset_is_an_error() {
     assert!(!out.status.success(), "ani50-2 must be rejected by impg align");
 }
 
+/// FastGA -H -f1 keeps no seed: impg align wrote an empty PAF and exited 0.
+#[test]
+fn align_haplotype_seeds_frequency_1_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, _) = align(
+        dir.path(),
+        &["--fastga-haplotype-seeds", "--fastga-frequency", "1"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "-H -f1 must be rejected");
+    assert!(stderr.contains("at least 2"), "{stderr}");
+}
+
 /// `--map-pct-identity` reaches wfmash; it was always -p90.
 #[test]
 fn align_map_pct_identity_reaches_wfmash() {

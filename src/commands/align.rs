@@ -61,6 +61,11 @@ impl AlnOpts {
                 "--fastga-haplotype-seeds is only supported with --aligner fastga".into(),
             ));
         }
+        if sw.fastga_haplotype_seeds && sw.frequency.is_some_and(|f| f < 2) {
+            return Err(invalid(
+                "--fastga-frequency must be at least 2 with --fastga-haplotype-seeds: FastGA -H keeps seeds that occur fewer than this many times per haplotype, so 1 keeps none and writes no alignment".into(),
+            ));
+        }
         if sw.aligner == "wfmash" && sw.frequency.is_some() {
             return Err(invalid(
                 "--fastga-frequency is only supported with --aligner fastga; wfmash uses its own frequency estimation".into(),
