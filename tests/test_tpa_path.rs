@@ -716,3 +716,22 @@ fn test_tpa_keeps_an_insertion_at_the_range_end() {
         );
     }
 }
+
+/// Sequence files without a sequence of the TPA are an error that names it and the files, not a panic.
+#[test]
+fn test_tpa_query_with_missing_sequence_is_an_error() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path();
+    let tpa_arg = write_fixtures(work_dir).to_string_lossy().into_owned();
+    let all = std::fs::read_to_string(work_dir.join("seqs.fa")).unwrap();
+    std::fs::write(work_dir.join("no_q2.fa"), &all[..all.find(">q2").unwrap()]).unwrap();
+
+    let output = query(
+        &get_impg_binary(),
+        work_dir,
+        &["-a", &tpa_arg, "--sequence-files", "no_q2.fa", "-r", "t:0-1000", "-d", "0", "-o", "bed"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("1 of the 3 sequences") && stderr.contains("no_q2.fa): q2."), "{stderr}");
+}
