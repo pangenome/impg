@@ -432,56 +432,57 @@ fn smooth_gfa_pass(
     // aligner failure would silently change the requested smoothing semantics.
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(config.num_threads)
-        .build()
-        .map_err(|e| io::Error::other(format!("failed to build thread pool: {}", e)))?;
+    // The blocks run on the current rayon pool, which concurrent smoothing
+    // calls (one per partition) share.
+    info!(
+        "[smooth] {} blocks on the {}-thread pool",
+        blocks.len(),
+        rayon::current_num_threads()
+    );
     let n_smoothed = AtomicUsize::new(0);
     let n_gap_passthrough = AtomicUsize::new(0);
-    let block_results: Vec<io::Result<Option<String>>> = pool.install(|| {
-        blocks
-            .par_iter()
-            .enumerate()
-            .map(|(i, block)| -> io::Result<Option<String>> {
-                let input_bp = block_input_bp(block);
-                if block.source.is_gap() {
-                    let s = passthrough_block_gfa(block, &graph, &path_positions)?;
-                    if s.is_empty() {
-                        return Ok(None);
-                    }
-                    n_gap_passthrough.fetch_add(1, Ordering::Relaxed);
-                    log_flubble_block_compression(i, block, input_bp, gfa_segment_bp(&s), true);
-                    return Ok(Some(s));
+    let block_results: Vec<io::Result<Option<String>>> = blocks
+        .par_iter()
+        .enumerate()
+        .map(|(i, block)| -> io::Result<Option<String>> {
+            let input_bp = block_input_bp(block);
+            if block.source.is_gap() {
+                let s = passthrough_block_gfa(block, &graph, &path_positions)?;
+                if s.is_empty() {
+                    return Ok(None);
                 }
+                n_gap_passthrough.fetch_add(1, Ordering::Relaxed);
+                log_flubble_block_compression(i, block, input_bp, gfa_segment_bp(&s), true);
+                return Ok(Some(s));
+            }
 
-                let smooth_result = if block.source.uses_poasta() {
-                    poasta_block(block, &graph, config, &path_positions)
-                } else {
-                    smooth_block(block, &graph, config, &path_positions)
-                };
+            let smooth_result = if block.source.uses_poasta() {
+                poasta_block(block, &graph, config, &path_positions)
+            } else {
+                smooth_block(block, &graph, config, &path_positions)
+            };
 
-                match smooth_result {
-                    Ok(s) if !s.is_empty() => {
-                        n_smoothed.fetch_add(1, Ordering::Relaxed);
-                        log_flubble_block_compression(
-                            i,
-                            block,
-                            input_bp,
-                            gfa_segment_bp(&s),
-                            false,
-                        );
-                        Ok(Some(s))
-                    }
-                    Ok(_) => Err(io::Error::other(smooth_empty_block_error(
-                        i, block, input_bp,
-                    ))),
-                    Err(e) => Err(io::Error::other(format!(
-                        "smooth block {i} failed; refusing passthrough fallback: {e}"
-                    ))),
+            match smooth_result {
+                Ok(s) if !s.is_empty() => {
+                    n_smoothed.fetch_add(1, Ordering::Relaxed);
+                    log_flubble_block_compression(
+                        i,
+                        block,
+                        input_bp,
+                        gfa_segment_bp(&s),
+                        false,
+                    );
+                    Ok(Some(s))
                 }
-            })
-            .collect()
-    });
+                Ok(_) => Err(io::Error::other(smooth_empty_block_error(
+                    i, block, input_bp,
+                ))),
+                Err(e) => Err(io::Error::other(format!(
+                    "smooth block {i} failed; refusing passthrough fallback: {e}"
+                ))),
+            }
+        })
+        .collect();
     let mut block_gfas = Vec::with_capacity(block_results.len());
     for result in block_results {
         if let Some(gfa) = result? {

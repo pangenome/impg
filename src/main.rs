@@ -11043,6 +11043,9 @@ fn initialize_threads_and_log(common: &CommonOpts) {
     // Configure thread pool
     ThreadPoolBuilder::new()
         .num_threads(common.threads.into())
+        // The partitioned GFA pipeline runs whole partitions on pool threads:
+        // the seqwish + BiWFA call graph overflowed the default stack on yeast235.
+        .stack_size(16 * 1024 * 1024)
         .build_global()
         .unwrap();
     impg::graph::set_deterministic_sort(common.deterministic);

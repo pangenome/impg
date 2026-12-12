@@ -1254,27 +1254,26 @@ pub fn partitioned_gfa_pipeline(
         })
         .collect();
 
-    // 1. Generate per-partition GFAs, one partition per plain thread.
+    // 1. Generate per-partition GFAs on the global rayon pool (`-t` threads).
     //
-    // Partitions run on plain threads, not as rayon tasks: a rayon worker
-    // that waits (on `install` or on a parallel loop) runs other queued
-    // tasks meanwhile, including whole partitions. A worker holding the
-    // seqwish induction lock could then wait on a thread blocked on that
-    // lock (deadlock), and partitions nested on its stack without bound.
-    // Plain threads wait without taking up work; the steps inside each
-    // partition still use the global rayon pool.
+    // Each pool thread runs one driver loop that takes the next partition, so
+    // no whole partition waits in a rayon queue: a thread that waits inside
+    // a parallel step takes up only tasks of parallel steps, never a whole
+    // partition (that deadlocked on the seqwish induction lock and nested
+    // partitions on the stack without bound). The parallel steps (seqwish
+    // loops, smoothing blocks, deterministic path SGD) run on the same pool,
+    // so a large partition gets the threads of the drivers that have no
+    // partition left. Steps with their own threads (alignment, seqwish
+    // workers, Hogwild SGD) get one: the driver's.
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let total_threads = engine_opts.pipeline.aln.num_threads.max(1);
-    let workers = total_threads.min(partitions.len());
     let total_partitions = partitions.len();
+    let pool_threads = rayon::current_num_threads();
     info!(
-        "[partitioned] Building {} partition graphs, {} at a time",
-        total_partitions, workers
+        "[partitioned] Building {} partition graphs on {} pool threads, steps with their own threads on 1",
+        total_partitions, pool_threads
     );
-    // The workers share the threads: 32 workers with 32-thread SGD each
-    // took 64 GB instead of 12 GB on 12 yeast assemblies.
     let mut part_opts = engine_opts.clone();
-    part_opts.pipeline.aln.num_threads = (total_threads / workers).max(1);
+    part_opts.pipeline.aln.num_threads = 1;
     let next = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
     let pipeline_start = Instant::now();
@@ -1297,37 +1296,28 @@ pub fn partitioned_gfa_pipeline(
         );
         Ok(gfa)
     };
-    let mut indexed_gfas: Vec<(usize, String)> = std::thread::scope(|scope| {
-        let handles = (0..workers)
-            .map(|_| {
-                // 16 MB stack: the seqwish + BiWFA call graph overflowed
-                // the default stack on yeast235.
-                std::thread::Builder::new()
-                    .stack_size(16 * 1024 * 1024)
-                    .spawn_scoped(scope, || -> std::io::Result<Vec<(usize, String)>> {
-                        let mut gfas = Vec::new();
-                        loop {
-                            let idx = next.fetch_add(1, Relaxed);
-                            let Some(intervals) = partitions.get(idx) else {
-                                return Ok(gfas);
-                            };
-                            // On an error the other threads take no new partition
-                            let gfa = build(idx, intervals)
-                                .inspect_err(|_| next.store(total_partitions, Relaxed))?;
-                            gfas.push((idx, gfa));
-                        }
-                    })
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let mut all = Vec::with_capacity(total_partitions);
-        for h in handles {
-            all.extend(
-                h.join()
-                    .map_err(|_| std::io::Error::other("a partition graph thread panicked"))??,
-            );
+    let per_driver = rayon::broadcast(|ctx| -> std::io::Result<Vec<(usize, String)>> {
+        let mut gfas = Vec::new();
+        loop {
+            let idx = next.fetch_add(1, Relaxed);
+            let Some(intervals) = partitions.get(idx) else {
+                info!(
+                    "[partitioned] Pool thread {} has no partition left after {} (pipeline elapsed: {:.1}s)",
+                    ctx.index(),
+                    gfas.len(),
+                    pipeline_start.elapsed().as_secs_f64()
+                );
+                return Ok(gfas);
+            };
+            // On an error the other drivers take no new partition
+            let gfa = build(idx, intervals).inspect_err(|_| next.store(total_partitions, Relaxed))?;
+            gfas.push((idx, gfa));
         }
-        std::io::Result::Ok(all)
-    })?;
+    });
+    let mut indexed_gfas: Vec<(usize, String)> = Vec::with_capacity(total_partitions);
+    for gfas in per_driver {
+        indexed_gfas.extend(gfas?);
+    }
     indexed_gfas.sort_unstable_by_key(|(idx, _)| *idx);
     let sub_gfas: Vec<String> = indexed_gfas.into_iter().map(|(_, gfa)| gfa).collect();
     let total_partitioned_bp: u64 = per_partition_bp.iter().sum();

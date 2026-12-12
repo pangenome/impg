@@ -1245,12 +1245,13 @@ dependencies = [
 [[package]]
 name = "gfasort"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/gfasort?rev=de048280cccabbc9f7b0411039feef8e02eaba63#de048280cccabbc9f7b0411039feef8e02eaba63"
+source = "git+https://github.com/pangenome/gfasort?rev=e9d9e994ad2ebb6fe6814b32d997519fdc7db2db#e9d9e994ad2ebb6fe6814b32d997519fdc7db2db"
 dependencies = [
  "clap",
  "rand 0.9.4",
  "rand_distr 0.5.1",
  "rand_xoshiro",
+ "rayon",
  "sha2",
 ]
 
