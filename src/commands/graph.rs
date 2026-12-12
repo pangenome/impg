@@ -122,10 +122,29 @@ pub fn induce_graph_from_alignment<W: Write>(
     // The seqwish crate uses process-global temporary-file bookkeeping and
     // cleanup. Keep concurrent in-process inductions from deleting each
     // other's temp files while still allowing each induction to use threads.
-    let _seqwish_guard = SEQWISH_INDUCTION_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|_| io::Error::other("seqwish induction lock poisoned"))?;
+    //
+    // A rayon thread that waits for the lock runs pending rayon tasks
+    // meanwhile (other partitions' parallel steps, the holder's included),
+    // so its core does not sit idle.
+    let lock = SEQWISH_INDUCTION_LOCK.get_or_init(|| Mutex::new(()));
+    let wait_start = Instant::now();
+    let _seqwish_guard = loop {
+        match lock.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("seqwish induction lock poisoned"))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            }
+        }
+    };
+    info!(
+        "[graph::induce] waited {:.3}s for the seqwish induction lock",
+        wait_start.elapsed().as_secs_f64()
+    );
 
     let fasta = aln_result.fasta;
     let filtered_paf = aln_result.filtered_paf;
