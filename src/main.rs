@@ -4685,7 +4685,7 @@ enum GenotypeCommand {
         #[clap(short = 'r', long, value_parser)]
         target_range: Option<String>,
 
-        /// Graph path or path interval to genotype, in the format `PATH[:start-end]`
+        /// Target graph path, `PATH[:start-end]`: a P-line name (also one ending in `:start-end`), or a path with an interval that labels the region; every candidate is scored on its whole path
         #[clap(long = "target-path", value_parser)]
         target_path: Option<String>,
 
