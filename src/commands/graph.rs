@@ -4,7 +4,7 @@
 // by combining sweepga (for alignment) and seqwish (for graph induction).
 
 use log::info;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -542,7 +542,7 @@ pub fn run_graph_build_pggb(
         fasta_files.len()
     );
     let (_num_sequences, num_genomes) = crate::commands::count_sequences_and_genomes(fasta_files)?;
-    let gfa = pggb_from_fasta(
+    pggb_from_fasta(
         fasta_files,
         num_genomes.max(1),
         config,
@@ -551,8 +551,7 @@ pub fn run_graph_build_pggb(
         poa_padding_fraction,
         scoring_params,
         true,
-    )?;
-    restore_direct_fasta_path_names(&gfa, fasta_files)
+    )
 }
 
 /// The PGGB pipeline shared by `impg graph` and the interval engines:
@@ -610,152 +609,6 @@ pub fn pggb_from_fasta(
     } else {
         Ok(smoothed)
     }
-}
-
-fn restore_direct_fasta_path_names(gfa: &str, fasta_files: &[String]) -> io::Result<String> {
-    let mut expected_by_name: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut names_by_sequence: HashMap<Vec<u8>, Vec<String>> = HashMap::new();
-    let mut exact_full_range_name: HashMap<String, String> = HashMap::new();
-
-    for fasta_path in fasta_files {
-        for (name, mut sequence) in read_sequences_from_fasta(Path::new(fasta_path))? {
-            // seqwish uppercases, so soft-masked input must match uppercased
-            sequence.make_ascii_uppercase();
-            // The name smoothing gives this path, so the rule must match
-            let (key, start) = crate::smooth::parse_path_coords(&name);
-            exact_full_range_name
-                .entry(format!("{key}:{start}-{}", start + sequence.len()))
-                .or_insert_with(|| name.clone());
-            names_by_sequence
-                .entry(sequence.clone())
-                .or_default()
-                .push(name.clone());
-            expected_by_name.insert(name, sequence);
-        }
-    }
-
-    if expected_by_name.is_empty() {
-        return Ok(gfa.to_string());
-    }
-
-    let path_sequences = gfa_path_sequences(gfa)?;
-    let mut used_names = HashSet::new();
-    let mut rename: HashMap<String, String> = HashMap::new();
-
-    for (observed_name, observed_sequence) in path_sequences {
-        if expected_by_name
-            .get(&observed_name)
-            .is_some_and(|expected| expected == &observed_sequence)
-        {
-            used_names.insert(observed_name);
-            continue;
-        }
-
-        if let Some(original_name) = exact_full_range_name.get(&observed_name) {
-            if !used_names.contains(original_name)
-                && expected_by_name
-                    .get(original_name)
-                    .is_some_and(|expected| expected == &observed_sequence)
-            {
-                used_names.insert(original_name.clone());
-                rename.insert(observed_name, original_name.clone());
-                continue;
-            }
-        }
-
-        if let Some(candidates) = names_by_sequence.get(&observed_sequence) {
-            let available: Vec<&String> = candidates
-                .iter()
-                .filter(|name| !used_names.contains(*name))
-                .collect();
-            if available.len() == 1 {
-                let original_name = (*available[0]).clone();
-                used_names.insert(original_name.clone());
-                rename.insert(observed_name, original_name);
-            }
-        }
-    }
-
-    if rename.is_empty() {
-        return Ok(gfa.to_string());
-    }
-
-    let mut rewritten = String::with_capacity(gfa.len());
-    for line in gfa.lines() {
-        if let Some(rest) = line.strip_prefix("P\t") {
-            let mut parts = rest.splitn(3, '\t');
-            if let (Some(name), Some(steps), Some(overlaps)) =
-                (parts.next(), parts.next(), parts.next())
-            {
-                let replacement = rename.get(name).map(String::as_str).unwrap_or(name);
-                rewritten.push_str("P\t");
-                rewritten.push_str(replacement);
-                rewritten.push('\t');
-                rewritten.push_str(steps);
-                rewritten.push('\t');
-                rewritten.push_str(overlaps);
-                rewritten.push('\n');
-                continue;
-            }
-        }
-        rewritten.push_str(line);
-        rewritten.push('\n');
-    }
-    if !gfa.ends_with('\n') {
-        rewritten.pop();
-    }
-    Ok(rewritten)
-}
-
-fn gfa_path_sequences(gfa: &str) -> io::Result<Vec<(String, Vec<u8>)>> {
-    let mut segments: HashMap<&str, &[u8]> = HashMap::new();
-    let mut paths = Vec::new();
-
-    for line in gfa.lines() {
-        let mut fields = line.split('\t');
-        match fields.next() {
-            Some("S") => {
-                if let (Some(id), Some(sequence)) = (fields.next(), fields.next()) {
-                    segments.insert(id, sequence.as_bytes());
-                }
-            }
-            Some("P") => {
-                let Some(name) = fields.next() else {
-                    continue;
-                };
-                let Some(steps) = fields.next() else {
-                    continue;
-                };
-                let mut sequence = Vec::new();
-                if steps != "*" {
-                    for step in steps.split(',').filter(|step| !step.is_empty()) {
-                        let (id, reverse) = if let Some(id) = step.strip_suffix('-') {
-                            (id, true)
-                        } else if let Some(id) = step.strip_suffix('+') {
-                            (id, false)
-                        } else {
-                            (step, false)
-                        };
-                        let Some(segment) = segments.get(id) else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("GFA path '{name}' references missing segment '{id}'"),
-                            ));
-                        };
-                        if reverse {
-                            sequence.extend(crate::graph::reverse_complement(segment));
-                        } else {
-                            sequence.extend_from_slice(segment);
-                        }
-                    }
-                }
-                paths.push((name.to_string(), sequence));
-            }
-            _ => {}
-        }
-    }
-
-    Ok(paths)
 }
 
 /// Write every sequence of AGC archives to a temp FASTA in `temp_dir`.
@@ -1219,8 +1072,6 @@ fn metadata_from_fasta_header(header: &str, seq_len: usize) -> crate::graph::Seq
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn poa_graphs_use_global_spoa_alignment() {
         let scoring = (1, 4, 6, 2, 26, 1);
@@ -1249,61 +1100,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn restores_direct_fasta_coordinate_like_path_names_after_pggb_smoothing() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let fasta_path = dir.path().join("input.fa");
-        std::fs::write(
-            &fasta_path,
-            ">ref#0#fixture:1-27\nACGTACGTACGTCGATTACAGATTACA\n",
-        )
-        .expect("write FASTA");
-
-        let gfa = "\
-H\tVN:Z:1.0
-S\t1\tACGTACGTACGTCGATTACAGATTACA
-P\tref#0#fixture:1-28\t1+\t*
-";
-        let restored = restore_direct_fasta_path_names(
-            gfa,
-            &[fasta_path
-                .to_str()
-                .expect("temp FASTA path is UTF-8")
-                .to_string()],
-        )
-        .expect("restore path names");
-
-        assert!(restored.contains("P\tref#0#fixture:1-27\t1+\t*"));
-        assert!(!restored.contains("ref#0#fixture:1-28"));
-    }
-
-    /// impg render names paths "key:start-end(+)"; two of them with the
-    /// same sequence kept the smoothing name "key:start-end".
-    #[test]
-    fn restores_suffixed_and_plain_names_with_shared_sequences() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let fasta_path = dir.path().join("input.fa");
-        let seq = "ACGTACGTACGTCGATTACAGATTACA";
-        std::fs::write(
-            &fasta_path,
-            format!(">a#1#c:5-32(+)\n{seq}\n>b#1#c:9-36(+)\n{seq}\n>p1\n{seq}\n>p2\n{seq}\n"),
-        )
-        .expect("write FASTA");
-        let gfa = format!(
-            "H\tVN:Z:1.0\nS\t1\t{seq}\nP\ta#1#c:5-32\t1+\t*\nP\tb#1#c:9-36\t1+\t*\nP\tp1:0-27\t1+\t*\nP\tp2:0-27\t1+\t*\n"
-        );
-        let restored = restore_direct_fasta_path_names(
-            &gfa,
-            &[fasta_path
-                .to_str()
-                .expect("temp FASTA path is UTF-8")
-                .to_string()],
-        )
-        .expect("restore path names");
-        let names: Vec<&str> = restored
-            .lines()
-            .filter_map(|l| l.strip_prefix("P\t")?.split('\t').next())
-            .collect();
-        assert_eq!(names, ["a#1#c:5-32(+)", "b#1#c:9-36(+)", "p1", "p2"]);
-    }
 }

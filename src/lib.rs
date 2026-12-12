@@ -874,10 +874,7 @@ fn build_syng_local_region_gfa_from_intervals(
     })?;
     // `prepare_sequences` reverse-complements `-` intervals; without this their
     // P lines spelled the reverse complement in forward order.
-    Ok(graph::post_process_gfa_for_strands(
-        gfa,
-        &graph::sequence_metadata(&sequences),
-    ))
+    graph::post_process_gfa_for_strands(gfa, &graph::sequence_metadata(&sequences))
 }
 
 fn build_syng_region_gfa_from_intervals(
@@ -1165,10 +1162,7 @@ fn dispatch_gfa_engine_inner(
             )?;
             // `prepare_sequences` reverse-complements `-` intervals; without this
             // their P lines spelled the reverse complement in forward order.
-            Ok(graph::post_process_gfa_for_strands(
-                gfa,
-                &graph::sequence_metadata(&sequences),
-            ))
+            graph::post_process_gfa_for_strands(gfa, &graph::sequence_metadata(&sequences))
         }
         GfaEngine::SyngNative => {
             // The CLI always sets a mode; library callers get its default

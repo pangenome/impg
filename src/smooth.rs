@@ -506,6 +506,7 @@ fn smooth_gfa_pass(
     // Per-block gfaffix already normalized each block; the caller's normalize_and_sort
     // (gfaffix + sort) handles any remaining redundancies introduced at lacing boundaries.
     let laced = crate::commands::lace::lace_subgraphs(&block_gfas, config.temp_dir.as_deref())?;
+    let laced = restore_path_names(&laced, &graph, &path_positions)?;
     info!("[smooth] Lacing complete");
 
     Ok(SmoothPassResult {
@@ -1972,9 +1973,6 @@ fn passthrough_block_gfa(
 
     for range in &block.path_ranges {
         let path = &graph.paths[range.path_idx];
-        let (path_key, path_start) = parse_path_coords(&path.name);
-        let range_start_bp = path_start + path_positions[range.path_idx][range.begin_step];
-        let range_end_bp = path_start + path_positions[range.path_idx][range.end_step];
         let mut steps_str = String::new();
         for step_idx in range.begin_step..range.end_step {
             let (node_idx, is_rev) = path.steps[step_idx];
@@ -1985,8 +1983,9 @@ fn passthrough_block_gfa(
             steps_str.push_str(&format!("{}{}", nid, if is_rev { "-" } else { "+" }));
         }
         out.push_str(&format!(
-            "P\t{}:{}-{}\t{}\t*\n",
-            path_key, range_start_bp, range_end_bp, steps_str,
+            "P\t{}\t{}\t*\n",
+            block_path_name(path, &path_positions[range.path_idx], range),
+            steps_str,
         ));
     }
 
@@ -2109,10 +2108,7 @@ fn poasta_block(
     let mut sequences = Vec::with_capacity(block.path_ranges.len());
     for range in &block.path_ranges {
         let path = &graph.paths[range.path_idx];
-        let (path_key, path_start) = parse_path_coords(&path.name);
-        let range_start_bp = path_start + path_positions[range.path_idx][range.begin_step];
-        let range_end_bp = path_start + path_positions[range.path_idx][range.end_step];
-        headers.push(format!("{}:{}-{}", path_key, range_start_bp, range_end_bp));
+        headers.push(block_path_name(path, &path_positions[range.path_idx], range));
         sequences.push(extract_path_range_sequence(graph, range));
     }
 
@@ -2181,8 +2177,6 @@ fn smooth_block(
 
     for range in &block.path_ranges {
         let path = &graph.paths[range.path_idx];
-        let (path_key, path_start) = parse_path_coords(&path.name);
-
         let core_seq = extract_path_range_sequence(graph, range);
         let left_pad_seq =
             extract_left_pad_sequence(graph, &path.steps, range.begin_step, poa_padding);
@@ -2198,10 +2192,7 @@ fn smooth_block(
         full_seq.extend_from_slice(&core_seq);
         full_seq.extend_from_slice(&right_pad_seq);
 
-        // Compute path coordinates for naming
-        let range_start_bp = path_start + path_positions[range.path_idx][range.begin_step];
-        let range_end_bp = path_start + path_positions[range.path_idx][range.end_step];
-        let path_name = format!("{}:{}-{}", path_key, range_start_bp, range_end_bp);
+        let path_name = block_path_name(path, &path_positions[range.path_idx], range);
 
         entries.push(SeqEntry {
             sequence: String::from_utf8_lossy(&full_seq).to_string(),
@@ -2383,10 +2374,70 @@ fn find_core_column_range(msa: &[String], entries: &[SeqEntry]) -> (usize, usize
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Name of a block piece of `path`: the input path name and the piece's
+/// offsets along that path. Lacing joins the pieces of each input path and
+/// never two input paths: pieces named by sequence coordinates joined a
+/// reverse-complemented interval with the next interval of its sequence, and
+/// the joined path no longer had the name its strand was restored by.
+fn block_path_name(path: &PathData, positions: &[usize], range: &PathRange) -> String {
+    format!("{}:{}-{}", path.name, positions[range.begin_step], positions[range.end_step])
+}
+
+/// Give each laced path the name of its input path, and check that each input
+/// path with steps comes back whole, once.
+fn restore_path_names(
+    laced: &str,
+    graph: &SmoothGraph,
+    path_positions: &[Vec<usize>],
+) -> io::Result<String> {
+    let lengths: FxHashMap<&str, usize> = graph
+        .paths
+        .iter()
+        .zip(path_positions)
+        .map(|(path, positions)| (path.name.as_str(), positions[path.steps.len()]))
+        .collect();
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    let mut out = String::with_capacity(laced.len());
+    for line in laced.lines() {
+        if let Some(rest) = line.strip_prefix("P\t") {
+            let (name, tail) = rest.split_once('\t').unwrap_or((rest, ""));
+            let input = crate::commands::lace::split_path_name(name)
+                .filter(|(key, start, end)| *start == 0 && lengths.get(key.as_str()) == Some(end))
+                .map(|(key, _, _)| key)
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "smoothing returned path {name}, not a whole input path"
+                    ))
+                })?;
+            if !seen.insert(input.clone()) {
+                return Err(io::Error::other(format!(
+                    "smoothing returned input path {input} twice"
+                )));
+            }
+            out.push_str(&format!("P\t{input}\t{tail}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if let Some(lost) = graph
+        .paths
+        .iter()
+        .find(|p| !p.steps.is_empty() && !seen.contains(&p.name))
+    {
+        return Err(io::Error::other(format!(
+            "smoothing lost input path {}",
+            lost.name
+        )));
+    }
+    Ok(out)
+}
+
 /// Parse path name into (key, start_offset).
 /// If name has ":start-end" suffix, returns (key, start).
 /// Otherwise, returns (name, 0).
-pub(crate) fn parse_path_coords(name: &str) -> (String, usize) {
+#[cfg(test)]
+fn parse_path_coords(name: &str) -> (String, usize) {
     if let Some(last_colon) = name.rfind(':') {
         let (key, range_str) = name.split_at(last_colon);
         let range_str = &range_str[1..];
@@ -2597,19 +2648,19 @@ P\tchr2:200-212\t1+,2+,3+\t*
             passthrough_block_gfa(&block, &graph, &path_positions).expect("passthrough failed");
         let p_lines: Vec<&str> = out.lines().filter(|l| l.starts_with("P\t")).collect();
         assert_eq!(p_lines.len(), 2, "one P-line per path-range");
-        // Names carry full input bp range, so the lacer sees consecutive ranges
-        // and can join across blocks.
+        // Names carry the input path name and the piece's offsets along it, so
+        // the lacer joins the pieces of each input path across blocks.
         let names: Vec<&str> = p_lines
             .iter()
             .map(|l| l.split('\t').nth(1).unwrap())
             .collect();
         assert!(
-            names.iter().any(|n| *n == "chr1:100-108"),
+            names.iter().any(|n| *n == "chr1:100-108:0-8"),
             "got {:?}",
             names
         );
         assert!(
-            names.iter().any(|n| *n == "chr2:200-212"),
+            names.iter().any(|n| *n == "chr2:200-212:0-12"),
             "got {:?}",
             names
         );
@@ -2683,8 +2734,8 @@ P\tp2:0-4\t3+\t*
                 (path.name.as_str(), String::from_utf8(seq).unwrap())
             })
             .collect();
-        assert_eq!(paths.get("p1:4-8").map(String::as_str), Some("AAAA"));
-        assert_eq!(paths.get("p2:0-4").map(String::as_str), Some("AAAA"));
+        assert_eq!(paths.get("p1:0-8:4-8").map(String::as_str), Some("AAAA"));
+        assert_eq!(paths.get("p2:0-4:0-4").map(String::as_str), Some("AAAA"));
     }
 
     #[test]
@@ -2899,6 +2950,51 @@ P\tp2:0-34\t1+,2-,3+,4+\t*
         let smoothed = smooth_gfa(gfa, &config).unwrap();
         let after = keyed_path_sequences(&smoothed);
         assert_eq!(before, after);
+    }
+
+    /// Two adjacent intervals of one sequence stay two paths with their own
+    /// names (one was the reverse complement of its interval, flipped back
+    /// later by name); smoothing laced them into one path `s:0-34`.
+    #[test]
+    fn test_smooth_gfa_keeps_adjacent_paths_of_one_sequence_apart() {
+        let gfa = "\
+H\tVN:Z:1.0
+S\t1\tATGCA
+S\t2\tTTTCCGG
+S\t3\tGTCAGTCAGTCA
+S\t4\tTTAACCTTGG
+L\t1\t+\t2\t-\t0M
+L\t2\t-\t3\t+\t0M
+L\t3\t+\t4\t+\t0M
+P\ts:0-12\t1+,2-\t*
+P\ts:12-34\t3+,4+\t*
+P\tt:0-34\t1+,2-,3+,4+\t*
+";
+        let config = SmoothConfig {
+            target_poa_lengths: vec![15],
+            max_node_length: 10,
+            pre_sorted: true,
+            num_threads: 1,
+            ..SmoothConfig::new(2)
+        };
+        let named = |g: &str| -> Vec<(String, String)> {
+            let graph = parse_gfa(g);
+            let mut v: Vec<_> = (0..graph.paths.len())
+                .map(|i| {
+                    let whole = PathRange {
+                        path_idx: i,
+                        begin_step: 0,
+                        end_step: graph.paths[i].steps.len(),
+                        length: 0,
+                    };
+                    let seq = extract_path_range_sequence(&graph, &whole);
+                    (graph.paths[i].name.clone(), String::from_utf8(seq).unwrap())
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(named(&smooth_gfa(gfa, &config).unwrap()), named(gfa));
     }
 
     fn keyed_path_sequences(gfa: &str) -> FxHashMap<String, String> {

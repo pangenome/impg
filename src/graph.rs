@@ -179,12 +179,18 @@ pub(crate) fn spoa_graph_to_unchoped_gfa(
         .map(|meta| meta.path_name())
         .collect();
     let gfa_output = graph.generate_gfa(&headers, false);
-    let gfa_output = post_process_gfa_for_strands(gfa_output, sequence_metadata);
+    let gfa_output = post_process_gfa_for_strands(gfa_output, sequence_metadata)?;
     unchop_gfa(&gfa_output)
 }
 
-pub fn post_process_gfa_for_strands(gfa: String, sequence_metadata: &[SequenceMetadata]) -> String {
+/// Fails when a sequence has no path of its own name: its strand would be
+/// left unrestored.
+pub fn post_process_gfa_for_strands(
+    gfa: String,
+    sequence_metadata: &[SequenceMetadata],
+) -> io::Result<String> {
     let mut output = String::new();
+    let mut found = 0usize;
 
     // Create a map of sequence names to their strand information
     let strand_map: std::collections::HashMap<String, char> = sequence_metadata
@@ -203,6 +209,7 @@ pub fn post_process_gfa_for_strands(gfa: String, sequence_metadata: &[SequenceMe
 
                 // Check if this path corresponds to a reverse strand sequence
                 if let Some(&strand) = strand_map.get(path_name) {
+                    found += 1;
                     if strand == '-' {
                         // Reverse the path and flip all orientations
                         let segments: Vec<&str> = path_segments.split(',').collect();
@@ -237,7 +244,16 @@ pub fn post_process_gfa_for_strands(gfa: String, sequence_metadata: &[SequenceMe
         output.push('\n');
     }
 
-    output
+    if found != strand_map.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "graph has paths for {found} of {} input sequences: their strands cannot be restored",
+                strand_map.len()
+            ),
+        ));
+    }
+    Ok(output)
 }
 
 pub fn generate_maf_from_intervals(
@@ -1210,10 +1226,7 @@ pub fn generate_gfa_seqwish_from_intervals(
     })?;
     // `prepare_sequences` reverse-complements `-` intervals, so their steps must
     // be emitted in reverse order with flipped orientations.
-    Ok(post_process_gfa_for_strands(
-        gfa,
-        &sequence_metadata(&sequences),
-    ))
+    post_process_gfa_for_strands(gfa, &sequence_metadata(&sequences))
 }
 
 #[cfg(test)]
