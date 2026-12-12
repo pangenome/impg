@@ -682,9 +682,21 @@ pub fn partition_alignments(
             // Strip the partition_num tags before handing to the pipeline.
             // (The pipeline tracks partitions by array index, not by user-facing
             // partition numbers; the usize is only needed for BED filename output.)
+            // Graphs are built on the forward strand of each interval, as with
+            // --separate-files. Smoothing laces the paths of one sequence into
+            // one path, whose name has no strand to restore, so a reverse
+            // interval next to a rehomed sliver stayed reverse-complemented.
             let partition_intervals: Vec<Vec<Interval<u32>>> = collected_partitions
                 .iter()
-                .map(|(_, v)| v.clone())
+                .map(|(_, v)| {
+                    v.iter()
+                        .map(|iv| Interval {
+                            first: iv.first.min(iv.last),
+                            last: iv.first.max(iv.last),
+                            metadata: iv.metadata,
+                        })
+                        .collect()
+                })
                 .collect();
             let final_gfa = crate::partitioned_gfa_pipeline(
                 &partition_intervals,
