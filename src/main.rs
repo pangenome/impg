@@ -6715,6 +6715,7 @@ fn run() -> io::Result<()> {
                 &alignment,
                 alignment_files.as_slice(),
                 sequence_files,
+                false,
             )?;
 
             info!("Index created successfully");
@@ -7015,6 +7016,7 @@ fn run() -> io::Result<()> {
                     &alignment,
                     alignment_files.as_slice(),
                     sequence_files_for_impg,
+                    approximate,
                 )?;
 
                 partition::partition_alignments(
@@ -7816,6 +7818,7 @@ fn run() -> io::Result<()> {
                     &alignment,
                     alignment_files.as_slice(),
                     sequence_files_for_impg,
+                    query.approximate,
                 )?;
 
                 // Parse engine spec early (engine + optional partition size)
@@ -8358,6 +8361,7 @@ fn run() -> io::Result<()> {
                     &alignment,
                     alignment_files.as_slice(),
                     sequence_files,
+                    refine.query.approximate,
                 )?;
                 run_refine_command(&impg, &refine, None)?;
             }
@@ -8534,6 +8538,7 @@ fn run() -> io::Result<()> {
                     &alignment,
                     alignment_files.as_slice(),
                     sequence_files_for_impg,
+                    false,
                 )?;
                 run_similarity_command(
                     &impg,
@@ -9193,6 +9198,7 @@ fn run() -> io::Result<()> {
                     &alignment,
                     alignment_files.as_slice(),
                     sequence_files,
+                    false,
                 )?;
                 run_untangle_command(&impg, &opts, config, sequence_index.as_ref())?;
             }
@@ -9211,6 +9217,7 @@ fn run() -> io::Result<()> {
                 &alignment,
                 alignment_files.as_slice(),
                 sequence_files,
+                false,
             )?;
 
             if list_sequences {
@@ -9325,7 +9332,7 @@ fn run() -> io::Result<()> {
                 )?;
             } else {
                 let alignment_files = resolve_alignment_files(&alignment)?;
-                let impg = initialize_index(&common, &alignment, &alignment_files, Vec::new())?;
+                let impg = initialize_index(&common, &alignment, &alignment_files, Vec::new(), false)?;
                 run_depth_command(
                     &impg,
                     &config,
@@ -11907,6 +11914,7 @@ fn initialize_index(
     alignment: &AlignmentOpts,
     alignment_files: &[String],
     sequence_files: Vec<String>,
+    approximate: bool,
 ) -> io::Result<ImpgWrapper> {
     // The list of alignment files (PAF, 1ALN, or TPA) is pre-resolved
     info!("Found {} alignment file(s)", alignment_files.len());
@@ -11965,7 +11973,11 @@ fn initialize_index(
             !alignment.unidirectional,
         )?)
     };
-    check_tracepoint_sequences(&impg, alignment_files, &sequence_files)?;
+    if approximate {
+        info!("--approximate reads no sequences: not checking the sequence files against the tracepoint alignments");
+    } else {
+        check_tracepoint_sequences(&impg, alignment_files, &sequence_files)?;
+    }
     Ok(impg)
 }
 

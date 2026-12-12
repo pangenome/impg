@@ -734,4 +734,9 @@ fn test_tpa_query_with_missing_sequence_is_an_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("1 of the 3 sequences") && stderr.contains("no_q2.fa): q2."), "{stderr}");
+
+    // --approximate reads no sequences, so the same files are accepted.
+    let args = ["-a", &tpa_arg, "--sequence-files", "no_q2.fa", "-r", "t:0-1000", "-d", "0", "-o", "bed", "--approximate"];
+    let output = query(&get_impg_binary(), work_dir, &args);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
