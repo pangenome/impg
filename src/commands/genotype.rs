@@ -64,24 +64,43 @@ struct SyngCandidateGroup {
 type PathHits = BTreeMap<(String, char), Vec<(u64, u64, Vec<syng::Anchor>)>>;
 
 /// Hits per path and strand, keeping only anchors whose node occurs at one
-/// position of the query window. A syncmer repeated in the window (a repeat
-/// element) matches every copy of it anywhere, so it must neither join copies
-/// nor stretch the query span; a hit left without anchors is dropped. Repeats
-/// on the path stay: paralogs and duplications are copies to choose between.
+/// position of the query window and at one position of each haplotype
+/// (PanSN `sample#haplotype`, or the whole path name without PanSN). A
+/// syncmer repeated in the window (a repeat element) matches every copy of it
+/// anywhere, so it must neither join copies nor stretch the query span. A
+/// syncmer at two places of one haplotype (a transposon, a gene-family copy)
+/// cannot tell which place is the allele, so it anchors neither: a copy
+/// elsewhere that shares only such syncmers with the window loses every
+/// anchor, while the allele keeps those of its single-copy sequence. A hit
+/// left without anchors is dropped.
 fn unique_anchor_hits(hits: &[syng::HomologousIntervalWithAnchors]) -> PathHits {
+    let haplotypes: Vec<String> = hits
+        .iter()
+        .map(|hit| {
+            sweepga::pansn::extract_pansn_key(&hit.genome, sweepga::pansn::PanSnLevel::Haplotype)
+                .unwrap_or_else(|| hit.genome.clone())
+        })
+        .collect();
     let mut sites: FxHashMap<u32, (u64, bool)> = FxHashMap::default();
-    for a in hits.iter().flat_map(|hit| &hit.anchors) {
-        sites
-            .entry(a.node_id)
-            .and_modify(|site| site.1 &= site.0 == a.query_pos)
-            .or_insert((a.query_pos, true));
+    let mut places: FxHashMap<(u32, &str), (u64, bool)> = FxHashMap::default();
+    for (hit, haplotype) in hits.iter().zip(&haplotypes) {
+        for a in &hit.anchors {
+            sites
+                .entry(a.node_id)
+                .and_modify(|site| site.1 &= site.0 == a.query_pos)
+                .or_insert((a.query_pos, true));
+            places
+                .entry((a.node_id, haplotype.as_str()))
+                .and_modify(|place| place.1 &= place.0 == a.target_pos)
+                .or_insert((a.target_pos, true));
+        }
     }
     let mut by_path = PathHits::new();
-    for hit in hits {
+    for (hit, haplotype) in hits.iter().zip(&haplotypes) {
         let unique: Vec<syng::Anchor> = hit
             .anchors
             .iter()
-            .filter(|a| sites[&a.node_id].1)
+            .filter(|a| sites[&a.node_id].1 && places[&(a.node_id, haplotype.as_str())].1)
             .copied()
             .collect();
         if hit.end > hit.start && !unique.is_empty() {
@@ -2854,18 +2873,34 @@ mod tests {
             anchors,
         };
         // Node 7 occurs twice in the window (query 0 and 9,000): its hits
-        // 290 kb away carry nothing; node 8 occurs twice on hapA (a paralog)
-        // but once in the window, so both copies keep it
+        // 290 kb away carry nothing. Node 8 occurs once in the window but at
+        // two places of haplotype A#1 (on two contigs): neither copy keeps it,
+        // and the copy that has no other anchor is dropped. Node 9 occurs once
+        // on A#1 and once on B#1, so both keep it
         let hits = vec![
             hit(
-                "hapA",
+                "A#1#chr1",
                 1_000,
                 2_000,
-                vec![anchor(0, 1_000, 7), anchor(500, 1_500, 8)],
+                vec![
+                    anchor(0, 1_000, 7),
+                    anchor(500, 1_500, 8),
+                    anchor(800, 1_800, 9),
+                ],
             ),
-            hit("hapA", 300_000, 300_100, vec![anchor(9_000, 300_000, 7)]),
-            hit("hapA", 400_000, 400_100, vec![anchor(500, 400_000, 8)]),
-            hit("hapB", 0, 100, vec![anchor(0, 0, 7)]),
+            hit(
+                "A#1#chr1",
+                300_000,
+                300_100,
+                vec![anchor(9_000, 300_000, 7)],
+            ),
+            hit("A#1#chr2", 400_000, 400_100, vec![anchor(500, 400_000, 8)]),
+            hit(
+                "B#1#chr1",
+                0,
+                100,
+                vec![anchor(0, 0, 7), anchor(800, 80, 9)],
+            ),
         ];
         let by_path = unique_anchor_hits(&hits);
         let kept: Vec<_> = by_path
@@ -2875,7 +2910,7 @@ mod tests {
                     .map(move |(start, _, anchors)| (genome.as_str(), *start, anchors.len()))
             })
             .collect();
-        assert_eq!(kept, [("hapA", 1_000, 1), ("hapA", 400_000, 1)]);
+        assert_eq!(kept, [("A#1#chr1", 1_000, 1), ("B#1#chr1", 0, 1)]);
     }
 
     #[test]
