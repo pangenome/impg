@@ -531,24 +531,42 @@ fn classify(query: u32, r: &AdjustedInterval, targets: &[bool], min_len: i32) ->
 
 /// Query `[start, end)` of `query` and return the records after the self
 /// interval that `ImpgIndex::query` puts first.
+/// CIGARs of the records of [`query_records`]: none, exact, or only good
+/// enough to place cut points (see `ImpgIndex::query_placement`).
+#[derive(Clone, Copy, PartialEq)]
+enum Cigars {
+    None,
+    Exact,
+    Placement,
+}
+
 fn query_records(
     impg: &impl ImpgIndex,
     query: u32,
     start: i32,
     end: i32,
-    store_cigar: bool,
+    cigars: Cigars,
     config: &UntangleConfig,
     sequence_index: Option<&UnifiedSequenceIndex>,
 ) -> io::Result<Vec<AdjustedInterval>> {
-    let mut results = impg.query(
-        query,
-        start,
-        end,
-        store_cigar,
-        config.min_result_identity,
-        sequence_index,
-        false,
-    )?;
+    let mut results = match cigars {
+        Cigars::Placement => impg.query_placement(
+            query,
+            start,
+            end,
+            config.min_result_identity,
+            sequence_index,
+        )?,
+        _ => impg.query(
+            query,
+            start,
+            end,
+            cigars == Cigars::Exact,
+            config.min_result_identity,
+            sequence_index,
+            false,
+        )?,
+    };
     match results.first() {
         Some((q, _, _)) if q.metadata == query && q.first == start && q.last == end => {}
         _ => {
@@ -782,7 +800,8 @@ fn name_ranks(seq_index: &SequenceIndex) -> io::Result<Vec<u32>> {
 ///    ([`supported_cut_points`]).
 /// 2. Query cuts: for each query Q, 0, `len(Q)`, every start and end on Q of
 ///    its kept records to targets (support 1 each), and the projection onto Q,
-///    through the CIGAR of each such record, of every cut of its target that
+///    through the placement CIGAR of each such record (`ImpgIndex::query_placement`:
+///    the alignment, or the chain anchors of a SYNG index), of every cut of its target that
 ///    lies strictly inside the record's target span (with the support of the
 ///    target cut); merged by support with `merge_dist` on Q.
 ///
@@ -814,7 +833,7 @@ fn shared_auto_cut_points(
         .par_iter()
         .map(|&t| {
             let len = seq_len(seq_index, t)?;
-            let records = query_records(impg, t, 0, len, false, config, sequence_index)?;
+            let records = query_records(impg, t, 0, len, Cigars::None, config, sequence_index)?;
             let mut counts = Counts::default();
             let mut points = Vec::new();
             for r in &records {
@@ -860,7 +879,8 @@ fn shared_auto_cut_points(
         .par_iter()
         .map(|&q| {
             let len = seq_len(seq_index, q)?;
-            let records = query_records(impg, q, 0, len, true, config, sequence_index)?;
+            let records =
+                query_records(impg, q, 0, len, Cigars::Placement, config, sequence_index)?;
             let mut counts = Counts::default();
             let mut points = Vec::new();
             let mut projected = 0;
@@ -1007,7 +1027,7 @@ pub fn run_untangle(
     let scored: Vec<(Option<SegmentResult>, Counts)> = work
         .par_iter()
         .map(|&(q, s, e)| {
-            let records = query_records(impg, q, s, e, true, config, sequence_index)?;
+            let records = query_records(impg, q, s, e, Cigars::Exact, config, sequence_index)?;
             let mut counts = Counts::default();
             let (self_coverage, candidates) = build_intervals(
                 q,

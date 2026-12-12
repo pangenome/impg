@@ -58,6 +58,101 @@ fn cigar_blocks(
     out
 }
 
+/// Anchors of `h` inside both spans, as (homolog, range) offsets from the
+/// span starts (the homolog in the orientation of the range), kept when they
+/// follow the previous kept one on both sides without overlap.
+fn colinear_anchors(
+    (qs, qe): (u64, u64),
+    h: &HomologousInterval,
+    anchors: &[Anchor],
+    len: u64,
+) -> Vec<(usize, usize)> {
+    let reverse = h.strand == '-';
+    let mut pairs: Vec<(usize, usize)> = anchors
+        .iter()
+        .filter(|a| {
+            a.query_pos >= qs
+                && a.query_pos + len <= qe
+                && a.target_pos >= h.start
+                && a.target_pos + len <= h.end
+        })
+        .map(|a| {
+            let o = if reverse {
+                h.end - a.target_pos - len
+            } else {
+                a.target_pos - h.start
+            };
+            (o as usize, (a.query_pos - qs) as usize)
+        })
+        .collect();
+    pairs.sort_unstable_by_key(|&(o, q)| (q, o));
+    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
+    for (o, q) in pairs {
+        if kept
+            .last()
+            .is_none_or(|&(po, pq)| o >= po + len as usize && q >= pq + len as usize)
+        {
+            kept.push((o, q));
+        }
+    }
+    kept
+}
+
+/// CIGAR of `h` against `(qs, qe)` built from its chain anchors alone, with
+/// no sequence read: each anchor is a match of `len` bp, and the stretch
+/// between two anchors (or between an anchor and a span end) is a match as
+/// long as its shorter side followed by an indel of the difference. It
+/// places a point of one side on the other side to within the length of the
+/// stretch around it.
+fn anchor_cigar(
+    (qs, qe): (u64, u64),
+    h: &HomologousInterval,
+    anchors: &[Anchor],
+    len: u64,
+) -> Vec<CigarOp> {
+    let kept = colinear_anchors((qs, qe), h, anchors, len);
+    let len = len as usize;
+    let mut cigar = Vec::new();
+    let gap = |cigar: &mut Vec<CigarOp>, d_other: usize, d_range: usize| {
+        push_cigar_run(cigar, d_other.min(d_range) as i64, 'M');
+        push_cigar_run(cigar, d_other.saturating_sub(d_range) as i64, 'I');
+        push_cigar_run(cigar, d_range.saturating_sub(d_other) as i64, 'D');
+    };
+    let (mut o, mut q) = (0, 0);
+    for (ao, aq) in kept {
+        gap(&mut cigar, ao - o, aq - q);
+        push_cigar_run(&mut cigar, len as i64, 'M');
+        (o, q) = (ao + len, aq + len);
+    }
+    gap(
+        &mut cigar,
+        (h.end - h.start) as usize - o,
+        (qe - qs) as usize - q,
+    );
+    cigar
+}
+
+/// The record of homolog `h` (sequence id `id`) covering `(qs, qe)` of
+/// `target_id`.
+fn record(
+    id: u32,
+    h: &HomologousInterval,
+    (qs, qe): (u64, u64),
+    target_id: u32,
+    cigar: Vec<CigarOp>,
+) -> AdjustedInterval {
+    let (first, last) = if h.strand == '-' {
+        (h.end as i32, h.start as i32)
+    } else {
+        (h.start as i32, h.end as i32)
+    };
+    (
+        Interval::new(first, last, id),
+        cigar,
+        Interval::new(qs as i32, qe as i32, target_id),
+    )
+}
+
 /// A SYNG index queried with the one-hop query of `impg query`.
 pub struct SyngOneHopIndex<'a> {
     wrapper: &'a SyngImpgWrapper,
@@ -72,6 +167,11 @@ impl<'a> SyngOneHopIndex<'a> {
             params,
             merge_distance,
         }
+    }
+
+    fn syncmer_len(&self) -> u64 {
+        let p = &self.wrapper.syng_index().params;
+        (p.k + p.w) as u64
     }
 
     /// Homologs of `[start, end)` on `target_id` with their sequence id, the
@@ -143,40 +243,11 @@ impl<'a> SyngOneHopIndex<'a> {
         };
         let q = fetch(query, qs, qe)?;
         let mut other = fetch(&h.genome, h.start, h.end)?;
-        let reverse = h.strand == '-';
-        if reverse {
+        if h.strand == '-' {
             other = reverse_complement(&other);
         }
-        // Anchors inside both spans, as (homolog, query) offsets, kept when
-        // they follow the previous kept one on both sides without overlap.
-        let len = (self.wrapper.syng_index().params.k + self.wrapper.syng_index().params.w) as u64;
-        let mut pairs: Vec<(usize, usize)> = anchors
-            .iter()
-            .filter(|a| {
-                a.query_pos >= qs
-                    && a.query_pos + len <= qe
-                    && a.target_pos >= h.start
-                    && a.target_pos + len <= h.end
-            })
-            .map(|a| {
-                let o = if reverse {
-                    h.end - a.target_pos - len
-                } else {
-                    a.target_pos - h.start
-                };
-                (o as usize, (a.query_pos - qs) as usize)
-            })
-            .collect();
-        pairs.sort_unstable_by_key(|&(o, q)| (q, o));
-        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
-        for (o, q) in pairs {
-            if kept
-                .last()
-                .is_none_or(|&(po, pq)| o >= po + len as usize && q >= pq + len as usize)
-            {
-                kept.push((o, q));
-            }
-        }
+        let len = self.syncmer_len();
+        let kept = colinear_anchors((qs, qe), h, anchors, len);
         let ops = anchor_seeded_cigar(&other, &q, &kept, len as usize, Some(len as usize))
             .ok_or_else(|| {
                 io::Error::other(format!(
@@ -353,19 +424,41 @@ impl ImpgIndex for SyngOneHopIndex<'_> {
                 }) {
                     return Ok(None);
                 }
-                let (first, last) = if h.strand == '-' {
-                    (h.end as i32, h.start as i32)
-                } else {
-                    (h.start as i32, h.end as i32)
-                };
-                Ok(Some((
-                    Interval::new(first, last, *id),
-                    if store_cigar { cigar } else { Vec::new() },
-                    Interval::new(*qs as i32, *qe as i32, target_id),
-                )))
+                let cigar = if store_cigar { cigar } else { Vec::new() };
+                Ok(Some(record(*id, h, (*qs, *qe), target_id, cigar)))
             })
             .collect::<io::Result<_>>()?;
         results.extend(records.into_iter().flatten());
+        Ok(results)
+    }
+
+    /// Without a minimum identity, the CIGARs come from the chain anchors
+    /// (see [`anchor_cigar`]) and no homolog is realigned.
+    fn query_placement(
+        &self,
+        target_id: u32,
+        range_start: i32,
+        range_end: i32,
+        min_gap_compressed_identity: Option<f64>,
+        sequence_index: Option<&UnifiedSequenceIndex>,
+    ) -> io::Result<Vec<AdjustedInterval>> {
+        if min_gap_compressed_identity.is_some() {
+            return self.query(
+                target_id,
+                range_start,
+                range_end,
+                true,
+                min_gap_compressed_identity,
+                sequence_index,
+                false,
+            );
+        }
+        let len = self.syncmer_len();
+        let mut results = vec![make_self_interval(target_id, range_start, range_end, true)];
+        for (id, h, span, anchors) in self.homologs(target_id, range_start, range_end)? {
+            let cigar = anchor_cigar(span, &h, &anchors, len);
+            results.push(record(id, &h, span, target_id, cigar));
+        }
         Ok(results)
     }
 
@@ -512,5 +605,42 @@ impl ImpgIndex for SyngOneHopIndex<'_> {
 
     fn syng_index_ref(&self) -> Option<&crate::syng::SyngIndex> {
         Some(self.wrapper.syng_index())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_cigar_spans_both_sides_on_the_reverse_strand() {
+        let h = HomologousInterval {
+            genome: "b".into(),
+            start: 1000,
+            end: 1300,
+            strand: '-',
+            cigar: None,
+        };
+        // homolog offsets 40 and 150 in the orientation of the range
+        let anchors = [(1250, 50), (1140, 120)].map(|(t, q)| Anchor {
+            query_pos: q,
+            target_pos: t,
+            node_id: 0,
+        });
+        let ops: Vec<(i32, char)> = anchor_cigar((0, 250), &h, &anchors, 10)
+            .iter()
+            .map(|op| (op.len(), op.op()))
+            .collect();
+        let expected = [
+            (40, 'M'),
+            (10, 'D'),
+            (10, 'M'),
+            (60, 'M'),
+            (40, 'I'),
+            (10, 'M'),
+            (120, 'M'),
+            (20, 'I'),
+        ];
+        assert_eq!(ops, expected);
     }
 }

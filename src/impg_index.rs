@@ -76,6 +76,30 @@ pub trait ImpgIndex: Send + Sync {
         approximate_mode: bool,
     ) -> io::Result<Vec<AdjustedInterval>>;
 
+    /// Records of `[range_start, range_end)` as `query` returns them, with
+    /// CIGARs used only to place points of one side on the other. An index
+    /// may build them from data coarser than an alignment (a SYNG index from
+    /// its chain anchors, without realigning). Defaults to `query` with
+    /// CIGARs.
+    fn query_placement(
+        &self,
+        target_id: u32,
+        range_start: i32,
+        range_end: i32,
+        min_gap_compressed_identity: Option<f64>,
+        sequence_index: Option<&UnifiedSequenceIndex>,
+    ) -> io::Result<Vec<AdjustedInterval>> {
+        self.query(
+            target_id,
+            range_start,
+            range_end,
+            true,
+            min_gap_compressed_identity,
+            sequence_index,
+            false,
+        )
+    }
+
     /// Query with pre-populated CIGAR cache for efficiency.
     /// Query a range, reusing cached CIGARs. With `approximate_mode` the
     /// projection interpolates from the segment boundaries instead, and no
