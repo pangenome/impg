@@ -2036,8 +2036,8 @@ struct CommonOpts {
     #[clap(short, long, default_value = "1")]
     verbose: u8,
 
-    /// Sort graphs with single-threaded path SGD, so the GFA is identical
-    /// across runs and thread counts (slower: +21% sort time on yeast chrV)
+    /// Sort graphs with path SGD in fixed-order batches, so the GFA is
+    /// identical across runs and thread counts
     #[clap(long, action)]
     deterministic: bool,
 }

@@ -1220,10 +1220,8 @@ fn interval_bp(intervals: &[coitrees::Interval<u32>]) -> u64 {
 }
 
 /// Run the partitioned GFA pipeline: build per-partition GFAs (one per
-/// thread, `num_threads` at a time), each normalized and sorted as with
-/// `--separate-files`, then lace them as `impg lace` does. The laced graph is
-/// not sorted again: one path SGD over the whole graph runs on one thread
-/// with `--deterministic` (55 of 60 min on 12 yeast assemblies).
+/// thread, `num_threads` at a time), lace them together, then run a single
+/// final gfaffix normalization + sort.
 pub fn partitioned_gfa_pipeline(
     partitions: &[Vec<coitrees::Interval<u32>>],
     impg: &impl impg_index::ImpgIndex,
@@ -1285,12 +1283,6 @@ pub fn partitioned_gfa_pipeline(
             scoring_params,
             engine_opts,
         )?;
-        // An empty partition graph has no segment to normalize
-        let gfa = if gfa.lines().any(|l| l.starts_with("S\t")) {
-            graph::normalize_and_sort(gfa, engine_opts.pipeline.aln.num_threads)?
-        } else {
-            gfa
-        };
         let done = completed.fetch_add(1, Relaxed) + 1;
         info!(
             "[partitioned] Completed partition {}/{} ({} intervals, {} bp) in {:.1}s (pipeline elapsed: {:.1}s)",
@@ -1339,8 +1331,13 @@ pub fn partitioned_gfa_pipeline(
     // 2. Lace all partition GFAs together
     info!("[partitioned] Lacing {} partition GFAs", sub_gfas.len());
     let laced = commands::lace::lace_subgraphs(&sub_gfas, None)?;
+    // Free all sub-partition GFAs before gfaffix/sort
     drop(sub_gfas);
-    apply_graph_transforms(laced, engine_opts)
+
+    // 3. Single final gfaffix normalization + sort
+    info!("[partitioned] Running final gfaffix normalization");
+    let final_gfa = graph::normalize_and_sort(laced, engine_opts.pipeline.aln.num_threads)?;
+    apply_graph_transforms(final_gfa, engine_opts)
 }
 
 #[cfg(test)]
