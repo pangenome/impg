@@ -4596,8 +4596,12 @@ enum GenotypeCommand {
         min_anchors: usize,
 
         /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors
-        #[clap(long, value_parser, default_value_t = 0.8)]
+        #[clap(long, value_parser, default_value_t = 0.3)]
         min_span_fraction: f64,
+
+        /// Minimum shared syncmer anchors of a candidate as a fraction of the best-anchored candidate of the region (0 = no minimum)
+        #[clap(long, value_parser, default_value_t = 0.02)]
+        min_anchor_ratio: f64,
 
         /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
         #[clap(long, action)]
@@ -5485,8 +5489,12 @@ start and rank, and does not depend on the number of threads.")]
         min_anchors: usize,
 
         /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors
-        #[clap(long, value_parser, default_value_t = 0.8)]
+        #[clap(long, value_parser, default_value_t = 0.3)]
         min_span_fraction: f64,
+
+        /// Minimum shared syncmer anchors of a candidate as a fraction of the best-anchored candidate of the region (0 = no minimum)
+        #[clap(long, value_parser, default_value_t = 0.02)]
+        min_anchor_ratio: f64,
 
         /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
         #[clap(long, action)]
@@ -8651,6 +8659,7 @@ fn run() -> io::Result<()> {
                 syng_extension,
                 min_anchors,
                 min_span_fraction,
+                min_anchor_ratio,
                 keep_shared_nodes,
                 emit_report,
                 sequence,
@@ -8850,6 +8859,7 @@ fn run() -> io::Result<()> {
                         syng_extension,
                         min_anchors,
                         min_span_fraction,
+                        min_anchor_ratio,
                         keep_shared_nodes,
                     })
                 };
@@ -8966,6 +8976,7 @@ fn run() -> io::Result<()> {
             syng_extension,
             min_anchors,
             min_span_fraction,
+            min_anchor_ratio,
             keep_shared_nodes,
             output,
             stitch,
@@ -9162,6 +9173,7 @@ fn run() -> io::Result<()> {
                 syng_extension,
                 min_anchors,
                 min_span_fraction,
+                min_anchor_ratio,
                 keep_shared_nodes,
                 gaf_path: gaf_path.as_deref(),
                 stitch,

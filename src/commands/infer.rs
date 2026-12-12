@@ -60,6 +60,7 @@ pub struct InferConfig<'a> {
     pub syng_extension: u64,
     pub min_anchors: usize,
     pub min_span_fraction: f64,
+    pub min_anchor_ratio: f64,
     pub keep_shared_nodes: bool,
     pub gaf_path: Option<&'a str>,
     pub stitch: StitchMode,
@@ -458,6 +459,7 @@ fn compute_local_call_sets(
             syng_extension: config.syng_extension,
             min_anchors: config.min_anchors,
             min_span_fraction: config.min_span_fraction,
+            min_anchor_ratio: config.min_anchor_ratio,
             keep_shared_nodes: config.keep_shared_nodes,
             // -d: the largest gap or SV absorbed inside one interval
             max_copy_gap: config
@@ -1787,6 +1789,7 @@ mod tests {
             syng_extension: 0,
             min_anchors: 1,
             min_span_fraction: 0.0,
+            min_anchor_ratio: 0.0,
             keep_shared_nodes: false,
             gaf_path: None,
             min_read_link_anchors: 1,
