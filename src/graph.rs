@@ -985,28 +985,29 @@ pub fn set_deterministic_sort(on: bool) {
     DETERMINISTIC_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Path SGD threads in use in this process. Sorts that run at the same time
-/// (one per partition worker) share the `-t` threads of the global rayon
-/// pool, and a later sort takes the threads that finished sorts gave back.
-static SGD_THREADS_IN_USE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+/// Threads of path SGD and smoothing in use in this process. Steps that run
+/// at the same time (one per partition worker) share the `-t` threads of the
+/// global rayon pool, and a later step takes the threads that finished steps
+/// gave back.
+static THREADS_IN_USE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
-/// Path SGD threads taken from [`SGD_THREADS_IN_USE`], given back on drop.
-struct SgdThreads(usize);
+/// Threads taken from [`THREADS_IN_USE`], given back on drop.
+pub(crate) struct ThreadBudget(pub(crate) usize);
 
-impl SgdThreads {
+impl ThreadBudget {
     /// Up to `wanted` of the free threads, and at least one.
-    fn take(wanted: usize) -> Self {
-        let mut in_use = SGD_THREADS_IN_USE.lock().unwrap();
+    pub(crate) fn take(wanted: usize) -> Self {
+        let mut in_use = THREADS_IN_USE.lock().unwrap();
         let free = rayon::current_num_threads().saturating_sub(*in_use);
         let n = wanted.min(free).max(1);
         *in_use += n;
-        SgdThreads(n)
+        ThreadBudget(n)
     }
 }
 
-impl Drop for SgdThreads {
+impl Drop for ThreadBudget {
     fn drop(&mut self) {
-        *SGD_THREADS_IN_USE.lock().unwrap() -= self.0;
+        *THREADS_IN_USE.lock().unwrap() -= self.0;
     }
 }
 
@@ -1049,7 +1050,7 @@ pub fn sort_gfa_pipeline(
     }
 
     // Create Ygs parameters from the initial graph, matching the gfasort CLI.
-    let sgd_threads = SgdThreads::take(num_threads);
+    let sgd_threads = ThreadBudget::take(num_threads);
     log::debug!(
         "[sort] path SGD on {} of {} requested threads ({} nodes)",
         sgd_threads.0,

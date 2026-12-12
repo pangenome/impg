@@ -432,8 +432,15 @@ fn smooth_gfa_pass(
     // aligner failure would silently change the requested smoothing semantics.
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads = crate::graph::ThreadBudget::take(config.num_threads);
+    info!(
+        "[smooth] {} blocks on {} of {} requested threads",
+        blocks.len(),
+        threads.0,
+        config.num_threads
+    );
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(config.num_threads)
+        .num_threads(threads.0)
         .build()
         .map_err(|e| io::Error::other(format!("failed to build thread pool: {}", e)))?;
     let n_smoothed = AtomicUsize::new(0);
