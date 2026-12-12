@@ -396,6 +396,87 @@ fn test_syng_refine_extends_to_the_haplotype_that_spans_both_edges() {
 }
 
 #[test]
+fn test_syng_untangle_scores_realigned_homologs_on_both_strands() {
+    let _guard = lock_syng();
+    let bin = impg_binary().unwrap();
+    use std::io::Write;
+
+    // sampleB = sampleA with a SNP every 499 bp from 250; sampleC = the
+    // reverse complement of sampleA.
+    let dir = std::env::temp_dir().join("impg_test_syng_untangle");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fasta, prefix) = (dir.join("panel.fa"), dir.join("panel.syng"));
+    let a = numeric_to_ascii(&make_sequence_numeric(6000, 11));
+    let b = mutate_ascii_every(&a, 250, 499);
+    let c: Vec<u8> = a
+        .iter()
+        .rev()
+        .map(|&x| match x {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect();
+    let mut f = std::fs::File::create(&fasta).unwrap();
+    for (name, seq) in [("sampleA", &a), ("sampleB", &b), ("sampleC", &c)] {
+        writeln!(f, ">{name}#0#chr1\n{}", String::from_utf8_lossy(seq)).unwrap();
+    }
+    drop(f);
+    let (fa, pre) = (fasta.to_str().unwrap(), prefix.to_str().unwrap());
+    let build = Command::new(&bin)
+        .args(["syng", "--fasta", fa, "-o", pre])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Window 1000-2000 of sampleA: sampleC matches all 1000 bp on the
+    // reverse strand (Jaccard 1), sampleB 998 bp (SNPs at 1248 and 1747).
+    let run = Command::new(&bin)
+        .args([
+            "untangle",
+            "-a",
+            pre,
+            "--sequence-files",
+            fa,
+            "-q",
+            "sampleA#0#chr1",
+        ])
+        .args(["-w", "1000", "-n", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8(run.stdout).unwrap();
+    let rows: Vec<Vec<&str>> = out
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|r| r[1] == "1000")
+        .collect();
+    assert_eq!(rows.len(), 2, "{out}");
+    assert_eq!(
+        rows[0][3..8],
+        ["sampleC#0#chr1", "4000", "5000", "1.000000", "-"],
+        "{out}"
+    );
+    assert_eq!(
+        rows[1][3..8],
+        ["sampleB#0#chr1", "1000", "2000", "0.996008", "+"],
+        "{out}"
+    );
+    assert_eq!((rows[0][12], rows[1][12]), ("1000", "998"), "{out}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn test_syng_render_bundle_preserves_source_namespace() {
     let _guard = lock_syng();
     let Some(bin) = impg_binary() else {

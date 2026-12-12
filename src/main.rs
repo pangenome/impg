@@ -4422,6 +4422,32 @@ impl SyngQueryOpts {
             walk_anchors: self.syng_seed_walk_anchors.max(1),
         })
     }
+
+    /// The SYNG index at `prefix` queried with the one-hop query of `impg
+    /// query`, realigning homologs with the sequences of `sequence_index`.
+    fn load_one_hop<'a>(
+        &self,
+        prefix: &str,
+        sequence_index: &'a UnifiedSequenceIndex,
+    ) -> io::Result<(impg::SyngImpgWrapper, refine::SyngRefine<'a>)> {
+        let seed_filter = self.seed_filter()?;
+        info!("Loading syng index from prefix: {prefix}");
+        let syng_index = impg::syng::SyngIndex::load(prefix, impg::syng::SyncmerParams::default())?;
+        let seq_index = syng_index.build_seq_index();
+        Ok((
+            impg::SyngImpgWrapper::new(syng_index, seq_index, self.syng_padding),
+            refine::SyngRefine {
+                sequence_index,
+                padding: self.syng_padding,
+                extension: self.syng_extension,
+                extend_budget: self.syng_extend_budget,
+                min_chain_anchors: self.syng_min_chain_anchors,
+                min_chain_fraction: self.syng_min_chain_fraction,
+                seed_filter,
+                max_chain_gap: self.syng_max_chain_gap,
+            },
+        ))
+    }
 }
 
 /// Refinement-specific options
@@ -5244,6 +5270,9 @@ start and rank, and does not depend on the number of threads.")]
 
         #[clap(flatten)]
         sequence: SequenceOpts,
+
+        #[clap(flatten)]
+        syng: SyngQueryOpts,
 
         // --- Untangle-specific ---
         #[clap(flatten)]
@@ -9164,23 +9193,12 @@ fn run() -> io::Result<()> {
         Args::Untangle {
             alignment,
             sequence,
+            syng,
             untangle: opts,
             common,
         } => {
             initialize_threads_and_log(&common);
             let config = opts.config()?;
-            let alignment_files = resolve_alignment_files(&alignment)?;
-            let sequence_files = sequence.resolve_sequence_files()?;
-            if alignment_files
-                .iter()
-                .any(|f| f.ends_with(".1aln") || f.ends_with(".tpa"))
-                && sequence_files.is_empty()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Sequence files (FASTA or AGC) are required for 'untangle' with .1aln/.tpa alignment files to convert tracepoints to CIGAR strings. Use --sequence-files or --sequence-list",
-                ));
-            }
             let format = opts.output_format();
             info!(
                 "Untangle: segmentation {}, -n {}{}, -j {}, --min-result-identity {}, --min-output-length {} bp, --max-self-coverage {}{}, output {}",
@@ -9203,71 +9221,39 @@ fn run() -> io::Result<()> {
             );
 
             let sequence_index = sequence.build_sequence_index()?;
-            let impg = initialize_index(
-                &common,
-                &alignment,
-                alignment_files.as_slice(),
-                sequence_files,
-            )?;
-            let seq_index = impg.seq_index();
-            let queries = untangle::sequence_ids(
-                seq_index,
-                sequence_index.as_ref(),
-                opts.query_name.as_deref(),
-                opts.query_list.as_deref(),
-                "query",
-            )?;
-            let target_ids = untangle::sequence_ids(
-                seq_index,
-                sequence_index.as_ref(),
-                opts.target_name.as_deref(),
-                opts.target_list.as_deref(),
-                "target",
-            )?;
-            let mut targets = vec![false; seq_index.len()];
-            for &t in &target_ids {
-                targets[t as usize] = true;
+            if let Some(syng_prefix) = resolve_syng_prefix(&alignment) {
+                // Each homolog of the one-hop syng query is realigned to the
+                // segment span it covers for the CIGAR that untangle scores.
+                let sequence_index = sequence_index.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Sequence files are required for untangle on a SYNG index (realignment of each homolog). Use --sequence-files or --sequence-list",
+                    )
+                })?;
+                let (wrapper, params) = syng.load_one_hop(&syng_prefix, sequence_index)?;
+                let index = impg::syng_one_hop::SyngOneHopIndex::new(&wrapper, params, 0);
+                run_untangle_command(&index, &opts, config, Some(sequence_index))?;
+            } else {
+                let alignment_files = resolve_alignment_files(&alignment)?;
+                let sequence_files = sequence.resolve_sequence_files()?;
+                if alignment_files
+                    .iter()
+                    .any(|f| f.ends_with(".1aln") || f.ends_with(".tpa"))
+                    && sequence_files.is_empty()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Sequence files (FASTA or AGC) are required for 'untangle' with .1aln/.tpa alignment files to convert tracepoints to CIGAR strings. Use --sequence-files or --sequence-list",
+                    ));
+                }
+                let impg = initialize_index(
+                    &common,
+                    &alignment,
+                    alignment_files.as_slice(),
+                    sequence_files,
+                )?;
+                run_untangle_command(&impg, &opts, config, sequence_index.as_ref())?;
             }
-            info!(
-                "Index: {} sequences; {} queries, {} targets",
-                seq_index.len(),
-                queries.len(),
-                target_ids.len()
-            );
-
-            let cut_points = match &opts.cut_points_input {
-                Some(path) => Some(untangle::read_cut_points(path, seq_index, &queries)?),
-                None => None,
-            };
-            let segmentation = match (&cut_points, opts.window) {
-                (Some(cuts), _) => untangle::Segmentation::CutPoints(cuts),
-                (None, Some(window)) => untangle::Segmentation::Window {
-                    window,
-                    merge_dist: opts.merge_dist,
-                },
-                (None, None) => unreachable!("clap requires --window or --cut-points-input"),
-            };
-            let result = untangle::run_untangle(
-                &impg,
-                &queries,
-                &targets,
-                &segmentation,
-                &config,
-                sequence_index.as_ref(),
-            )?;
-
-            if let Some(path) = &opts.cut_points_output {
-                let mut out = BufWriter::new(File::create(path).map_err(|e| {
-                    io::Error::new(e.kind(), format!("failed to create '{path}': {e}"))
-                })?);
-                let n = untangle::write_cut_points(&mut out, &result.cut_points, seq_index)?;
-                out.flush()?;
-                info!("Wrote {n} cut points to {path}");
-            }
-            let mut out = BufWriter::new(io::stdout());
-            let rows = untangle::write_output(&mut out, format, &result, seq_index)?;
-            out.flush()?;
-            info!("Wrote {rows} {} lines to stdout", format.name());
         }
         Args::Stats {
             common,
@@ -11571,6 +11557,78 @@ fn render_graph_image(
 }
 
 /// Load/generate index based on common and alignment options
+/// Untangle the queries of `opts` on `impg` and write the output (and the cut
+/// points) of `impg untangle`.
+fn run_untangle_command(
+    impg: &impl ImpgIndex,
+    opts: &UntangleOpts,
+    config: untangle::UntangleConfig,
+    sequence_index: Option<&UnifiedSequenceIndex>,
+) -> io::Result<()> {
+    let format = opts.output_format();
+    let seq_index = impg.seq_index();
+    let queries = untangle::sequence_ids(
+        seq_index,
+        sequence_index,
+        opts.query_name.as_deref(),
+        opts.query_list.as_deref(),
+        "query",
+    )?;
+    let target_ids = untangle::sequence_ids(
+        seq_index,
+        sequence_index,
+        opts.target_name.as_deref(),
+        opts.target_list.as_deref(),
+        "target",
+    )?;
+    let mut targets = vec![false; seq_index.len()];
+    for &t in &target_ids {
+        targets[t as usize] = true;
+    }
+    info!(
+        "Index: {} sequences; {} queries, {} targets",
+        seq_index.len(),
+        queries.len(),
+        target_ids.len()
+    );
+
+    let cut_points = match &opts.cut_points_input {
+        Some(path) => Some(untangle::read_cut_points(path, seq_index, &queries)?),
+        None => None,
+    };
+    let segmentation = match (&cut_points, opts.window) {
+        (Some(cuts), _) => untangle::Segmentation::CutPoints(cuts),
+        (None, Some(window)) => untangle::Segmentation::Window {
+            window,
+            merge_dist: opts.merge_dist,
+        },
+        (None, None) => unreachable!("clap requires --window or --cut-points-input"),
+    };
+    let result = untangle::run_untangle(
+        impg,
+        &queries,
+        &targets,
+        &segmentation,
+        &config,
+        sequence_index,
+    )?;
+
+    if let Some(path) = &opts.cut_points_output {
+        let mut out =
+            BufWriter::new(File::create(path).map_err(|e| {
+                io::Error::new(e.kind(), format!("failed to create '{path}': {e}"))
+            })?);
+        let n = untangle::write_cut_points(&mut out, &result.cut_points, seq_index)?;
+        out.flush()?;
+        info!("Wrote {n} cut points to {path}");
+    }
+    let mut out = BufWriter::new(io::stdout());
+    let rows = untangle::write_output(&mut out, format, &result, seq_index)?;
+    out.flush()?;
+    info!("Wrote {rows} {} lines to stdout", format.name());
+    Ok(())
+}
+
 /// Refine the regions of `refine` on `impg` and write the table (and the
 /// support BED) of `impg refine`.
 fn run_refine_command(
