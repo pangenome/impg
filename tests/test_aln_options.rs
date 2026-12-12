@@ -77,6 +77,27 @@ fn align_fastga_defaults_to_haplotype_seeds() {
     }
 }
 
+/// `impg graph -a` filters given alignments many:many; auto's 1:1 is for FastGA's own.
+#[test]
+fn graph_given_alignments_keep_many_to_many() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, lines) = align(dir.path(), &[]);
+    assert!(lines > 0);
+    let out = Command::new(env!("CARGO_BIN_EXE_impg"))
+        .args(["graph", "--sequence-files"])
+        .arg(dir.path().join("pair.fa"))
+        .arg("-a")
+        .arg(dir.path().join("out/alignments.paf"))
+        .arg("-g")
+        .arg(dir.path().join("g.gfa"))
+        .args(["-t", "1", "-v", "1"])
+        .output()
+        .expect("run impg graph");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("num-mappings many:many"), "{stderr}");
+}
+
 /// `--map-pct-identity` reaches wfmash; it was always -p90.
 #[test]
 fn align_map_pct_identity_reaches_wfmash() {

@@ -26,7 +26,7 @@ use sweepga::library_api::SweepgaAlignConfig;
 #[command(mut_arg("num_mappings", |a| a.default_value("auto").help(
     "n:m-best mappings kept in query:target dimensions. 1:1 (orthogonal), use ∞/many for \
      unbounded. Default auto: 1:1 with FastGA (haplotype seeds also align repeat copies \
-     across chromosomes), many:many with wfmash. A bounded n:m also sets wfmash -n to the \
+     across chromosomes), many:many with wfmash or given alignments (graph -a). A bounded n:m also sets wfmash -n to the \
      larger side; else wfmash keeps its default -n 1"
 )))]
 #[command(mut_arg("fastga_haplotype_seeds", |a| a.help(

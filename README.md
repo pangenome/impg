@@ -652,7 +652,7 @@ doesn't meet your need.
 
 # Alignment filtering (sweepga, seqwish + pggb only)
 --no-filter                   # skip post-alignment filtering
---num-mappings auto           # plane-sweep cardinality: 1:1 with fastga, many:many with wfmash
+--num-mappings auto           # plane-sweep cardinality: 1:1 with fastga, many:many with wfmash or graph -a
 --scaffold-jump 50000         # scaffold chaining gap (0 = off)
 --scaffold-mass 10000         # min scaffold chain length
 --overlap 0.95

@@ -9383,10 +9383,14 @@ fn run() -> io::Result<()> {
             output,
             merge_distance,
             no_merge,
-            engine_cli,
+            mut engine_cli,
             common,
         } => {
             initialize_threads_and_log(&common);
+            // Given alignments keep many:many: auto's 1:1 is for FastGA's own alignments
+            if paf_file.is_some() && engine_cli.aln.sw.num_mappings == "auto" {
+                engine_cli.aln.sw.num_mappings = "many:many".into();
+            }
             let parsed_engine = engine_cli.parse_engine()?.engine;
             // Same EngineOpts as query/partition, so pipeline stages run
             let engine_opts = engine_cli.build(common.threads.get())?;
