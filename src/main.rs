@@ -5407,7 +5407,7 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, alias = "regions", value_parser, conflicts_with_all = ["target_range", "partitions"])]
         target_bed: Option<String>,
 
-        /// BED-like partitions from `impg partition`; the first row per partition is used as the typed reference range
+        /// BED-like partitions from `impg partition`; each partition is typed on all rows of its first row's haplotype (PanSN sample#haplotype), rows within -d merged per sequence
         #[clap(long, value_parser, conflicts_with_all = ["target_range", "target_bed"])]
         partitions: Option<String>,
 
