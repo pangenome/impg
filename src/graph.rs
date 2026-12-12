@@ -985,6 +985,31 @@ pub fn set_deterministic_sort(on: bool) {
     DETERMINISTIC_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Path SGD threads in use in this process. Sorts that run at the same time
+/// (one per partition worker) share the `-t` threads of the global rayon
+/// pool, and a later sort takes the threads that finished sorts gave back.
+static SGD_THREADS_IN_USE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Path SGD threads taken from [`SGD_THREADS_IN_USE`], given back on drop.
+struct SgdThreads(usize);
+
+impl SgdThreads {
+    /// Up to `wanted` of the free threads, and at least one.
+    fn take(wanted: usize) -> Self {
+        let mut in_use = SGD_THREADS_IN_USE.lock().unwrap();
+        let free = rayon::current_num_threads().saturating_sub(*in_use);
+        let n = wanted.min(free).max(1);
+        *in_use += n;
+        SgdThreads(n)
+    }
+}
+
+impl Drop for SgdThreads {
+    fn drop(&mut self) {
+        *SGD_THREADS_IN_USE.lock().unwrap() -= self.0;
+    }
+}
+
 pub fn sort_gfa(gfa_content: &str, num_threads: usize) -> io::Result<String> {
     sort_gfa_pipeline(gfa_content, "Ygs", num_threads)
 }
@@ -1024,7 +1049,14 @@ pub fn sort_gfa_pipeline(
     }
 
     // Create Ygs parameters from the initial graph, matching the gfasort CLI.
-    let mut params = YgsParams::from_graph(&graph, 0, num_threads);
+    let sgd_threads = SgdThreads::take(num_threads);
+    log::debug!(
+        "[sort] path SGD on {} of {} requested threads ({} nodes)",
+        sgd_threads.0,
+        num_threads,
+        node_count
+    );
+    let mut params = YgsParams::from_graph(&graph, 0, sgd_threads.0);
     params.path_sgd.deterministic = DETERMINISTIC_SORT.load(std::sync::atomic::Ordering::Relaxed);
     let sgd_params = params.path_sgd.clone();
 
