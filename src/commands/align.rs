@@ -393,6 +393,7 @@ fn write_fastga_joblist<W: Write>(
             haplotypes
         )
     );
+    let hap_seeds = config.sweepga.fastga_haplotype_seeds;
 
     let mut count = 0usize;
     for (file_i, file_j) in collect_file_pairs(pairs, sequences) {
@@ -413,14 +414,22 @@ fn write_fastga_joblist<W: Write>(
         let output_name = format!("{}_vs_{}.paf", stem_i, stem_j);
         let output_path = format!("{}/{}", output_dir, output_name);
 
+        // With -H, a file against itself runs FastGA's self mode (the file given once), as in
+        // the PAF path
+        let target = if hap_seeds && file_i == file_j {
+            String::new()
+        } else {
+            format!(" {file_j}")
+        };
         writeln!(
             writer,
-            "FastGA {} -T{} -l{} {} {} > {}",
+            "FastGA {}{} -T{} -l{} {}{} > {}",
             freq_arg,
+            if hap_seeds { " -H" } else { "" },
             config.sweepga.num_threads,
             config.sweepga.min_aln_length,
             file_i,
-            file_j,
+            target,
             output_path,
         )?;
         count += 1;

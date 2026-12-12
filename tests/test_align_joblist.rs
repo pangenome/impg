@@ -1,7 +1,7 @@
 use std::process::Command;
 
-/// The joblist FastGA -f counts haplotypes, as the PAF path does; it
-/// counted sequences (11 haplotypes x 2 contigs gave -f22).
+/// With global seeds, the joblist FastGA -f counts haplotypes, as the PAF path
+/// does; it counted sequences (11 haplotypes x 2 contigs gave -f22).
 #[test]
 fn align_joblist_frequency_counts_haplotypes() {
     let dir = tempfile::tempdir().unwrap();
@@ -24,7 +24,7 @@ fn align_joblist_frequency_counts_haplotypes() {
         .arg(&fasta)
         .arg("-o")
         .arg(dir.path().join("out"))
-        .args(["-t", "1"])
+        .args(["-t", "1", "--fastga-global-seeds"])
         .output()
         .expect("run impg align");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
