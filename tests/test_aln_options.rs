@@ -63,8 +63,8 @@ fn align_haplotype_seeds_frequency_1_is_an_error() {
     assert!(stderr.contains("at least 2"), "{stderr}");
 }
 
-/// FastGA counts seeds per haplotype by default (-H -f2, then 1:1); `--fastga-global-seeds`
-/// counts them over all haplotypes, as before.
+/// FastGA counts seeds per haplotype by default (-H -f2) and keeps 1:1; `--fastga-global-seeds`
+/// counts seeds over all haplotypes, as before.
 #[test]
 fn align_fastga_defaults_to_haplotype_seeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -73,7 +73,7 @@ fn align_fastga_defaults_to_haplotype_seeds() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && lines > 0, "{stderr}");
         assert_eq!(stderr.contains(" -H -f2 "), hap, "{stderr}");
-        assert_eq!(stderr.contains("num-mappings 1:1"), hap, "{stderr}");
+        assert!(stderr.contains("num-mappings 1:1"), "{stderr}");
     }
 }
 
