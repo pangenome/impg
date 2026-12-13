@@ -47,7 +47,7 @@ def source_access_paths(sources):
         path = Path(source).resolve()
         if path.suffix == ".agc":
             continue
-        require(str(path).endswith((".fa", ".fasta", ".fna", ".fa.gz", ".fasta.gz", ".fna.gz")), "unsupported source access format")
+        require(str(path).endswith(tuple(e + z for e in (".fa", ".fasta", ".fna") for z in ("", ".gz", ".bgz"))), "unsupported source access format")
         result.append(str(path) + ".fai")
         with open(path, "rb") as f:
             if f.read(2) == b"\x1f\x8b":
