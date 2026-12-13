@@ -1,5 +1,5 @@
 use super::*;
-use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
+use crate::sequence_index::{sequence_file_format, SequenceIndex, UnifiedSequenceIndex};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,15 +34,9 @@ pub struct SourceAccess {
 pub fn source_access_paths(paths: &[String]) -> io::Result<Vec<(usize, String)>> {
     let mut result = Vec::new();
     for (i, path) in paths.iter().enumerate() {
-        if Path::new(path).extension().is_some_and(|x| x == "agc") {
+        if sequence_file_format(path)? == "AGC" {
             continue;
         }
-        require(
-            [".fa", ".fasta", ".fna", ".fa.gz", ".fasta.gz", ".fna.gz"]
-                .iter()
-                .any(|s| path.ends_with(s)),
-            "unsupported source access format",
-        )?;
         result.push((i, format!("{path}.fai")));
         let mut magic = [0; 2];
         File::open(path)?.read_exact(&mut magic)?;
@@ -56,7 +50,7 @@ pub fn source_access_paths(paths: &[String]) -> io::Result<Vec<(usize, String)>>
 /// Build-only initialization: HTSlib may create FAI/GZI here, never during reuse.
 pub fn bind_source_access(paths: &[String]) -> io::Result<Vec<SourceAccess>> {
     for path in paths {
-        if !Path::new(path).extension().is_some_and(|x| x == "agc") {
+        if sequence_file_format(path)? != "AGC" {
             crate::faidx::open_reader(path)?;
         }
     }

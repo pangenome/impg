@@ -26,7 +26,7 @@ pub(crate) fn checked_range_len(
 }
 
 /// Format of a sequence file from its name: FASTA (.fa/.fasta/.fna, optionally .gz/.bgz) or AGC (.agc).
-fn sequence_file_format(path: &str) -> io::Result<&'static str> {
+pub(crate) fn sequence_file_format(path: &str) -> io::Result<&'static str> {
     let plain = path
         .strip_suffix(".gz")
         .or_else(|| path.strip_suffix(".bgz"))

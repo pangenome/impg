@@ -898,3 +898,17 @@ fn lookup_lane_hashes_are_deterministic_and_crop_independent() {
     // determinism, the parallel schedule invisible in the artifact).
     assert_eq!(rows[0], lane_rows(37, 1));
 }
+#[test]
+fn bgz_fasta_source_is_bound_with_fai_and_gzi() {
+    let t = tempfile::tempdir().unwrap();
+    let path = format!("{}/sources.fa.bgz", t.path().display());
+    rust_htslib::bgzf::Writer::from_path(&path)
+        .unwrap()
+        .write_all(b">A#0#one\nACGTACGT\n")
+        .unwrap();
+    let bound = super::graph::bind_source_access(std::slice::from_ref(&path)).unwrap();
+    assert_eq!(
+        bound.iter().map(|b| b.path.clone()).collect::<Vec<_>>(),
+        vec![format!("{path}.fai"), format!("{path}.gzi")]
+    );
+}
