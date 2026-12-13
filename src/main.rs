@@ -4705,6 +4705,10 @@ enum GenotypeCommand {
         #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
         graph_contribution_model: genotype::GraphContributionModel,
 
+        /// Graph nodes left out of the cosine (graph backend): repeat = nodes some path visits more than once
+        #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Repeat)]
+        node_mask: genotype::GraphNodeMask,
+
         /// Candidate extraction mode
         #[clap(long, value_enum, default_value_t = genotype::CandidateMode::Spanning)]
         candidate_mode: genotype::CandidateMode,
@@ -8563,6 +8567,7 @@ fn run() -> io::Result<()> {
                 pack_graph_id,
                 graph_feature_id_mode,
                 graph_contribution_model,
+                node_mask,
                 candidate_mode,
                 ploidy,
                 top_n,
@@ -8693,6 +8698,7 @@ fn run() -> io::Result<()> {
                         pack_graph_id: pack_graph_id.as_deref(),
                         feature_id_mode: graph_feature_id_mode,
                         contribution_model: graph_contribution_model,
+                        node_mask,
                         emit_report_path: emit_report.as_deref(),
                         ploidy,
                         top_n,
