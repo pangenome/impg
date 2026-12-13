@@ -149,6 +149,8 @@ P\tlong\t1+,3+,4+\t*
             "1",
             "--top-n",
             "3",
+            "--node-mask",
+            "none",
             "--debug-report",
             report.to_str().unwrap(),
         ])
