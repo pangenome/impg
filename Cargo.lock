@@ -1245,7 +1245,7 @@ dependencies = [
 [[package]]
 name = "gfasort"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/gfasort?rev=da30b36d8019dccd93f68f34ebafc4e7e6e0b17b#da30b36d8019dccd93f68f34ebafc4e7e6e0b17b"
+source = "git+https://github.com/pangenome/gfasort?rev=10235686cca902c7a5a53b0e399e707d033ba701#10235686cca902c7a5a53b0e399e707d033ba701"
 dependencies = [
  "clap",
  "rand 0.9.4",
