@@ -1026,6 +1026,23 @@ pub fn sort_gfa_pipeline(
     // Create Ygs parameters from the initial graph, matching the gfasort CLI.
     let mut params = YgsParams::from_graph(&graph, 0, num_threads);
     params.path_sgd.deterministic = DETERMINISTIC_SORT.load(std::sync::atomic::Ordering::Relaxed);
+    if pipeline.contains('Y') {
+        // Deterministic SGD (also chosen for one thread) runs on the current
+        // rayon pool, Hogwild SGD on threads of its own.
+        if params.path_sgd.deterministic || num_threads <= 1 {
+            log::info!(
+                "[sort] deterministic path SGD on the {}-thread pool ({} nodes)",
+                rayon::current_num_threads(),
+                node_count
+            );
+        } else {
+            log::info!(
+                "[sort] Hogwild path SGD on {} threads ({} nodes)",
+                num_threads,
+                node_count
+            );
+        }
+    }
     let sgd_params = params.path_sgd.clone();
 
     if pipeline == "Ygs" {

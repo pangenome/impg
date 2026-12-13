@@ -122,10 +122,15 @@ pub fn induce_graph_from_alignment<W: Write>(
     // The seqwish crate uses process-global temporary-file bookkeeping and
     // cleanup. Keep concurrent in-process inductions from deleting each
     // other's temp files while still allowing each induction to use threads.
+    let wait_start = Instant::now();
     let _seqwish_guard = SEQWISH_INDUCTION_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| io::Error::other("seqwish induction lock poisoned"))?;
+    info!(
+        "[graph::induce] waited {:.3}s for the seqwish induction lock",
+        wait_start.elapsed().as_secs_f64()
+    );
 
     let fasta = aln_result.fasta;
     let filtered_paf = aln_result.filtered_paf;
