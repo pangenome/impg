@@ -327,6 +327,24 @@ impl GraphContributionModel {
     }
 }
 
+/// Graph nodes left out of the cosine before scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GraphNodeMask {
+    /// Score every node.
+    None,
+    /// Leave out nodes that some candidate path visits more than once (collapsed repeat copies).
+    Repeat,
+}
+
+impl GraphNodeMask {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Repeat => "repeat",
+        }
+    }
+}
+
 pub enum GraphSource<'a> {
     Gfa {
         path: &'a str,
@@ -350,6 +368,7 @@ pub struct GraphCosigtConfig<'a> {
     pub pack_graph_id: Option<&'a str>,
     pub feature_id_mode: GraphFeatureIdMode,
     pub contribution_model: GraphContributionModel,
+    pub node_mask: GraphNodeMask,
     pub emit_report_path: Option<&'a str>,
     pub ploidy: usize,
     pub top_n: usize,
@@ -426,6 +445,8 @@ pub struct GraphCosigtOutput {
     pub target_path: Option<String>,
     pub ploidy: usize,
     pub contribution_model: GraphContributionModel,
+    pub node_mask: GraphNodeMask,
+    pub masked_nodes: usize,
     pub graph: NormalizedGraph,
     pub candidates: Vec<GraphHaplotypeCandidate>,
     pub selected_features: Vec<u32>,
@@ -2375,6 +2396,10 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
             "no graph genotype candidates were found",
         ));
     }
+    let masked_nodes = match config.node_mask {
+        GraphNodeMask::None => 0,
+        GraphNodeMask::Repeat => mask_repeat_nodes(&mut candidates, &sample_weights, &region_name),
+    };
     let (results, selected_features) = rank_graph_cosigt(
         &mut candidates,
         &sample_weights,
@@ -2388,6 +2413,8 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         target_path: resolved_target_path,
         ploidy: config.ploidy,
         contribution_model: config.contribution_model,
+        node_mask: config.node_mask,
+        masked_nodes,
         graph,
         candidates,
         selected_features,
@@ -2400,6 +2427,59 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         pack_syncmer_anchors: coverage.syncmer_anchors,
         results,
     })
+}
+
+/// Removes from the candidates' scoring features the nodes that some candidate path visits more than once. Reads from
+/// every copy of a collapsed repeat pile up on such a node, so its sample coverage does not follow the haplotypes.
+/// COSIGT masks nodes whose mean path coverage is an interquartile outlier instead; in graphs where most nodes have
+/// mean path coverage 1, that rule masks every node that separates haplotypes. Here the mask is not applied, with a
+/// warning, when it would leave no node that separates the candidates or no sample coverage. Returns the nodes masked.
+fn mask_repeat_nodes(
+    candidates: &mut [GraphHaplotypeCandidate],
+    sample_weights: &FxHashMap<u32, f64>,
+    region: &str,
+) -> usize {
+    // per node: candidate paths that visit it, fewest and most visits by one path
+    let mut visits: FxHashMap<u32, (usize, u64, u64)> = FxHashMap::default();
+    for c in candidates.iter() {
+        for &(node, count) in &c.features {
+            let v = visits.entry(node).or_insert((0, u64::MAX, 0));
+            *v = (v.0 + 1, v.1.min(count), v.2.max(count));
+        }
+    }
+    let masked: FxHashSet<u32> = visits
+        .iter()
+        .filter(|(_, v)| v.2 > 1)
+        .map(|(&n, _)| n)
+        .collect();
+    let kept = || visits.iter().filter(|(n, _)| !masked.contains(n));
+    let separating = |v: &(usize, u64, u64)| v.0 < candidates.len() || v.1 != v.2;
+    let any_separating = visits.values().any(separating);
+    let separating_kept = kept().filter(|(_, v)| separating(v)).count();
+    let coverage_kept = kept().any(|(n, _)| sample_weights.get(n).is_some_and(|&w| w > 0.0));
+    if masked.is_empty() {
+        info!("{region}: node mask repeat: no node is visited twice by one path, 0 of {} nodes masked", visits.len());
+        return 0;
+    }
+    if (any_separating && separating_kept == 0) || !coverage_kept {
+        warn!(
+            "{region}: node mask repeat would mask {} of {} nodes and leave {separating_kept} separating nodes and {} sample coverage; mask not applied",
+            masked.len(),
+            visits.len(),
+            if coverage_kept { "some" } else { "no" }
+        );
+        return 0;
+    }
+    info!(
+        "{region}: node mask repeat: {} of {} nodes masked (visited more than once by one path), {separating_kept} separating nodes kept",
+        masked.len(),
+        visits.len()
+    );
+    for c in candidates.iter_mut() {
+        c.scoring_features
+            .retain(|(node, _)| !masked.contains(node));
+    }
+    masked.len()
 }
 
 fn graph_candidate_weight_for_feature(candidate: &GraphHaplotypeCandidate, node_id: u32) -> f64 {
@@ -2445,6 +2525,8 @@ pub fn write_graph_cosigt_output<W: Write>(
         "#graph_contribution_model\t{}",
         result.contribution_model.as_str()
     )?;
+    writeln!(out, "#node_mask\t{}", result.node_mask.as_str())?;
+    writeln!(out, "#masked_nodes\t{}", result.masked_nodes)?;
     if let Some(path) = &result.target_path {
         writeln!(out, "#target_path\t{}", path)?;
     }
@@ -3033,6 +3115,7 @@ P\th2\t1+,3+,4+\t*
             pack_graph_id: None,
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model,
+            node_mask: GraphNodeMask::None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3232,6 +3315,28 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
     }
 
     #[test]
+    fn repeat_node_mask_drops_collapsed_repeat_coverage() {
+        // h2 visits node 3 twice; reads of the h1/h2 sample pile up on it (4x)
+        let gfa = "H\tVN:Z:1.0\nS\t1\tA\nS\t2\tC\nS\t3\tG\nS\t4\tT\nP\th1\t1+,2+,4+\t*\nP\th2\t1+,3+,3+,4+\t*\n";
+        let dir = tempfile::tempdir().unwrap();
+        let pack = write_pack(dir.path(), &[(1, 2), (2, 1), (3, 4), (4, 2)], true);
+        let mut config = graph_config(gfa, pack.to_str().unwrap(), GraphContributionModel::Raw);
+        for (mask, masked, call) in [
+            (GraphNodeMask::None, 0, ["h2", "h2"]),
+            (GraphNodeMask::Repeat, 1, ["h1", "h2"]),
+        ] {
+            config.node_mask = mask;
+            let result = compute_graph_cosigt(&config).unwrap();
+            let haps: Vec<&str> = result.results[0]
+                .combination
+                .iter()
+                .map(|&i| result.candidates[i].path_name.as_str())
+                .collect();
+            assert_eq!((result.masked_nodes, haps), (masked, call.to_vec()));
+        }
+    }
+
+    #[test]
     fn zero_coverage_sample_is_a_no_call_row() {
         let dir = tempfile::tempdir().unwrap();
         let pack = write_pack(dir.path(), &[(1, 0), (2, 0), (3, 0), (4, 0)], true);
@@ -3282,6 +3387,7 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             pack_graph_id: None,
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model: GraphContributionModel::Raw,
+            node_mask: GraphNodeMask::None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3371,6 +3477,7 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             pack_graph_id: None,
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model: GraphContributionModel::Raw,
+            node_mask: GraphNodeMask::None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,

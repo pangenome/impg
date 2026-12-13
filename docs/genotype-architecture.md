@@ -41,6 +41,9 @@ The command now has two concrete `cos` backends:
    - GFA `P` paths and `W` walks become genotype haplotype candidates;
    - candidate vectors count segment traversals, with
      `--graph-contribution-model raw` or `length-normalized`;
+   - `--node-mask repeat` (default) leaves out of the cosine the segments that
+     some candidate path visits more than once, unless that leaves no segment
+     separating the candidates or no sample coverage (`--node-mask none` keeps all);
   - sample evidence comes from a typed graph pack or a projection bundle
     produced by `impg project --gfa graph.gfa --gaf reads.gaf`;
   - graph evidence is guarded by explicit feature-space, graph ID, feature ID
