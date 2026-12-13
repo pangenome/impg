@@ -82,7 +82,7 @@ allwave = { git = "https://github.com/pangenome/allwave", rev = "5cfe01a96b299d4
 
 # Dependencies for graph sorting
 gfasort = { git = "https://github.com/pangenome/gfasort", rev = "e9d9e994ad2ebb6fe6814b32d997519fdc7db2db" }
-povu = { package = "povu-rs", git = "https://github.com/pangenome/povu", rev = "e7b4943c6baee0512751cf4d8ec142218bbb517c", default-features = false }
+povu = { package = "povu-rs", git = "https://github.com/pangenome/povu", rev = "330ac3b4523756a46623c2ea305eb2968c8cda6f", default-features = false }
 
 [build-dependencies]
 cc = "1"
