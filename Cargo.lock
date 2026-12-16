@@ -1035,7 +1035,7 @@ dependencies = [
 [[package]]
 name = "fastga-rs"
 version = "0.1.2"
-source = "git+https://github.com/pangenome/fastga-rs?rev=6ee020e46142708c392d6ec6e6d3b272d8bfbe3e#6ee020e46142708c392d6ec6e6d3b272d8bfbe3e"
+source = "git+https://github.com/pangenome/fastga-rs?rev=12ebbcb13138d34d2a22396104927f56695595e8#12ebbcb13138d34d2a22396104927f56695595e8"
 dependencies = [
  "anyhow",
  "cc",
@@ -2292,7 +2292,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "onecode"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/onecode-rs?rev=2ffccd5cc252b7f90e944685ce640da500fddd7f#2ffccd5cc252b7f90e944685ce640da500fddd7f"
+source = "git+https://github.com/pangenome/onecode-rs?rev=2ddd58320889e30d9a4fd9c0623af01cf165dd5b#2ddd58320889e30d9a4fd9c0623af01cf165dd5b"
 dependencies = [
  "cc",
  "libc",
@@ -3088,7 +3088,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=6feb8822fb6297264af1b5b56e595bf3014a8374#6feb8822fb6297264af1b5b56e595bf3014a8374"
+source = "git+https://github.com/pangenome/sweepga?rev=97606d072182a7908029e8d69d77d52955a4a6aa#97606d072182a7908029e8d69d77d52955a4a6aa"
 dependencies = [
  "anyhow",
  "byteorder",
