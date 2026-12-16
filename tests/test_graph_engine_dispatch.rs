@@ -139,7 +139,7 @@ fn graph_pggb_uses_poa_scoring() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         std::fs::read_to_string(&gfa).unwrap()
     };
-    assert_ne!(run("5,4,6,2,24,1", "default.gfa"), run("1,19,39,3,81,1", "other.gfa"));
+    assert_ne!(run("2,4,6,2,24,1", "default.gfa"), run("1,19,39,3,81,1", "other.gfa"));
 }
 
 /// A sequence shorter than a FastGA k-mer (a partition of 10 bases and 5,000 N

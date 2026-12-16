@@ -2126,7 +2126,7 @@ struct EngineCliOpts {
     engine_raw: String,
 
     /// POA alignment scores as match,mismatch,gap_open1,gap_extend1,gap_open2,gap_extend2
-    /// [default: 5,4,6,2,24,1; a :crush stage keeps its own 1,4,6,2,26,1 unless this is set]
+    /// [default: 2,4,6,2,24,1; a :crush stage keeps its own 1,4,6,2,26,1 unless this is set]
     #[arg(help_heading = "Alignment options")]
     #[clap(long, value_parser)]
     poa_scoring: Option<String>,
@@ -10794,7 +10794,7 @@ fn run() -> io::Result<()> {
 }
 
 /// impg::graph::POA_SCORING_DEFAULT as a flag value
-const POA_SCORING_DEFAULT: &str = "5,4,6,2,24,1";
+const POA_SCORING_DEFAULT: &str = "2,4,6,2,24,1";
 
 /// The alignment settings of `aln`, with its temp directory resolved and set up.
 fn aln_config(
