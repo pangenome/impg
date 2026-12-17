@@ -2470,7 +2470,7 @@ dependencies = [
 [[package]]
 name = "povu-rs"
 version = "0.1.0"
-source = "git+https://github.com/pangenome/povu?rev=b9ac5d63356f2560d52b602f6abe64d30edceeee#b9ac5d63356f2560d52b602f6abe64d30edceeee"
+source = "git+https://github.com/pangenome/povu?rev=b7e7f06c23eb4c3765ebd6f4d29f8698b8e26885#b7e7f06c23eb4c3765ebd6f4d29f8698b8e26885"
 dependencies = [
  "bindgen 0.70.1",
  "cmake",

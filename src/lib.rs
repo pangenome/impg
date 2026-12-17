@@ -1056,8 +1056,13 @@ pub fn apply_graph_transforms(mut gfa: String, engine_opts: &EngineOpts) -> std:
 ///
 /// `reference_names` are matched against full path names, sample names, or path
 /// prefixes by POVU; callers should pass the queried range name and the bare
-/// target sequence name when both are known.
-pub fn gfa_to_vcf_string(gfa: &str, reference_names: &[String]) -> std::io::Result<String> {
+/// target sequence name when both are known. With `n_gaps_as_missing`, all-N
+/// path stretches give missing genotypes instead of sites.
+pub fn gfa_to_vcf_string(
+    gfa: &str,
+    reference_names: &[String],
+    n_gaps_as_missing: bool,
+) -> std::io::Result<String> {
     if !gfa
         .lines()
         .any(|line| line.starts_with("P\t") || line.starts_with("W\t"))
@@ -1068,7 +1073,9 @@ pub fn gfa_to_vcf_string(gfa: &str, reference_names: &[String]) -> std::io::Resu
             .map_err(povu_to_io_error);
     }
 
-    let graph = povu::NativeGfa::parse(gfa).map_err(povu_to_io_error)?;
+    let graph = povu::NativeGfa::parse(gfa)
+        .map_err(povu_to_io_error)?
+        .with_n_gaps_as_missing(n_gaps_as_missing);
     let document = graph
         .to_vcf_document(reference_names)
         .map_err(povu_to_io_error)?;

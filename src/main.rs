@@ -6192,6 +6192,10 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(short = 'r', long = "reference-name", alias = "ref", value_parser)]
         reference_names: Vec<String>,
 
+        /// Treat all-N path stretches (assembly gaps) as missing data, not as variants
+        #[clap(long)]
+        n_gaps_as_missing: bool,
+
         #[clap(flatten)]
         common: CommonOpts,
     },
@@ -9755,12 +9759,13 @@ fn run() -> io::Result<()> {
             gfa,
             output,
             reference_names,
+            n_gaps_as_missing,
             common,
         } => {
             initialize_threads_and_log(&common);
             let gfa_text = read_text_from_path_or_stdin(&gfa)?;
 
-            let vcf = impg::gfa_to_vcf_string(&gfa_text, &reference_names)?;
+            let vcf = impg::gfa_to_vcf_string(&gfa_text, &reference_names, n_gaps_as_missing)?;
             write_text_to_path_or_stdout(&output, &vcf, true)?;
         }
         Args::GraphReport {
@@ -11275,7 +11280,7 @@ fn write_graph_output(
     reference_names: &[String],
 ) -> io::Result<()> {
     if output_format == "vcf" {
-        let vcf_output = impg::gfa_to_vcf_string(gfa_output, reference_names)?;
+        let vcf_output = impg::gfa_to_vcf_string(gfa_output, reference_names, false)?;
         out.write_all(vcf_output.as_bytes())
     } else {
         out.write_all(gfa_output.as_bytes())
@@ -16415,7 +16420,7 @@ mod tests {
             "P\talt\t0+,2+,3+\t*\n",
         );
         let refs = vec!["ref".to_string()];
-        let vcf = impg::gfa_to_vcf_string(gfa, &refs).unwrap();
+        let vcf = impg::gfa_to_vcf_string(gfa, &refs, false).unwrap();
         assert!(vcf.contains("#CHROM\tPOS\tID\tREF\tALT"));
         assert!(vcf.contains("ref\t2\t>0>3\tC\tG"));
     }
