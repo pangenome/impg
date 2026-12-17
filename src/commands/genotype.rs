@@ -335,8 +335,7 @@ pub enum GraphNodeMask {
     None,
     /// Leave out nodes that some candidate path visits more than once (collapsed repeat copies).
     Repeat,
-    /// COSIGT's mask: low-complexity nodes (panplexity -t auto -k 16 -w 100 -d 100 --complexity linguistic) and nodes
-    /// whose mean path coverage lies outside [Q1 - 1.5 IQR, Q3 + 1.5 IQR] (cosigt pipeline, coverage_outliers.r).
+    /// COSIGT's mask: low-complexity nodes (panplexity) and path-coverage outliers.
     Cosigt,
 }
 
@@ -814,7 +813,7 @@ fn rank_candidates_with<C: CosigtCandidate>(
 
     let selected_features = feature_universe_fn(candidates);
     let sample_norm_sq = sample_norm_sq_fn(&selected_features);
-    // Zero sample coverage over the candidates: no results, written as a no-call (COSIGT scores every genotype 0).
+    // Zero sample coverage: no results (a no-call) unless asked to score it
     if sample_norm_sq == 0.0 && !score_zero_coverage {
         return Ok((Vec::new(), selected_features));
     }
@@ -2417,8 +2416,7 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
     for c in candidates.iter_mut() {
         c.scoring_features.retain(|(node, _)| !masked.contains(node));
     }
-    // As COSIGT 0.2: the cosine runs over every graph node that the mask keeps, also nodes on no candidate path,
-    // zero sample coverage scores every genotype 0, and near-equal cosines are ordered by path names
+    // As COSIGT: norm over every unmasked node, zero coverage scored, ties by name
     let norm_features: Vec<u32> = graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect();
     info!(
         "{region_name}: ranking {} candidate paths (--candidate-top-k {}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
@@ -2508,10 +2506,10 @@ fn mask_repeat_nodes(
     masked
 }
 
-/// COSIGT 0.2 orders genotypes whose cosines differ by less than this by their names (cosigt main.go).
+/// COSIGT ties cosines closer than this.
 const COSIGT_TIE_EPSILON: f64 = 1e-10;
 
-/// Quantile type 7 of R (`quantile()`, used by COSIGT's coverage_outliers.r) of sorted values.
+/// R's quantile type 7 of sorted values.
 fn r_quantile7(sorted: &[f64], p: f64) -> f64 {
     let index = 1.0 + (sorted.len() - 1) as f64 * p;
     let (lo, hi) = (index.floor(), index.ceil());
@@ -2524,8 +2522,7 @@ fn r_quantile7(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-/// Percentile, as panplexity 0.1.1 computes it on the sorted values, of the values `value(u)` (increasing in u) with
-/// histogram `hist` (hist[u] = number of values equal to value(u)).
+/// panplexity's percentile of values `value(u)` (increasing in u) counted in `hist`.
 fn panplexity_percentile(hist: &[u64], value: impl Fn(usize) -> f64, percentile: f64) -> f64 {
     let n: u64 = hist.iter().sum();
     let at = |rank: usize| {
@@ -2545,8 +2542,7 @@ fn panplexity_percentile(hist: &[u64], value: impl Fn(usize) -> f64, percentile:
     at(lower) * (1.0 - weight) + at(upper) * weight
 }
 
-/// Distinct k-mers in every window of `w` bases (step 1) of `seq`, bases other than ACGT counted as A (panplexity
-/// 0.1.1 linguistic complexity, before its division by min(w - k + 1, 4^k)). Needs k <= 16 and w - k + 1 <= 255.
+/// Distinct k-mers per `w`-base window (step 1), non-ACGT as A, as panplexity; k <= 16, w - k < 255.
 fn distinct_kmers_per_window(seq: &[u8], k: usize, w: usize) -> Vec<u8> {
     let code = |b: u8| match b {
         b'C' | b'c' => 1u32,
@@ -2586,9 +2582,7 @@ fn distinct_kmers_per_window(seq: &[u8], k: usize, w: usize) -> Vec<u8> {
     res
 }
 
-/// COSIGT's node mask (cosigt pipeline 4b345e6, rules panplexity_filter and filter_nodes). Masks a node when
-/// panplexity (-t auto -k 16 -w 100 -d 100 --complexity linguistic) marks it as low complexity on any path, or when
-/// its mean coverage over all paths lies outside [Q1 - 1.5 IQR, Q3 + 1.5 IQR] of all nodes (coverage_outliers.r).
+/// COSIGT's mask: panplexity -k 16 -w 100 -d 100 linguistic, or mean path coverage outside Q1/Q3 -/+ 1.5 IQR.
 fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashSet<u32>> {
     const K: usize = 16;
     const W: usize = 100;
@@ -2647,7 +2641,7 @@ fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashS
     let mut low_complexity = vec![false; graph.segments.len()];
     for (path, distinct) in graph.paths.iter().zip(&distinct) {
         let Some(distinct) = distinct else { continue };
-        // windows below the threshold, merged when they start within MERGE bp of the current region's end
+        // low windows, merged within MERGE bp
         let mut regions: Vec<(usize, usize)> = Vec::new();
         for (start, _) in distinct.iter().enumerate().filter(|(_, &u)| complexity(u) < threshold) {
             match regions.last_mut() {
@@ -2655,7 +2649,7 @@ fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashS
                 _ => regions.push((start, start + W)),
             }
         }
-        // a node is marked when a region overlaps it, region end inclusive as in panplexity
+        // region end inclusive, as panplexity
         let mut r = 0;
         for step in &path.steps {
             let (node_start, node_end) = (step.start as usize, step.end as usize);
@@ -2696,10 +2690,7 @@ fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashS
     Ok(masked)
 }
 
-/// Orders results (sorted by descending cosine) as COSIGT 0.2: a genotype whose cosine is within COSIGT_TIE_EPSILON of
-/// the best remaining one ties with it, and ties are ordered by their path names, in graph path order, joined by '$'.
-/// COSIGT's comparator is not transitive, so a chain of cosines each within the epsilon of the next but spanning more
-/// has no defined COSIGT order; such chains are counted in the log.
+/// COSIGT order: ties within COSIGT_TIE_EPSILON of the best go by '$'-joined path names in graph order.
 fn cosigt_tie_order(
     results: &mut Vec<CosigtResult>,
     candidates: &[GraphHaplotypeCandidate],
@@ -3595,7 +3586,6 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
 
     #[test]
     fn zero_coverage_sample_scores_zero_and_ties_by_name() {
-        // as COSIGT: every genotype scores 0 and the tie goes to the first path names
         let dir = tempfile::tempdir().unwrap();
         let pack = write_pack(dir.path(), &[(1, 0), (2, 0), (3, 0), (4, 0)], true);
         let config = graph_config(TWO_HAP_GFA, pack.to_str().unwrap(), GraphContributionModel::Raw);

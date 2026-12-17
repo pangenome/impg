@@ -177,7 +177,7 @@ read_h2\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60
             "2",
             "--top-n",
             "1",
-            // the default COSIGT mask needs a path longer than its 100 bp complexity window, as panplexity
+            // COSIGT's mask needs a path over 100 bp
             "--node-mask",
             "none",
         ])

@@ -4705,8 +4705,7 @@ enum GenotypeCommand {
         #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
         graph_contribution_model: genotype::GraphContributionModel,
 
-        /// Graph nodes left out of the cosine (graph backend): cosigt = COSIGT's low-complexity and coverage-outlier
-        /// mask, repeat = nodes some path visits more than once
+        /// Graph nodes left out of the cosine (graph backend)
         #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Cosigt)]
         node_mask: genotype::GraphNodeMask,
 
@@ -4722,8 +4721,7 @@ enum GenotypeCommand {
         #[clap(long, value_parser, default_value_t = 20)]
         top_n: usize,
 
-        /// Keep only the best N single-haplotype candidates before combination search (0 = keep all)
-        /// [default: 0 with a graph, as COSIGT, which scores every genotype; 200 with a syng index]
+        /// Keep only the best N single-haplotype candidates (0 = all) [default: 0 with a graph, 200 with syng]
         #[clap(long, value_parser)]
         candidate_top_k: Option<usize>,
 
