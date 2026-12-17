@@ -3588,6 +3588,12 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
         let ploidy = config.ploidy;
         let expected = format!("#no_call\tzero coverage\n1\tcos\t{ploidy}\tNA\tNA\tNA\t0.000000\tNA\t.\t.\t.\t.");
         assert_eq!(rows.join("\n"), expected, "{text}");
+        // --cosigt scores every genotype 0, as COSIGT, and the tie goes to the first path names
+        let config = GraphCosigtConfig { cosigt: true, ..config };
+        let result = compute_graph_cosigt(&config).unwrap();
+        let best = &result.results[0];
+        let haps: Vec<&str> = best.combination.iter().map(|&i| result.candidates[i].path_name.as_str()).collect();
+        assert_eq!((haps, best.similarity), (vec!["h1", "h1"], 0.0));
     }
 
     #[test]
