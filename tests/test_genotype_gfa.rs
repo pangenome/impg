@@ -75,6 +75,9 @@ P\th2\t1+,3+,4+\t*
             "2",
             "--top-n",
             "1",
+            // the default COSIGT mask needs a path longer than its 100 bp complexity window, as panplexity
+            "--node-mask",
+            "none",
         ])
         .output()
         .expect("failed to run impg genotype cos --graph");
