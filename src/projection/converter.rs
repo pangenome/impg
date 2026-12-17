@@ -223,7 +223,8 @@ fn count_query_keys(gaf_path: &Path) -> io::Result<FxHashMap<(String, String, St
     for line in reader.lines() {
         let line = line?;
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        // '@' = header lines of vg giraffe GAFs
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
             continue;
         }
         let mut fields = line.split('\t');
@@ -278,7 +279,7 @@ fn project_gaf_records(
         }
         line_no += 1;
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
             continue;
         }
         field_bounds.clear();

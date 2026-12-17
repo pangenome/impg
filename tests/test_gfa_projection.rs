@@ -275,10 +275,10 @@ fn gfa_gaf_projection_weight_queries_divides_bases_by_records_per_query_key() {
     let gaf = dir.path().join("reads.gaf");
     let pack = dir.path().join("sample.pack.tsv");
     std::fs::write(&graph, tiny_graph()).unwrap();
-    // read_x 0-3 has two records (weight 1/2 each), read_y 0-2 one record over 1 and 2 only
+    // a giraffe '@' header; read_x 0-3 has two records (weight 1/2 each), read_y 0-2 one record over 1 and 2 only
     std::fs::write(
         &gaf,
-        "read_x\t3\t0\t3\t+\t>1>2>4\t3\t0\t3\t3\t3\t60\nread_x\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60\nread_y\t2\t0\t2\t+\t>1>2>4\t3\t0\t2\t2\t2\t60\n",
+        "@HD\tVN:1.5\nread_x\t3\t0\t3\t+\t>1>2>4\t3\t0\t3\t3\t3\t60\nread_x\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60\nread_y\t2\t0\t2\t+\t>1>2>4\t3\t0\t2\t2\t2\t60\n",
     )
     .unwrap();
     project_gaf_to_gfa(&GfaProjectionConfig {
