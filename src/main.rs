@@ -4705,9 +4705,15 @@ enum GenotypeCommand {
         #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
         graph_contribution_model: genotype::GraphContributionModel,
 
-        /// Graph nodes left out of the cosine (graph backend): repeat = nodes some path visits more than once
-        #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Repeat)]
-        node_mask: genotype::GraphNodeMask,
+        /// Graph nodes left out of the cosine (graph backend): repeat = nodes some path visits more than once,
+        /// cosigt = COSIGT's low-complexity and coverage-outlier mask [default: repeat, cosigt with --cosigt]
+        #[clap(long = "node-mask", value_enum)]
+        node_mask: Option<genotype::GraphNodeMask>,
+
+        /// Rank as COSIGT 0.2 (graph backend): --node-mask cosigt unless given, every path a candidate, cosines
+        /// within 1e-10 ordered by path names, zero sample coverage scored instead of NO_CALL
+        #[clap(long, action)]
+        cosigt: bool,
 
         /// Candidate extraction mode
         #[clap(long, value_enum, default_value_t = genotype::CandidateMode::Spanning)]
@@ -8568,6 +8574,7 @@ fn run() -> io::Result<()> {
                 graph_feature_id_mode,
                 graph_contribution_model,
                 node_mask,
+                cosigt,
                 candidate_mode,
                 ploidy,
                 top_n,
@@ -8698,7 +8705,12 @@ fn run() -> io::Result<()> {
                         pack_graph_id: pack_graph_id.as_deref(),
                         feature_id_mode: graph_feature_id_mode,
                         contribution_model: graph_contribution_model,
-                        node_mask,
+                        node_mask: node_mask.unwrap_or(if cosigt {
+                            genotype::GraphNodeMask::Cosigt
+                        } else {
+                            genotype::GraphNodeMask::Repeat
+                        }),
+                        cosigt,
                         emit_report_path: emit_report.as_deref(),
                         ploidy,
                         top_n,
@@ -8706,6 +8718,12 @@ fn run() -> io::Result<()> {
                         max_combinations,
                     })
                 } else {
+                    if cosigt {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--cosigt needs the graph backend (--graph, a graph render bundle, or --sequence-files)",
+                        ));
+                    }
                     let (syng_prefix, resolved_target_range) = if let Some(bundle) =
                         &loaded_render_bundle
                     {
