@@ -373,9 +373,6 @@ pub struct GraphCosigtConfig<'a> {
     pub feature_id_mode: GraphFeatureIdMode,
     pub contribution_model: GraphContributionModel,
     pub node_mask: GraphNodeMask,
-    /// Rank as COSIGT 0.2: every path a candidate, sample norm over every unmasked graph node, cosines within
-    /// COSIGT_TIE_EPSILON ordered by their '$'-joined path names in graph order, zero coverage scored, not a NO_CALL.
-    pub cosigt: bool,
     pub emit_report_path: Option<&'a str>,
     pub ploidy: usize,
     pub top_n: usize,
@@ -2419,32 +2416,27 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
     for c in candidates.iter_mut() {
         c.scoring_features.retain(|(node, _)| !masked.contains(node));
     }
-    // COSIGT's cosine runs over every graph node that the mask keeps, also nodes on no candidate path
-    let norm_features: Option<Vec<u32>> = config.cosigt.then(|| {
-        graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect()
-    });
-    let candidate_top_k = if config.cosigt { 0 } else { config.candidate_top_k };
-    if config.cosigt {
-        info!(
-            "{region_name}: COSIGT ranking: {} candidate paths, no candidate cap, sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
-            candidates.len(),
-            norm_features.as_ref().map_or(0, Vec::len)
-        );
-    }
+    // As COSIGT 0.2: the cosine runs over every graph node that the mask keeps, also nodes on no candidate path,
+    // zero sample coverage scores every genotype 0, and near-equal cosines are ordered by path names
+    let norm_features: Vec<u32> = graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect();
+    info!(
+        "{region_name}: ranking {} candidate paths (--candidate-top-k {}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
+        candidates.len(),
+        config.candidate_top_k,
+        norm_features.len()
+    );
     let (mut results, selected_features) = rank_graph_cosigt(
         &mut candidates,
         &sample_weights,
         config.ploidy,
-        if config.cosigt { usize::MAX } else { config.top_n },
-        candidate_top_k,
+        usize::MAX,
+        config.candidate_top_k,
         config.max_combinations,
-        norm_features.as_deref(),
-        config.cosigt,
+        Some(&norm_features),
+        true,
     )?;
-    if config.cosigt {
-        cosigt_tie_order(&mut results, &candidates, &graph, &region_name);
-        results.truncate(config.top_n);
-    }
+    cosigt_tie_order(&mut results, &candidates, &graph, &region_name);
+    results.truncate(config.top_n);
     Ok(GraphCosigtOutput {
         region_name,
         target_path: resolved_target_path,
@@ -3355,7 +3347,6 @@ P\th2\t1+,3+,4+\t*
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model,
             node_mask: GraphNodeMask::None,
-            cosigt: false,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3577,19 +3568,11 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
     }
 
     #[test]
-    fn zero_coverage_sample_is_a_no_call_row() {
+    fn zero_coverage_sample_scores_zero_and_ties_by_name() {
+        // as COSIGT: every genotype scores 0 and the tie goes to the first path names
         let dir = tempfile::tempdir().unwrap();
         let pack = write_pack(dir.path(), &[(1, 0), (2, 0), (3, 0), (4, 0)], true);
         let config = graph_config(TWO_HAP_GFA, pack.to_str().unwrap(), GraphContributionModel::Raw);
-        let mut out = Vec::new();
-        run_graph_cosigt(&mut out, &config).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        let rows: Vec<&str> = text.lines().filter(|l| !l.starts_with('#') || l.starts_with("#no_call")).collect();
-        let ploidy = config.ploidy;
-        let expected = format!("#no_call\tzero coverage\n1\tcos\t{ploidy}\tNA\tNA\tNA\t0.000000\tNA\t.\t.\t.\t.");
-        assert_eq!(rows.join("\n"), expected, "{text}");
-        // --cosigt scores every genotype 0, as COSIGT, and the tie goes to the first path names
-        let config = GraphCosigtConfig { cosigt: true, ..config };
         let result = compute_graph_cosigt(&config).unwrap();
         let best = &result.results[0];
         let haps: Vec<&str> = best.combination.iter().map(|&i| result.candidates[i].path_name.as_str()).collect();
@@ -3634,7 +3617,6 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model: GraphContributionModel::Raw,
             node_mask: GraphNodeMask::None,
-            cosigt: false,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3725,7 +3707,6 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model: GraphContributionModel::Raw,
             node_mask: GraphNodeMask::None,
-            cosigt: false,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
