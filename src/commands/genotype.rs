@@ -1,5 +1,6 @@
 use clap::ValueEnum;
 use log::{info, warn};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -2523,53 +2524,64 @@ fn r_quantile7(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-/// Percentile of sorted values as panplexity 0.1.1 computes it.
-fn panplexity_percentile(sorted: &[f64], percentile: f64) -> f64 {
-    let index = (percentile / 100.0) * (sorted.len() - 1) as f64;
+/// Percentile, as panplexity 0.1.1 computes it on the sorted values, of the values `value(u)` (increasing in u) with
+/// histogram `hist` (hist[u] = number of values equal to value(u)).
+fn panplexity_percentile(hist: &[u64], value: impl Fn(usize) -> f64, percentile: f64) -> f64 {
+    let n: u64 = hist.iter().sum();
+    let at = |rank: usize| {
+        let mut seen = 0u64;
+        let u = hist.iter().position(|&c| {
+            seen += c;
+            seen > rank as u64
+        });
+        value(u.expect("rank below the number of values"))
+    };
+    let index = (percentile / 100.0) * (n - 1) as f64;
     let (lower, upper) = (index.floor() as usize, index.ceil() as usize);
     if lower == upper {
-        return sorted[lower];
+        return at(lower);
     }
     let weight = index - lower as f64;
-    sorted[lower] * (1.0 - weight) + sorted[upper] * weight
+    at(lower) * (1.0 - weight) + at(upper) * weight
 }
 
-/// Linguistic complexity of every window of `w` bases (step 1), as panplexity 0.1.1: distinct k-mers in the window
-/// over min(w - k + 1, 4^k), bases other than ACGT counted as A.
-fn linguistic_complexity(seq: &[u8], k: usize, w: usize) -> Vec<f64> {
+/// Distinct k-mers in every window of `w` bases (step 1) of `seq`, bases other than ACGT counted as A (panplexity
+/// 0.1.1 linguistic complexity, before its division by min(w - k + 1, 4^k)). Needs k <= 16 and w - k + 1 <= 255.
+fn distinct_kmers_per_window(seq: &[u8], k: usize, w: usize) -> Vec<u8> {
     let code = |b: u8| match b {
-        b'C' | b'c' => 1u64,
+        b'C' | b'c' => 1u32,
         b'G' | b'g' => 2,
         b'T' | b't' => 3,
         _ => 0,
     };
-    let kmask = (1u64 << (2 * k)) - 1;
-    let mut kmer = seq[..k].iter().fold(0u64, |acc, &b| (acc << 2) | code(b));
+    let kmask = if k == 16 { u32::MAX } else { (1u32 << (2 * k)) - 1 };
+    let mut kmer = 0u32;
     let mut kmers = Vec::with_capacity(seq.len() - k + 1);
-    kmers.push(kmer);
-    for &b in &seq[k..] {
+    for (i, &b) in seq.iter().enumerate() {
         kmer = ((kmer << 2) | code(b)) & kmask;
-        kmers.push(kmer);
+        if i + 1 >= k {
+            kmers.push(kmer);
+        }
     }
     let per_window = w - k + 1;
-    let mult = 1.0 / per_window.min(1usize << (2 * k)) as f64;
-    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
-    let mut unique = 0usize;
-    for &km in &kmers[..per_window] {
+    let mut counts: FxHashMap<u32, u8> = FxHashMap::default();
+    let mut unique = 0u8;
+    let mut add = |counts: &mut FxHashMap<u32, u8>, km: u32, unique: &mut u8| {
         let c = counts.entry(km).or_insert(0);
-        unique += (*c == 0) as usize;
+        *unique += (*c == 0) as u8;
         *c += 1;
+    };
+    for &km in &kmers[..per_window] {
+        add(&mut counts, km, &mut unique);
     }
     let mut res = Vec::with_capacity(seq.len() - w + 1);
-    res.push(unique as f64 * mult);
+    res.push(unique);
     for i in 0..kmers.len() - per_window {
         let c = counts.get_mut(&kmers[i]).expect("outgoing k-mer was counted");
         *c -= 1;
-        unique -= (*c == 0) as usize;
-        let c = counts.entry(kmers[i + per_window]).or_insert(0);
-        unique += (*c == 0) as usize;
-        *c += 1;
-        res.push(unique as f64 * mult);
+        unique -= (*c == 0) as u8;
+        add(&mut counts, kmers[i + per_window], &mut unique);
+        res.push(unique);
     }
     res
 }
@@ -2581,8 +2593,7 @@ fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashS
     const K: usize = 16;
     const W: usize = 100;
     const MERGE: usize = 100;
-    let mut complexities: Vec<Option<Vec<f64>>> = Vec::with_capacity(graph.paths.len());
-    for path in &graph.paths {
+    let path_sequence = |path: &GraphPath| -> io::Result<Vec<u8>> {
         let mut seq = Vec::with_capacity(path.length as usize);
         for step in &path.steps {
             let segment = &graph.segments[step.segment_index];
@@ -2604,26 +2615,41 @@ fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashS
                 seq.extend_from_slice(s.as_bytes());
             }
         }
-        // panplexity skips paths not longer than the window
-        complexities.push((seq.len() > W).then(|| linguistic_complexity(&seq, K, W)));
+        Ok(seq)
+    };
+    // panplexity skips paths not longer than the window
+    let distinct: Vec<Option<Vec<u8>>> = graph
+        .paths
+        .par_iter()
+        .map(|path| {
+            let seq = path_sequence(path)?;
+            Ok((seq.len() > W).then(|| distinct_kmers_per_window(&seq, K, W)))
+        })
+        .collect::<io::Result<_>>()?;
+    let mult = 1.0 / (W - K + 1) as f64;
+    let complexity = |u: u8| u as f64 * mult;
+    let mut hist = vec![0u64; W - K + 2];
+    for &u in distinct.iter().flatten().flatten() {
+        hist[u as usize] += 1;
     }
-    let mut all: Vec<f64> = complexities.iter().flatten().flatten().copied().collect();
-    if all.is_empty() {
+    if hist.iter().all(|&c| c == 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{region}: --node-mask cosigt: no path is longer than {W} bp, no complexity threshold"),
         ));
     }
-    all.sort_by(f64::total_cmp);
-    let (q1, q3) = (panplexity_percentile(&all, 25.0), panplexity_percentile(&all, 75.0));
+    let (q1, q3) = (
+        panplexity_percentile(&hist, |u| complexity(u as u8), 25.0),
+        panplexity_percentile(&hist, |u| complexity(u as u8), 75.0),
+    );
     let threshold = q1 - 1.5 * (q3 - q1);
 
     let mut low_complexity = vec![false; graph.segments.len()];
-    for (path, complexity) in graph.paths.iter().zip(&complexities) {
-        let Some(complexity) = complexity else { continue };
+    for (path, distinct) in graph.paths.iter().zip(&distinct) {
+        let Some(distinct) = distinct else { continue };
         // windows below the threshold, merged when they start within MERGE bp of the current region's end
         let mut regions: Vec<(usize, usize)> = Vec::new();
-        for (start, _) in complexity.iter().enumerate().filter(|(_, &c)| c < threshold) {
+        for (start, _) in distinct.iter().enumerate().filter(|(_, &u)| complexity(u) < threshold) {
             match regions.last_mut() {
                 Some(last) if start <= last.1 + MERGE => last.1 = last.1.max(start + W),
                 _ => regions.push((start, start + W)),
