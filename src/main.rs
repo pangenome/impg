@@ -4279,6 +4279,31 @@ struct QueryOpts {
     consider_strandness: bool,
 }
 
+/// COSIGT's region filter, applied in this order (alignment input, needs --no-merge)
+#[derive(Parser, Debug, Clone)]
+struct RegionFilterOpts {
+    /// Drop results whose sequence range overlaps a range of this BED (e.g. a Flagger blacklist)
+    #[arg(help_heading = "Region filter")]
+    #[clap(long, value_parser, requires = "no_merge")]
+    exclude_bed: Option<String>,
+
+    /// Merge results of the same sequence pair when the next starts at most this many bp after the current end
+    #[arg(help_heading = "Region filter")]
+    #[clap(long, value_parser = parse_merge_distance, requires = "no_merge")]
+    pair_merge: Option<i32>,
+
+    /// Keep results whose target range covers both N-bp ends of the query region
+    #[arg(help_heading = "Region filter")]
+    #[clap(long, value_parser, requires = "no_merge")]
+    span_flanks: Option<i32>,
+}
+
+impl RegionFilterOpts {
+    fn requested(&self) -> bool {
+        self.exclude_bed.is_some() || self.pair_merge.is_some() || self.span_flanks.is_some()
+    }
+}
+
 impl QueryOpts {
     fn validate_merge_distance(&self, command: &str) -> io::Result<()> {
         require_merge_distance(command, self.merge_distance, self.no_merge).map(|_| ())
@@ -5164,6 +5189,9 @@ GFA engine shorthand:
         // --- Query-specific ---
         #[clap(flatten)]
         query: QueryOpts,
+
+        #[clap(flatten)]
+        region_filter: RegionFilterOpts,
 
         // --- Output ---
         #[arg(help_heading = "Output options")]
@@ -7055,6 +7083,7 @@ fn run() -> io::Result<()> {
             syng,
             syng_raw,
             query,
+            region_filter,
             output_format,
             output_prefix,
             gfa_maf_fasta,
@@ -7121,6 +7150,20 @@ fn run() -> io::Result<()> {
             let effective_syng = resolve_syng_prefix(&alignment);
 
             // ─── Syng query path ──────────────────────────────────────────
+            if effective_syng.is_some() && region_filter.requested() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--exclude-bed, --pair-merge and --span-flanks need alignment input, not a syng index",
+                ));
+            }
+            let exclude_bed = region_filter
+                .exclude_bed
+                .as_deref()
+                .map(|p| impg::region_filter::ExcludeBed::load(Path::new(p)))
+                .transpose()?;
+            if let Some(bed) = &exclude_bed {
+                info!("Exclude BED {}: {} ranges", region_filter.exclude_bed.as_deref().unwrap(), bed.len());
+            }
             if let Some(ref syng_prefix) = effective_syng {
                 // The syng backend has its own transitive machinery and does not
                 // honor the alignment-backend transitive options; warn rather
@@ -7987,6 +8030,12 @@ fn run() -> io::Result<()> {
 
                 // Process all target ranges in a unified loop. Text outputs
                 // keep one stream per extension, so every BED row lands in it.
+                if region_filter.pair_merge.is_some() && matches!(resolved_output_format, "paf" | "fasta+paf") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--pair-merge rows have no single alignment, so they cannot be written as PAF",
+                    ));
+                }
                 info!("Querying target ranges");
                 let mut streams: FxHashMap<&'static str, Box<dyn Write>> = FxHashMap::default();
                 for (target_name, target_range, name) in target_ranges {
@@ -8012,6 +8061,20 @@ fn run() -> io::Result<()> {
                         subset_filter.as_ref(),
                         output_composes_strand(resolved_output_format),
                     )?;
+                    if region_filter.requested() {
+                        let c = impg::region_filter::filter_region(
+                            &mut results,
+                            |id| impg.seq_index().get_name(id).unwrap_or_default().to_string(),
+                            target_range,
+                            exclude_bed.as_ref(),
+                            region_filter.pair_merge,
+                            region_filter.span_flanks,
+                        );
+                        info!(
+                            "Region filter {}: {} results, {} excluded, {} merged into others, {} not spanning both ends, {} kept",
+                            name, c.input, c.excluded, c.merged, c.not_spanning, c.kept
+                        );
+                    }
 
                     // Output results based on the resolved format
                     match resolved_output_format {
@@ -8054,6 +8117,12 @@ fn run() -> io::Result<()> {
                         }
                         "gfa" => {
                             let engine_opts = engine_cli.build(common.threads.get())?;
+                            if engine_opts.partition_size.is_some() && region_filter.requested() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "the region filter options do not support partition windows",
+                                ));
+                            }
                             if let Some(ps) = engine_opts.partition_size {
                                 // Partitioned mode: split query region into sub-windows
                                 output_results_graph_partitioned(
@@ -8098,6 +8167,12 @@ fn run() -> io::Result<()> {
                         "vcf" => {
                             let engine_opts = engine_cli.build(common.threads.get())?;
                             let reference_names = vcf_reference_names(&name, &target_name);
+                            if engine_opts.partition_size.is_some() && region_filter.requested() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "the region filter options do not support partition windows",
+                                ));
+                            }
                             if let Some(ps) = engine_opts.partition_size {
                                 output_results_graph_partitioned(
                                     &impg,
