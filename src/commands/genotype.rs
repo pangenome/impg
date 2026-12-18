@@ -1,5 +1,6 @@
 use clap::ValueEnum;
 use log::{info, warn};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -334,6 +335,8 @@ pub enum GraphNodeMask {
     None,
     /// Leave out nodes that some candidate path visits more than once (collapsed repeat copies).
     Repeat,
+    /// COSIGT's mask: low-complexity nodes (panplexity) and path-coverage outliers.
+    Cosigt,
 }
 
 impl GraphNodeMask {
@@ -341,6 +344,7 @@ impl GraphNodeMask {
         match self {
             Self::None => "none",
             Self::Repeat => "repeat",
+            Self::Cosigt => "cosigt",
         }
     }
 }
@@ -784,6 +788,7 @@ fn rank_candidates_with<C: CosigtCandidate>(
     sample_norm_sq_fn: impl Fn(&[u32]) -> f64,
     single_cosine_fn: impl Fn(&[(u32, C::Weight)], f64) -> io::Result<f64>,
     combo_search_fn: impl Fn(&[&[(u32, C::Weight)]], f64) -> io::Result<Vec<CosigtResult>>,
+    score_zero_coverage: bool,
 ) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
     let all_locus_features = feature_universe_fn(candidates);
     let all_sample_norm_sq = sample_norm_sq_fn(&all_locus_features);
@@ -808,8 +813,8 @@ fn rank_candidates_with<C: CosigtCandidate>(
 
     let selected_features = feature_universe_fn(candidates);
     let sample_norm_sq = sample_norm_sq_fn(&selected_features);
-    // Zero sample coverage over the candidates: no results, written as a no-call.
-    if sample_norm_sq == 0.0 {
+    // Zero sample coverage: no results (a no-call) unless asked to score it
+    if sample_norm_sq == 0.0 && !score_zero_coverage {
         return Ok((Vec::new(), selected_features));
     }
 
@@ -847,6 +852,7 @@ fn rank_cosigt(
                 max_combinations,
             )
         },
+        false,
     )?;
     if one_copy_per_path {
         results.retain(|result| !uses_two_copies_of_one_path(candidates, &result.combination));
@@ -2141,6 +2147,7 @@ fn sample_weights_for_graph(
     Ok(weights)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rank_graph_cosigt(
     candidates: &mut Vec<GraphHaplotypeCandidate>,
     sample_weights: &FxHashMap<u32, f64>,
@@ -2148,13 +2155,17 @@ fn rank_graph_cosigt(
     top_n: usize,
     candidate_top_k: usize,
     max_combinations: u64,
+    norm_features: Option<&[u32]>,
+    score_zero_coverage: bool,
 ) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
     rank_candidates_with(
         candidates,
         candidate_top_k,
         top_n,
         |cands| genotyping::feature_universe_f64(cands.iter().map(CosigtCandidate::scoring_features)),
-        |features| genotyping::sample_norm_sq_for_weight_features(sample_weights, features),
+        |features| {
+            genotyping::sample_norm_sq_for_weight_features(sample_weights, norm_features.unwrap_or(features))
+        },
         |features, norm_sq| {
             genotyping::cosine_for_feature_weights(features, sample_weights, norm_sq)
         },
@@ -2167,6 +2178,7 @@ fn rank_graph_cosigt(
                 max_combinations,
             )
         },
+        score_zero_coverage,
     )
 }
 
@@ -2396,25 +2408,41 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
             "no graph genotype candidates were found",
         ));
     }
-    let masked_nodes = match config.node_mask {
-        GraphNodeMask::None => 0,
-        GraphNodeMask::Repeat => mask_repeat_nodes(&mut candidates, &sample_weights, &region_name),
+    let masked = match config.node_mask {
+        GraphNodeMask::None => FxHashSet::default(),
+        GraphNodeMask::Repeat => mask_repeat_nodes(&candidates, &sample_weights, &region_name),
+        GraphNodeMask::Cosigt => cosigt_node_mask(&graph, &region_name)?,
     };
-    let (results, selected_features) = rank_graph_cosigt(
+    for c in candidates.iter_mut() {
+        c.scoring_features.retain(|(node, _)| !masked.contains(node));
+    }
+    // As COSIGT: norm over every unmasked node, zero coverage scored, ties by name
+    let norm_features: Vec<u32> = graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect();
+    info!(
+        "{region_name}: ranking {} candidate paths (--candidate-top-k {}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
+        candidates.len(),
+        config.candidate_top_k,
+        norm_features.len()
+    );
+    let (mut results, selected_features) = rank_graph_cosigt(
         &mut candidates,
         &sample_weights,
         config.ploidy,
-        config.top_n,
+        usize::MAX,
         config.candidate_top_k,
         config.max_combinations,
+        Some(&norm_features),
+        true,
     )?;
+    cosigt_tie_order(&mut results, &candidates, &graph, &region_name);
+    results.truncate(config.top_n);
     Ok(GraphCosigtOutput {
         region_name,
         target_path: resolved_target_path,
         ploidy: config.ploidy,
         contribution_model: config.contribution_model,
         node_mask: config.node_mask,
-        masked_nodes,
+        masked_nodes: masked.len(),
         graph,
         candidates,
         selected_features,
@@ -2433,12 +2461,12 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
 /// every copy of a collapsed repeat pile up on such a node, so its sample coverage does not follow the haplotypes.
 /// COSIGT masks nodes whose mean path coverage is an interquartile outlier instead; in graphs where most nodes have
 /// mean path coverage 1, that rule masks every node that separates haplotypes. Here the mask is not applied, with a
-/// warning, when it would leave no node that separates the candidates or no sample coverage. Returns the nodes masked.
+/// warning, when it would leave no node that separates the candidates or no sample coverage. Returns the nodes to mask.
 fn mask_repeat_nodes(
-    candidates: &mut [GraphHaplotypeCandidate],
+    candidates: &[GraphHaplotypeCandidate],
     sample_weights: &FxHashMap<u32, f64>,
     region: &str,
-) -> usize {
+) -> FxHashSet<u32> {
     // per node: candidate paths that visit it, fewest and most visits by one path
     let mut visits: FxHashMap<u32, (usize, u64, u64)> = FxHashMap::default();
     for c in candidates.iter() {
@@ -2459,7 +2487,7 @@ fn mask_repeat_nodes(
     let coverage_kept = kept().any(|(n, _)| sample_weights.get(n).is_some_and(|&w| w > 0.0));
     if masked.is_empty() {
         info!("{region}: node mask repeat: no node is visited twice by one path, 0 of {} nodes masked", visits.len());
-        return 0;
+        return masked;
     }
     if (any_separating && separating_kept == 0) || !coverage_kept {
         warn!(
@@ -2468,18 +2496,238 @@ fn mask_repeat_nodes(
             visits.len(),
             if coverage_kept { "some" } else { "no" }
         );
-        return 0;
+        return FxHashSet::default();
     }
     info!(
         "{region}: node mask repeat: {} of {} nodes masked (visited more than once by one path), {separating_kept} separating nodes kept",
         masked.len(),
         visits.len()
     );
-    for c in candidates.iter_mut() {
-        c.scoring_features
-            .retain(|(node, _)| !masked.contains(node));
+    masked
+}
+
+/// COSIGT ties cosines closer than this.
+const COSIGT_TIE_EPSILON: f64 = 1e-10;
+
+/// R's quantile type 7 of sorted values.
+fn r_quantile7(sorted: &[f64], p: f64) -> f64 {
+    let index = 1.0 + (sorted.len() - 1) as f64 * p;
+    let (lo, hi) = (index.floor(), index.ceil());
+    let (x_lo, x_hi) = (sorted[lo as usize - 1], sorted[hi as usize - 1]);
+    if index > lo && x_hi != x_lo {
+        let h = index - lo;
+        (1.0 - h) * x_lo + h * x_hi
+    } else {
+        x_lo
     }
-    masked.len()
+}
+
+/// panplexity's percentile of values `value(u)` (increasing in u) counted in `hist`.
+fn panplexity_percentile(hist: &[u64], value: impl Fn(usize) -> f64, percentile: f64) -> f64 {
+    let n: u64 = hist.iter().sum();
+    let at = |rank: usize| {
+        let mut seen = 0u64;
+        let u = hist.iter().position(|&c| {
+            seen += c;
+            seen > rank as u64
+        });
+        value(u.expect("rank below the number of values"))
+    };
+    let index = (percentile / 100.0) * (n - 1) as f64;
+    let (lower, upper) = (index.floor() as usize, index.ceil() as usize);
+    if lower == upper {
+        return at(lower);
+    }
+    let weight = index - lower as f64;
+    at(lower) * (1.0 - weight) + at(upper) * weight
+}
+
+/// Distinct k-mers per `w`-base window (step 1), non-ACGT as A, as panplexity; k <= 16, w - k < 255.
+fn distinct_kmers_per_window(seq: &[u8], k: usize, w: usize) -> Vec<u8> {
+    let code = |b: u8| match b {
+        b'C' | b'c' => 1u32,
+        b'G' | b'g' => 2,
+        b'T' | b't' => 3,
+        _ => 0,
+    };
+    let kmask = if k == 16 { u32::MAX } else { (1u32 << (2 * k)) - 1 };
+    let mut kmer = 0u32;
+    let mut kmers = Vec::with_capacity(seq.len() - k + 1);
+    for (i, &b) in seq.iter().enumerate() {
+        kmer = ((kmer << 2) | code(b)) & kmask;
+        if i + 1 >= k {
+            kmers.push(kmer);
+        }
+    }
+    let per_window = w - k + 1;
+    let mut counts: FxHashMap<u32, u8> = FxHashMap::default();
+    let mut unique = 0u8;
+    let mut add = |counts: &mut FxHashMap<u32, u8>, km: u32, unique: &mut u8| {
+        let c = counts.entry(km).or_insert(0);
+        *unique += (*c == 0) as u8;
+        *c += 1;
+    };
+    for &km in &kmers[..per_window] {
+        add(&mut counts, km, &mut unique);
+    }
+    let mut res = Vec::with_capacity(seq.len() - w + 1);
+    res.push(unique);
+    for i in 0..kmers.len() - per_window {
+        let c = counts.get_mut(&kmers[i]).expect("outgoing k-mer was counted");
+        *c -= 1;
+        unique -= (*c == 0) as u8;
+        add(&mut counts, kmers[i + per_window], &mut unique);
+        res.push(unique);
+    }
+    res
+}
+
+/// COSIGT's mask: panplexity -k 16 -w 100 -d 100 linguistic, or mean path coverage outside Q1/Q3 -/+ 1.5 IQR.
+fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashSet<u32>> {
+    const K: usize = 16;
+    const W: usize = 100;
+    const MERGE: usize = 100;
+    let path_sequence = |path: &GraphPath| -> io::Result<Vec<u8>> {
+        let mut seq = Vec::with_capacity(path.length as usize);
+        for step in &path.steps {
+            let segment = &graph.segments[step.segment_index];
+            let s = segment.sequence.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("--node-mask cosigt needs segment sequences, segment '{}' has none", segment.name),
+                )
+            })?;
+            if step.orientation == '-' {
+                seq.extend(s.bytes().rev().map(|b| match b {
+                    b'A' | b'a' => b'T',
+                    b'T' | b't' => b'A',
+                    b'C' | b'c' => b'G',
+                    b'G' | b'g' => b'C',
+                    _ => b,
+                }));
+            } else {
+                seq.extend_from_slice(s.as_bytes());
+            }
+        }
+        Ok(seq)
+    };
+    // panplexity skips paths not longer than the window
+    let distinct: Vec<Option<Vec<u8>>> = graph
+        .paths
+        .par_iter()
+        .map(|path| {
+            let seq = path_sequence(path)?;
+            Ok((seq.len() > W).then(|| distinct_kmers_per_window(&seq, K, W)))
+        })
+        .collect::<io::Result<_>>()?;
+    let mult = 1.0 / (W - K + 1) as f64;
+    let complexity = |u: u8| u as f64 * mult;
+    let mut hist = vec![0u64; W - K + 2];
+    for &u in distinct.iter().flatten().flatten() {
+        hist[u as usize] += 1;
+    }
+    if hist.iter().all(|&c| c == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{region}: --node-mask cosigt: no path is longer than {W} bp, no complexity threshold"),
+        ));
+    }
+    let (q1, q3) = (
+        panplexity_percentile(&hist, |u| complexity(u as u8), 25.0),
+        panplexity_percentile(&hist, |u| complexity(u as u8), 75.0),
+    );
+    let threshold = q1 - 1.5 * (q3 - q1);
+
+    let mut low_complexity = vec![false; graph.segments.len()];
+    for (path, distinct) in graph.paths.iter().zip(&distinct) {
+        let Some(distinct) = distinct else { continue };
+        // low windows, merged within MERGE bp
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+        for (start, _) in distinct.iter().enumerate().filter(|(_, &u)| complexity(u) < threshold) {
+            match regions.last_mut() {
+                Some(last) if start <= last.1 + MERGE => last.1 = last.1.max(start + W),
+                _ => regions.push((start, start + W)),
+            }
+        }
+        // region end inclusive, as panplexity
+        let mut r = 0;
+        for step in &path.steps {
+            let (node_start, node_end) = (step.start as usize, step.end as usize);
+            while r < regions.len() && regions[r].1 < node_start {
+                r += 1;
+            }
+            if r < regions.len() && regions[r].0 < node_end {
+                low_complexity[step.segment_index] = true;
+            }
+        }
+    }
+
+    let mut visits = vec![0u64; graph.segments.len()];
+    for step in graph.paths.iter().flat_map(|p| &p.steps) {
+        visits[step.segment_index] += 1;
+    }
+    let mean: Vec<f64> = visits.iter().map(|&v| v as f64 / graph.paths.len() as f64).collect();
+    let mut sorted = mean.clone();
+    sorted.sort_by(f64::total_cmp);
+    let (c1, c3) = (r_quantile7(&sorted, 0.25), r_quantile7(&sorted, 0.75));
+    let (lower, upper) = (c1 - 1.5 * (c3 - c1), c3 + 1.5 * (c3 - c1));
+    let coverage_outlier: Vec<bool> = mean.iter().map(|&m| !(m >= lower && m <= upper)).collect();
+
+    let masked: FxHashSet<u32> = graph
+        .segments
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| low_complexity[*i] || coverage_outlier[*i])
+        .map(|(_, s)| s.feature_id)
+        .collect();
+    info!(
+        "{region}: node mask cosigt: {} of {} nodes masked: low complexity {} (linguistic complexity threshold {threshold:.4}, Q1 {q1:.4}, Q3 {q3:.4}), mean path coverage outside [{lower:.4}, {upper:.4}] {}",
+        masked.len(),
+        graph.segments.len(),
+        low_complexity.iter().filter(|&&m| m).count(),
+        coverage_outlier.iter().filter(|&&m| m).count()
+    );
+    Ok(masked)
+}
+
+/// COSIGT order: ties within COSIGT_TIE_EPSILON of the best go by '$'-joined path names in graph order.
+fn cosigt_tie_order(
+    results: &mut Vec<CosigtResult>,
+    candidates: &[GraphHaplotypeCandidate],
+    graph: &NormalizedGraph,
+    region: &str,
+) {
+    let key = |r: &CosigtResult| {
+        let mut idx: Vec<usize> = r
+            .combination
+            .iter()
+            .map(|&c| graph.path_name_to_index[&candidates[c].path_name])
+            .collect();
+        idx.sort_unstable();
+        idx.iter().map(|&i| graph.paths[i].name.as_str()).collect::<Vec<_>>().join("$")
+    };
+    let mut keyed: Vec<(String, CosigtResult)> = results.drain(..).map(|r| (key(&r), r)).collect();
+    let (mut i, mut tied, mut chains) = (0, 0usize, 0usize);
+    while i < keyed.len() {
+        let top = keyed[i].1.similarity;
+        let mut j = i + 1;
+        while j < keyed.len() && top - keyed[j].1.similarity < COSIGT_TIE_EPSILON {
+            j += 1;
+        }
+        if j < keyed.len() && keyed[j - 1].1.similarity - keyed[j].1.similarity < COSIGT_TIE_EPSILON {
+            chains += 1;
+        }
+        if j - i > 1 {
+            tied += j - i;
+            keyed[i..j].sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        i = j;
+    }
+    if chains > 0 {
+        warn!("{region}: {chains} chain(s) of cosines closer than {COSIGT_TIE_EPSILON:e} step by step but not overall; COSIGT's order is undefined there");
+    }
+    info!("{region}: COSIGT tie rule: {tied} of {} genotypes in tie groups", keyed.len());
+    results.extend(keyed.into_iter().map(|(_, r)| r));
 }
 
 fn graph_candidate_weight_for_feature(candidate: &GraphHaplotypeCandidate, node_id: u32) -> f64 {
@@ -3337,17 +3585,14 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
     }
 
     #[test]
-    fn zero_coverage_sample_is_a_no_call_row() {
+    fn zero_coverage_sample_scores_zero_and_ties_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let pack = write_pack(dir.path(), &[(1, 0), (2, 0), (3, 0), (4, 0)], true);
         let config = graph_config(TWO_HAP_GFA, pack.to_str().unwrap(), GraphContributionModel::Raw);
-        let mut out = Vec::new();
-        run_graph_cosigt(&mut out, &config).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        let rows: Vec<&str> = text.lines().filter(|l| !l.starts_with('#') || l.starts_with("#no_call")).collect();
-        let ploidy = config.ploidy;
-        let expected = format!("#no_call\tzero coverage\n1\tcos\t{ploidy}\tNA\tNA\tNA\t0.000000\tNA\t.\t.\t.\t.");
-        assert_eq!(rows.join("\n"), expected, "{text}");
+        let result = compute_graph_cosigt(&config).unwrap();
+        let best = &result.results[0];
+        let haps: Vec<&str> = best.combination.iter().map(|&i| result.candidates[i].path_name.as_str()).collect();
+        assert_eq!((haps, best.similarity), (vec!["h1", "h1"], 0.0));
     }
 
     #[test]
