@@ -2,7 +2,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::commands::genotype::{parse_normalized_gfa, GraphContributionModel, GraphFeatureIdMode};
@@ -19,6 +19,10 @@ pub const DEFAULT_READ_CONTRIBUTIONS_NAME: &str = "read-contributions.tsv";
 pub enum GfaProjectionOutputFormat {
     ProjectionBundle,
     PackTsv,
+    /// gafpack's coverage row (`#sample node.1 ...`)
+    Gafpack,
+    /// gafpack --coverage-column
+    GafpackColumn,
 }
 
 impl GfaProjectionOutputFormat {
@@ -26,10 +30,12 @@ impl GfaProjectionOutputFormat {
         match raw {
             "proj" | "projection" | "projection-bundle" | "bundle" => Ok(Self::ProjectionBundle),
             "pack" | "pack-tsv" | "pack-text" | "packtsv" => Ok(Self::PackTsv),
+            "gafpack" => Ok(Self::Gafpack),
+            "gafpack-column" => Ok(Self::GafpackColumn),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "unsupported project output format '{}'; expected 'proj' or 'pack-tsv'",
+                    "unsupported project output format '{}'; expected 'proj', 'pack-tsv', 'gafpack' or 'gafpack-column'",
                     other
                 ),
             )),
@@ -40,6 +46,8 @@ impl GfaProjectionOutputFormat {
         match self {
             Self::ProjectionBundle => "proj",
             Self::PackTsv => "pack-tsv",
+            Self::Gafpack => "gafpack",
+            Self::GafpackColumn => "gafpack-column",
         }
     }
 }
@@ -55,6 +63,8 @@ pub struct GfaProjectionConfig<'a> {
     /// Also count each record's aligned bases on each segment divided by the number of records
     /// with the same query name, start and end, as gafpack --weight-queries does
     pub weight_queries: bool,
+    /// gafpack outputs: divide each node's bases by its length (gafpack --len-scale)
+    pub len_scale: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -207,13 +217,14 @@ fn parse_gaf_walk(path_field: &str, line_no: usize) -> io::Result<Vec<GafWalkSte
 /// Number of GAF records per (query name, query start, query end), the key of gafpack --weight-queries.
 fn count_query_keys(gaf_path: &Path) -> io::Result<FxHashMap<(String, String, String), u32>> {
     let mut keys = FxHashMap::default();
-    let file = File::open(gaf_path).map_err(|e| {
+    let reader = crate::fasta::open_reader(gaf_path).map_err(|e| {
         io::Error::new(e.kind(), format!("failed to open GAF '{}': {}", gaf_path.display(), e))
     })?;
-    for line in BufReader::new(file).lines() {
+    for line in reader.lines() {
         let line = line?;
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        // '@' = header lines of vg giraffe GAFs
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
             continue;
         }
         let mut fields = line.split('\t');
@@ -233,6 +244,7 @@ fn project_gaf_records(
     segment_by_name: &FxHashMap<String, SegmentInfo>,
     mut contributions: Option<&mut dyn Write>,
     weight_queries: bool,
+    bases: bool,
 ) -> io::Result<ProjectionCounts> {
     let query_keys = if weight_queries {
         let keys = count_query_keys(gaf_path)?;
@@ -245,17 +257,16 @@ fn project_gaf_records(
     } else {
         None
     };
-    let file = File::open(gaf_path).map_err(|e| {
+    let mut reader = crate::fasta::open_reader(gaf_path).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("failed to open GAF '{}': {}", gaf_path.display(), e),
         )
     })?;
-    let mut reader = BufReader::new(file);
     let mut raw_line = String::new();
     let mut line_no = 0usize;
     let mut projection = ProjectionCounts {
-        weighted_bp: weight_queries.then(FxHashMap::default),
+        weighted_bp: (weight_queries || bases).then(FxHashMap::default),
         ..Default::default()
     };
     let mut field_bounds: Vec<(usize, usize)> = Vec::with_capacity(16);
@@ -268,7 +279,7 @@ fn project_gaf_records(
         }
         line_no += 1;
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
             continue;
         }
         field_bounds.clear();
@@ -404,6 +415,63 @@ fn project_gaf_records(
     Ok(projection)
 }
 
+/// gafpack's output: one value per node ID from the smallest to the largest, `-` = stdout.
+fn write_gafpack(
+    config: &GfaProjectionConfig<'_>,
+    graph: &crate::commands::genotype::NormalizedGraph,
+    bases: &FxHashMap<u32, f64>,
+) -> io::Result<usize> {
+    let mut nodes = Vec::with_capacity(graph.segments.len());
+    for s in &graph.segments {
+        let id = s.name.parse::<usize>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gafpack outputs need numeric segment names, got '{}'", s.name),
+            )
+        })?;
+        nodes.push((id, s.length, bases.get(&s.feature_id).copied().unwrap_or(0.0)));
+    }
+    let min = nodes.iter().map(|n| n.0).min().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "the GFA has no segments")
+    })?;
+    let max = nodes.iter().map(|n| n.0).max().unwrap_or(min);
+    let (mut len, mut cov) = (vec![0u64; max - min + 1], vec![0.0f64; max - min + 1]);
+    for (id, l, c) in nodes {
+        len[id - min] = l;
+        cov[id - min] = c;
+    }
+    if config.len_scale {
+        for (c, &l) in cov.iter_mut().zip(&len) {
+            *c /= l as f64;
+        }
+    }
+    let mut out: Box<dyn Write> = if config.output_path == Path::new("-") {
+        Box::new(BufWriter::new(io::stdout().lock()))
+    } else {
+        create_parent_dir(config.output_path)?;
+        Box::new(BufWriter::new(File::create(config.output_path)?))
+    };
+    let sample = config.gaf_path.display();
+    if config.output_format == GfaProjectionOutputFormat::GafpackColumn {
+        write!(out, "##sample: {sample}\n#coverage\n")?;
+        for v in &cov {
+            writeln!(out, "{v}")?;
+        }
+    } else {
+        write!(out, "#sample")?;
+        for id in min..=max {
+            write!(out, "\tnode.{id}")?;
+        }
+        write!(out, "\n{sample}")?;
+        for v in &cov {
+            write!(out, "\t{v}")?;
+        }
+        writeln!(out)?;
+    }
+    out.flush()?;
+    Ok(cov.iter().filter(|&&v| v != 0.0).count())
+}
+
 fn sorted_counts(counts: &FxHashMap<u32, u64>) -> BTreeMap<u32, u64> {
     counts
         .iter()
@@ -532,12 +600,15 @@ pub fn load_gfa_projection_bundle(path: impl AsRef<Path>) -> io::Result<GfaProje
 }
 
 pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaProjectionSummary> {
-    let gfa_text = fs::read_to_string(config.gfa_path).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("failed to read GFA '{}': {}", config.gfa_path.display(), e),
-        )
-    })?;
+    let mut gfa_text = String::new();
+    crate::fasta::open_reader(config.gfa_path)
+        .and_then(|mut r| r.read_to_string(&mut gfa_text))
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to read GFA '{}': {}", config.gfa_path.display(), e),
+            )
+        })?;
     let graph = parse_normalized_gfa(
         &gfa_text,
         "gfa",
@@ -564,7 +635,18 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
             Some(config.output_path.join(DEFAULT_READ_CONTRIBUTIONS_NAME))
         }
         GfaProjectionOutputFormat::PackTsv => config.read_contributions_path.map(Path::to_path_buf),
+        GfaProjectionOutputFormat::Gafpack | GfaProjectionOutputFormat::GafpackColumn => None,
     };
+    let gafpack = matches!(
+        config.output_format,
+        GfaProjectionOutputFormat::Gafpack | GfaProjectionOutputFormat::GafpackColumn
+    );
+    if config.len_scale && !gafpack {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--len-scale applies to -o gafpack and -o gafpack-column",
+        ));
+    }
     // Rows go to a new temporary file next to the table, published after the
     // pack: a failed run leaves no table. A fixed `<path>.tmp` could be the
     // input GAF itself, truncated before it was read.
@@ -573,7 +655,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
         .as_deref()
         .map(|path| create_read_contributions(path, &inputs))
         .transpose()?;
-    if config.weight_queries && config.contribution_model != GraphContributionModel::LengthNormalized {
+    if config.weight_queries && !gafpack && config.contribution_model != GraphContributionModel::LengthNormalized {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "--weight-queries counts aligned bases, which genotyping divides by segment length: use it with --graph-contribution-model length-normalized",
@@ -584,6 +666,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
         &segment_by_name,
         debug_out.as_mut().map(|out| out as &mut dyn Write),
         config.weight_queries,
+        gafpack,
     )?;
     let debug_tmp = debug_out
         .map(|out| out.into_inner().map_err(io::IntoInnerError::into_error))
@@ -592,6 +675,23 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
     let contribution_model = config.contribution_model.as_str().to_string();
 
     match config.output_format {
+        GfaProjectionOutputFormat::Gafpack | GfaProjectionOutputFormat::GafpackColumn => {
+            let weighted = projection.weighted_bp.as_ref().expect("bases are tracked for gafpack outputs");
+            let nonzero_features = write_gafpack(config, &graph, weighted)?;
+            Ok(GfaProjectionSummary {
+                output_path: config.output_path.to_path_buf(),
+                pack_path: config.output_path.to_path_buf(),
+                read_contributions_path: None,
+                feature_space: FeatureSpace::GfaSegment.as_str().to_string(),
+                graph_id: graph.graph_id,
+                feature_id_mode,
+                contribution_model,
+                total_records: projection.total_records,
+                retained_records: projection.retained_records,
+                contributed_steps: projection.contributed_steps,
+                nonzero_features,
+            })
+        }
         GfaProjectionOutputFormat::ProjectionBundle => {
             let pack_path = config.output_path.join(DEFAULT_PACK_NAME);
             let gaf_copy_path = config.output_path.join(DEFAULT_GAF_NAME);

@@ -5401,11 +5401,11 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, value_parser)]
         gaf: String,
 
-        /// Output format: proj (projection bundle) or pack-tsv
+        /// Output format: proj (projection bundle), pack-tsv, gafpack or gafpack-column (as gafpack -c)
         #[clap(short = 'o', long, value_parser, default_value = "proj")]
         output_format: String,
 
-        /// Output projection directory or typed pack TSV path
+        /// Output projection directory or file (`-` = stdout for gafpack formats)
         #[clap(short = 'O', long, value_parser)]
         output: String,
 
@@ -5425,6 +5425,10 @@ start and rank, and does not depend on the number of threads.")]
         /// name, start and end (gafpack --weight-queries); genotyping then uses them. Needs --graph-contribution-model length-normalized
         #[clap(long = "weight-queries", action)]
         weight_queries: bool,
+
+        /// gafpack outputs: divide each node's bases by its length (gafpack --len-scale)
+        #[clap(long = "len-scale", action)]
+        len_scale: bool,
 
         // --- General ---
         #[clap(flatten)]
@@ -8830,6 +8834,7 @@ fn run() -> io::Result<()> {
             graph_feature_id_mode,
             graph_contribution_model,
             weight_queries,
+            len_scale,
             common,
         } => {
             initialize_threads_and_log(&common);
@@ -8854,6 +8859,7 @@ fn run() -> io::Result<()> {
                     contribution_model: graph_contribution_model,
                     read_contributions_path: read_contributions.as_deref().map(Path::new),
                     weight_queries,
+                    len_scale,
                 },
             )?;
             info!(
