@@ -4284,17 +4284,17 @@ struct QueryOpts {
 struct RegionFilterOpts {
     /// Drop results whose sequence range overlaps a range of this BED (e.g. a Flagger blacklist)
     #[arg(help_heading = "Region filter")]
-    #[clap(long, value_parser, requires = "no_merge")]
+    #[clap(long, value_parser)]
     exclude_bed: Option<String>,
 
     /// Merge results of the same sequence pair when the next starts at most this many bp after the current end
     #[arg(help_heading = "Region filter")]
-    #[clap(long, value_parser = parse_merge_distance, requires = "no_merge")]
+    #[clap(long, value_parser = parse_merge_distance)]
     pair_merge: Option<i32>,
 
     /// Keep results whose target range covers both N-bp ends of the query region
     #[arg(help_heading = "Region filter")]
-    #[clap(long, value_parser, requires = "no_merge")]
+    #[clap(long, value_parser)]
     span_flanks: Option<i32>,
 }
 
@@ -7150,6 +7150,12 @@ fn run() -> io::Result<()> {
             let effective_syng = resolve_syng_prefix(&alignment);
 
             // ─── Syng query path ──────────────────────────────────────────
+            if region_filter.requested() && !query.no_merge {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--exclude-bed, --pair-merge and --span-flanks need --no-merge (--pair-merge replaces -d)",
+                ));
+            }
             if effective_syng.is_some() && region_filter.requested() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
