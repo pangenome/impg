@@ -1532,7 +1532,6 @@ dependencies = [
  "allwave",
  "bincode 2.0.1",
  "bitvec",
- "cc",
  "clap",
  "coitrees",
  "criterion",
@@ -1568,6 +1567,7 @@ dependencies = [
  "sha2",
  "spoa_rs",
  "sweepga",
+ "syng-rs",
  "tempfile",
  "tpa",
  "tracepoints",
@@ -3125,6 +3125,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "syng-rs"
+version = "0.1.0"
+source = "git+https://github.com/AndreaGuarracino/syng-rs?rev=ded9495b5b82d861b9cfc577baff1d485f39ddbb#ded9495b5b82d861b9cfc577baff1d485f39ddbb"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]

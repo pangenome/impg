@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
 use crate::syng::{Anchor, GbwtPathStart, HomologousIntervalWithAnchors, SyngIndex};
-use crate::syng_ffi;
+use syng_rs as syng_ffi;
 
 /// Default fraction of query-local syncmer nodes filtered out of the raw syng
 /// topology. This mirrors the minimizer-style seed filter: only the worst

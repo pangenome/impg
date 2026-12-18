@@ -2,9 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    // Compile syng C library
-    compile_syng();
-
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
 
     // OUT_DIR is below <profile>/build in every cargo layout
@@ -158,45 +155,3 @@ fn set_executable(path: &Path) {
 
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) {}
-
-/// Compile syng C files into libsyng.a and link it. ONElib.c is not among
-/// them: the onecode crate compiles the one ONElib that impg, fastga-rs and
-/// sweepga link, with the patches syng's copy carries.
-fn compile_syng() {
-    let syng_dir = PathBuf::from("vendor/syng");
-
-    let c_files = [
-        "syngbwt3.c",
-        "rskip.c",
-        "kmerhash.c",
-        "seqhash.c",
-        "syncmerset.c",
-        "seqio.c",
-        "utils.c",
-        "array.c",
-        "hash.c",
-        "dict.c",
-        "impg_syng_helpers.c",
-    ];
-
-    let mut build = cc::Build::new();
-    build
-        .include(&syng_dir)
-        .opt_level(3)
-        .define("ONEIO", None)
-        // syng was written where char is signed. It is unsigned on aarch64, and
-        // there syngBWTadvanceRank walked to a negative node and aborted.
-        .flag_if_supported("-fsigned-char")
-        .warnings(false);
-
-    for file in &c_files {
-        build.file(syng_dir.join(file));
-    }
-
-    build.compile("syng");
-
-    // Link zlib (required by seqio.c)
-    println!("cargo:rustc-link-lib=z");
-    // Rerun if any syng source changes
-    println!("cargo:rerun-if-changed=vendor/syng");
-}

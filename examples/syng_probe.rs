@@ -2,7 +2,7 @@
 // the walk_path positions in query_region_with_anchors. For a sequence where
 // the first syncmer is NOT at position 0, the delta is exposed.
 use impg::syng::{SyncmerParams, SyngIndex};
-use impg::syng_ffi;
+use syng_rs as syng_ffi;
 
 fn make_seq(len: usize, seed: u64) -> Vec<u8> {
     let bases = [b'A', b'C', b'G', b'T'];

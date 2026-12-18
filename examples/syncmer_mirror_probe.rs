@@ -10,7 +10,7 @@
 //! Usage: syncmer_mirror_probe [len] [seed]
 
 use impg::syng::SyncmerParams;
-use impg::syng_ffi;
+use syng_rs as syng_ffi;
 
 fn make_seq(len: usize, seed: u64) -> Vec<u8> {
     let bases = [b'A', b'C', b'G', b'T'];

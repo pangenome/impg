@@ -32,7 +32,6 @@ pub mod sequence_namespace;
 pub mod smooth;
 pub mod subset_filter;
 pub mod syng;
-pub mod syng_ffi;
 pub mod syng_graph;
 pub mod syng_graph_norm;
 pub mod syng_one_hop;

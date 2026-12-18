@@ -10,7 +10,7 @@ use std::io;
 use crate::syng::{
     encode_query_base, packed_syncmer_word_len, PackedSyncmer, SyncmerParams, SyncmerWindowValidity,
 };
-use crate::syng_ffi;
+use syng_rs as syng_ffi;
 
 fn base_code(base: u8) -> u8 {
     encode_query_base(base).0
