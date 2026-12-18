@@ -25,7 +25,7 @@ fn graph(dir: &std::path::Path, fasta: &std::path::Path, engine: &str, threads: 
     let out = Command::new(env!("CARGO_BIN_EXE_impg"))
         .args(["graph", "--sequence-files"])
         .arg(fasta)
-        .args(["--gfa-engine", engine, "-t", threads, "--deterministic", "--temp-dir"])
+        .args(["--gfa-engine", engine, "-t", threads, "--temp-dir"])
         .arg(dir)
         .arg("-g")
         .arg(&gfa)
@@ -35,11 +35,9 @@ fn graph(dir: &std::path::Path, fasta: &std::path::Path, engine: &str, threads: 
     std::fs::read(&gfa).unwrap()
 }
 
-/// With --deterministic the GFA is the same bytes across runs and thread
-/// counts. Without it, L-line order (pggb) and node order (poa) changed
-/// from run to run, even with one thread.
+/// By default the GFA is the same bytes across runs and thread counts.
 #[test]
-fn graph_output_is_reproducible_with_deterministic() {
+fn graph_output_is_reproducible_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("y.fa");
     write_slices(&fasta);
