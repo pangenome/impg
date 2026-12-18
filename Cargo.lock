@@ -1537,11 +1537,9 @@ dependencies = [
  "coitrees",
  "criterion",
  "crossbeam-channel",
- "csv",
  "env_logger",
  "fastga-rs",
  "flate2",
- "gfa",
  "gfasort",
  "gzp",
  "handlegraph",
@@ -1552,7 +1550,6 @@ dependencies = [
  "log",
  "memmap2",
  "nalgebra 0.33.3",
- "natord",
  "niffler",
  "noodles 0.100.0",
  "num_cpus",
@@ -1561,7 +1558,6 @@ dependencies = [
  "povu-rs",
  "ragc-core",
  "rayon",
- "regex",
  "rust-htslib",
  "rustc-hash 2.1.2",
  "seqwish",
@@ -1996,12 +1992,6 @@ checksum = "6a51313c5820b0b02bd422f4b44776fbf47961755c74ce64afc73bfad10226c3"
 dependencies = [
  "getrandom 0.2.17",
 ]
-
-[[package]]
-name = "natord"
-version = "1.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "308d96db8debc727c3fd9744aac51751243420e46edf401010908da7f8d5e57c"
 
 [[package]]
 name = "ndarray"
