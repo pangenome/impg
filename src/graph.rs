@@ -975,14 +975,14 @@ pub fn normalize_self_loop_runs(gfa: String) -> io::Result<String> {
     Ok(result.gfa)
 }
 
-static DETERMINISTIC_SORT: std::sync::atomic::AtomicBool =
+static HOGWILD_SORT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Run the path SGD of every graph sort in fixed-order batches, so its
-/// layout is the same for any thread count. Otherwise SGD is Hogwild-style,
-/// and its layout changes between runs.
-pub fn set_deterministic_sort(on: bool) {
-    DETERMINISTIC_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
+/// Run the path SGD of every graph sort Hogwild-style: faster, but its
+/// layout changes between runs. By default SGD runs in fixed-order batches,
+/// so its layout is the same for any thread count.
+pub fn set_hogwild_sort(on: bool) {
+    HOGWILD_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn sort_gfa(gfa_content: &str, num_threads: usize) -> io::Result<String> {
@@ -1025,7 +1025,7 @@ pub fn sort_gfa_pipeline(
 
     // Create Ygs parameters from the initial graph, matching the gfasort CLI.
     let mut params = YgsParams::from_graph(&graph, 0, num_threads);
-    params.path_sgd.deterministic = DETERMINISTIC_SORT.load(std::sync::atomic::Ordering::Relaxed);
+    params.path_sgd.deterministic = !HOGWILD_SORT.load(std::sync::atomic::Ordering::Relaxed);
     if pipeline.contains('Y') {
         // Deterministic SGD (also chosen for one thread) runs on the current
         // rayon pool, Hogwild SGD on threads of its own.
