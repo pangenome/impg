@@ -3,7 +3,7 @@
 # Build a source tarball that contains the git submodules.
 #
 # GitHub's auto-generated tag tarballs omit submodules, so they cannot build
-# impg (vendor/gfaffix is a binary target, vendor/syng is compiled by build.rs).
+# impg (vendor/gfaffix is a binary target).
 # Upload the tarball this script writes as a release asset, and point the
 # bioconda recipe at it.
 #
@@ -33,7 +33,6 @@ done < <(git submodule status --recursive | awk '{print $2}')
 
 echo "[tarball] verifying submodule contents landed"
 test -f "${STAGE}/${PREFIX}/vendor/gfaffix/src/main.rs"
-test -f "${STAGE}/${PREFIX}/vendor/syng/syngbwt3.c"
 test -f "${STAGE}/${PREFIX}/Cargo.lock"
 
 echo "[tarball] writing ${OUT}"

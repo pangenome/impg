@@ -2,7 +2,7 @@
 //! at the same start node and verify j_last increments from 0 to 1.
 
 use impg::syng::{SyncmerParams, SyngIndex};
-use impg::syng_ffi;
+use syng_rs as syng_ffi;
 use std::ffi::CString;
 use std::path::Path;
 

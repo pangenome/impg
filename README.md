@@ -48,8 +48,8 @@ cd impg
 cargo install --force --path .
 ```
 
-`--recursive` is required. `vendor/gfaffix` and `vendor/syng` are git
-submodules, and the build fails without them. The GitHub tag tarball does not
+`--recursive` is required. `vendor/gfaffix` is a git
+submodule, and the build fails without it. The GitHub tag tarball does not
 contain them either, so use the `impg-vX.Y.Z.tar.gz` asset attached to each
 [release](https://github.com/pangenome/impg/releases) if you cannot clone.
 

@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use crate::syng_ffi;
+use syng_rs as syng_ffi;
 
 fn write_u64<W: std::io::Write>(w: &mut W, v: u64) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -188,8 +188,8 @@ pub(crate) fn existing_syng_sidecar_path(prefix: &str, suffix: &str) -> String {
 }
 
 struct OneFileSession {
-    schema: *mut std::os::raw::c_void,
-    of: *mut std::os::raw::c_void,
+    schema: *mut syng_ffi::OneSchema,
+    of: *mut syng_ffi::OneFile,
 }
 
 impl OneFileSession {
@@ -4225,7 +4225,7 @@ impl SyngIndex {
     fn absolute_incoming_rank(&self, checkpoint: &SampledPathStepHit) -> io::Result<u32> {
         let mut abs_rank = 0u32;
         let ok = unsafe {
-            syng_ffi::syngBWTincomingRank(
+            syng_ffi::syngBWTpathRankIncoming(
                 self.gbwt,
                 checkpoint.signed_node,
                 checkpoint.prev_node,
@@ -4610,7 +4610,7 @@ impl SyngIndex {
                 let mut next_off = 0u32;
                 let mut next_rank = 0u32;
                 let has_next = unsafe {
-                    syng_ffi::syngBWTadvanceRank(
+                    syng_ffi::syngBWTpathRankStep(
                         self.gbwt,
                         current_node,
                         current_rank,

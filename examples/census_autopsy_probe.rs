@@ -94,7 +94,7 @@ fn main() -> std::io::Result<()> {
         buf.push(0);
         let mut index: i64 = 0;
         let found = unsafe {
-            impg::syng_ffi::kmerHashFind(
+            syng_rs::kmerHashFind(
                 kh,
                 buf.as_mut_ptr() as *mut std::os::raw::c_char,
                 &mut index,

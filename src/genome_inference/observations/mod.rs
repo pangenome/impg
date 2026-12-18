@@ -128,11 +128,10 @@ pub(crate) fn compiler_identity() -> String {
         include_str!("../sample.rs"),
         include_str!("../../syng.rs"),
         include_str!("../../sample_mem_bwt.rs"),
-        include_str!("../../../vendor/syng/seqhash.c"),
-        include_str!("../../../vendor/syng/kmerhash.c"),
-        include_str!("../../../vendor/syng/syngbwt3.c"),
-        include_str!("../../../vendor/syng/impg_syng_helpers.c"),
-    ] {
+    ]
+    .into_iter()
+    .chain(syng_rs::SYNG_C_SOURCES)
+    {
         super::hash_update(&mut hash, source.as_bytes());
     }
     format!("partition-replay-v2-{hash:016x}")
