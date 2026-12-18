@@ -2338,7 +2338,7 @@ dependencies = [
 [[package]]
 name = "panplexity"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/panplexity?rev=b561dcb788c941a53d91643c149cb8494f082d44#b561dcb788c941a53d91643c149cb8494f082d44"
+source = "git+https://github.com/AndreaGuarracino/panplexity?rev=06f8bf1d8d2593bf371c60f6d12041999b6b3826#06f8bf1d8d2593bf371c60f6d12041999b6b3826"
 dependencies = [
  "clap",
  "env_logger",
