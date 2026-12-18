@@ -34,15 +34,6 @@ fn other(msg: String) -> io::Error {
     io::Error::other(msg)
 }
 
-/// Decode CRAM slices whose reference MD5 differs, as samtools 1.23 does (htslib 1.19 stops otherwise).
-fn ignore_md5(reader: &impl bam::Read) -> io::Result<()> {
-    let opt = rust_htslib::htslib::hts_fmt_option_CRAM_OPT_IGNORE_MD5;
-    match unsafe { rust_htslib::htslib::hts_set_opt(reader.htsfile(), opt, 1 as std::os::raw::c_int) } {
-        0 => Ok(()),
-        rc => Err(other(format!("hts_set_opt(CRAM_OPT_IGNORE_MD5) returned {rc}"))),
-    }
-}
-
 /// samtools' natural name order (strnum_cmp).
 fn strnum_cmp(a: &[u8], b: &[u8]) -> Ordering {
     let (mut i, mut j) = (0, 0);
@@ -300,7 +291,6 @@ pub fn recruit(cfg: &RecruitConfig) -> io::Result<()> {
     // reads aligned to each region (samtools view -M -L)
     let mut reader = bam::IndexedReader::from_path(cfg.alignment).map_err(|e| other(format!("{}: {e}", cfg.alignment.display())))?;
     reader.set_reference(cfg.reference).map_err(|e| other(format!("{}: {e}", cfg.reference.display())))?;
-    ignore_md5(&reader)?;
     reader.set_threads(cfg.threads.max(1)).map_err(|e| other(e.to_string()))?;
     for (name, rows) in names.iter().zip(&bed) {
         let mut seen: FxHashSet<(Vec<u8>, u16, i32, i64)> = FxHashSet::default();
@@ -325,7 +315,6 @@ pub fn recruit(cfg: &RecruitConfig) -> io::Result<()> {
     // unmapped reads (samtools view -f 4 | sort -n | fasta -0 /dev/null), kept with a region k-mer (kfilt)
     let mut reader = bam::Reader::from_path(cfg.alignment).map_err(|e| other(format!("{}: {e}", cfg.alignment.display())))?;
     reader.set_reference(cfg.reference).map_err(|e| other(e.to_string()))?;
-    ignore_md5(&reader)?;
     reader.set_threads(cfg.threads.max(1)).map_err(|e| other(e.to_string()))?;
     let mut unmapped = Vec::new();
     let mut r = Record::new();
