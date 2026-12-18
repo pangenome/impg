@@ -1,5 +1,6 @@
 use clap::ValueEnum;
 use log::{info, warn};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -2526,39 +2527,40 @@ fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashS
     const W: usize = 100;
     const MERGE: usize = 100;
     let measure = panplexity::Measure::Linguistic { k: 16 };
-    // panplexity graph keyed by segment index
-    let mut nodes = std::collections::HashMap::with_capacity(graph.segments.len());
-    for (i, segment) in graph.segments.iter().enumerate() {
-        let sequence = segment.sequence.clone().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("--node-mask cosigt needs segment sequences, segment '{}' has none", segment.name),
-            )
-        })?;
-        let length = sequence.len();
-        nodes.insert(i.to_string(), panplexity::Node { sequence, length });
-    }
-    let paths = graph
+    let path_sequence = |path: &GraphPath| -> io::Result<Vec<u8>> {
+        let steps = path.steps.iter().map(|step| {
+            let segment = &graph.segments[step.segment_index];
+            let s = segment.sequence.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("--node-mask cosigt needs segment sequences, segment '{}' has none", segment.name),
+                )
+            })?;
+            Ok((s.as_bytes(), step.orientation != '-'))
+        });
+        Ok(panplexity::path_sequence(steps.collect::<io::Result<Vec<_>>>()?))
+    };
+    let complexities: Vec<Option<panplexity::Complexity>> = graph
         .paths
-        .iter()
-        .map(|p| panplexity::Path {
-            name: p.name.clone(),
-            nodes: p.steps.iter().map(|s| (s.segment_index.to_string(), s.orientation != '-')).collect(),
-        })
-        .collect();
-    let gfa = panplexity::GFA { nodes, paths, edges: Vec::new() };
-    let complexities = panplexity::path_complexities(&gfa, measure, W);
-    let values: Vec<f64> = complexities.iter().flatten().flatten().copied().collect();
-    if values.is_empty() {
+        .par_iter()
+        .map(|path| Ok(panplexity::path_complexity(&path_sequence(path)?, measure, W)))
+        .collect::<io::Result<_>>()?;
+    if complexities.iter().flatten().all(|c| c.is_empty()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{region}: --node-mask cosigt: no path is longer than {W} bp, no complexity threshold"),
         ));
     }
-    let (q1, q3, _, threshold) = panplexity::calculate_iqr_threshold(&values, 1.5);
+    let (q1, q3, _, threshold) = panplexity::iqr_threshold(&complexities, 1.5);
     let mut low_complexity = vec![false; graph.segments.len()];
-    for id in panplexity::low_complexity_nodes(&gfa, &complexities, measure, W, threshold, MERGE) {
-        low_complexity[id.parse::<usize>().expect("segment index")] = true;
+    for (path, complexity) in graph.paths.iter().zip(&complexities) {
+        let Some(complexity) = complexity else { continue };
+        let (regions, _) =
+            panplexity::find_low_complexity_regions(complexity, threshold, W, measure.step(W), MERGE);
+        let lengths = path.steps.iter().map(|s| (s.end - s.start) as usize);
+        for (step, hit) in path.steps.iter().zip(panplexity::overlapping_steps(&regions, lengths)) {
+            low_complexity[step.segment_index] |= hit;
+        }
     }
 
     let mut visits = vec![0u64; graph.segments.len()];

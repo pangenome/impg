@@ -2346,7 +2346,7 @@ dependencies = [
 [[package]]
 name = "panplexity"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/panplexity?rev=51ecdb22a6600ebe5c182c87f814cd7e0539d1ab#51ecdb22a6600ebe5c182c87f814cd7e0539d1ab"
+source = "git+https://github.com/AndreaGuarracino/panplexity?rev=ed6d8c8e5487861de8fe7df02813ed104b8a747b#ed6d8c8e5487861de8fe7df02813ed104b8a747b"
 dependencies = [
  "clap",
  "env_logger",
@@ -2354,6 +2354,7 @@ dependencies = [
  "log",
  "noodles 0.101.0",
  "rayon",
+ "rustc-hash 2.1.2",
 ]
 
 [[package]]
