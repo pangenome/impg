@@ -940,14 +940,14 @@ pub(crate) fn unchop_gfa(gfa_content: &str) -> io::Result<String> {
     })
 }
 
-/// Apply gfaffix normalization then SGD sort.
+/// gfaffix, unchop, then SGD sort, as PGGB (gfaffix | odgi unchop | odgi sort -p Ygs).
 ///
 /// Shared final step for all engines. Fails with an error if gfaffix is not
 /// found or exits non-zero — callers must ensure the binary is available.
 pub fn normalize_and_sort(gfa: String, num_threads: usize) -> io::Result<String> {
     let normalized = run_gfaffix(&gfa, num_threads)?;
     let normalized = normalize_self_loop_runs(normalized)?;
-    sort_gfa(&normalized, num_threads)
+    sort_gfa(&unchop_gfa(&normalized)?, num_threads)
 }
 
 /// Collapse path-local repeat-unit self-loop runs while preserving path
