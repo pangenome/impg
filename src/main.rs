@@ -2036,13 +2036,9 @@ struct CommonOpts {
     #[clap(short, long, default_value = "1")]
     verbose: u8,
 
-    /// Sort graphs with Hogwild path SGD: faster, but layout and graph change between runs
+    /// Sort graphs with path SGD in fixed-order batches, so the GFA is
+    /// identical across runs and thread counts
     #[clap(long, action)]
-    hogwild_sort: bool,
-
-    /// No-op: the deterministic sort is the default (kept for old scripts)
-    #[clap(long, action, hide = true, conflicts_with = "hogwild_sort")]
-    #[allow(dead_code)]
     deterministic: bool,
 }
 
@@ -11205,7 +11201,7 @@ fn initialize_threads_and_log(common: &CommonOpts) {
         .stack_size(16 * 1024 * 1024)
         .build_global()
         .unwrap();
-    impg::graph::set_hogwild_sort(common.hogwild_sort);
+    impg::graph::set_deterministic_sort(common.deterministic);
 }
 
 /// Determine file format from explicit format or auto-detection
