@@ -1554,6 +1554,7 @@ dependencies = [
  "noodles 0.100.0",
  "num_cpus",
  "onecode",
+ "panplexity",
  "poasta",
  "povu-rs",
  "ragc-core",
@@ -2100,6 +2101,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noodles"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aab24c2e22c6a42936a7970c5aa9a79fe54a113627e845dc786dd1e845fc9b72"
+dependencies = [
+ "noodles-bgzf 0.43.0",
+]
+
+[[package]]
 name = "noodles-bgzf"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2128,6 +2138,17 @@ name = "noodles-bgzf"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c1c3e3f19c4afd0c540104e596a9312074de9d0c01bedd5370ffba62ba3b439"
+dependencies = [
+ "bytes",
+ "crossbeam-channel",
+ "flate2",
+]
+
+[[package]]
+name = "noodles-bgzf"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a29d42d77c0d9cac346e94e788a1f5627b5721f211edcd268b3ef93a50723208"
 dependencies = [
  "bytes",
  "crossbeam-channel",
@@ -2312,6 +2333,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bb71e1b3fa6ca1c61f383464aaf2bb0e2f8e772a1f01d486832464de363b951"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "panplexity"
+version = "0.1.0"
+source = "git+https://github.com/AndreaGuarracino/panplexity?rev=b561dcb788c941a53d91643c149cb8494f082d44#b561dcb788c941a53d91643c149cb8494f082d44"
+dependencies = [
+ "clap",
+ "env_logger",
+ "flate2",
+ "log",
+ "noodles 0.101.0",
+ "rayon",
+ "rustc-hash 2.1.2",
 ]
 
 [[package]]

@@ -2522,74 +2522,13 @@ fn r_quantile7(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-/// panplexity's percentile of values `value(u)` (increasing in u) counted in `hist`.
-fn panplexity_percentile(hist: &[u64], value: impl Fn(usize) -> f64, percentile: f64) -> f64 {
-    let n: u64 = hist.iter().sum();
-    let at = |rank: usize| {
-        let mut seen = 0u64;
-        let u = hist.iter().position(|&c| {
-            seen += c;
-            seen > rank as u64
-        });
-        value(u.expect("rank below the number of values"))
-    };
-    let index = (percentile / 100.0) * (n - 1) as f64;
-    let (lower, upper) = (index.floor() as usize, index.ceil() as usize);
-    if lower == upper {
-        return at(lower);
-    }
-    let weight = index - lower as f64;
-    at(lower) * (1.0 - weight) + at(upper) * weight
-}
-
-/// Distinct k-mers per `w`-base window (step 1), non-ACGT as A, as panplexity; k <= 16, w - k < 255.
-fn distinct_kmers_per_window(seq: &[u8], k: usize, w: usize) -> Vec<u8> {
-    let code = |b: u8| match b {
-        b'C' | b'c' => 1u32,
-        b'G' | b'g' => 2,
-        b'T' | b't' => 3,
-        _ => 0,
-    };
-    let kmask = if k == 16 { u32::MAX } else { (1u32 << (2 * k)) - 1 };
-    let mut kmer = 0u32;
-    let mut kmers = Vec::with_capacity(seq.len() - k + 1);
-    for (i, &b) in seq.iter().enumerate() {
-        kmer = ((kmer << 2) | code(b)) & kmask;
-        if i + 1 >= k {
-            kmers.push(kmer);
-        }
-    }
-    let per_window = w - k + 1;
-    let mut counts: FxHashMap<u32, u8> = FxHashMap::default();
-    let mut unique = 0u8;
-    let mut add = |counts: &mut FxHashMap<u32, u8>, km: u32, unique: &mut u8| {
-        let c = counts.entry(km).or_insert(0);
-        *unique += (*c == 0) as u8;
-        *c += 1;
-    };
-    for &km in &kmers[..per_window] {
-        add(&mut counts, km, &mut unique);
-    }
-    let mut res = Vec::with_capacity(seq.len() - w + 1);
-    res.push(unique);
-    for i in 0..kmers.len() - per_window {
-        let c = counts.get_mut(&kmers[i]).expect("outgoing k-mer was counted");
-        *c -= 1;
-        unique -= (*c == 0) as u8;
-        add(&mut counts, kmers[i + per_window], &mut unique);
-        res.push(unique);
-    }
-    res
-}
-
 /// COSIGT's mask: panplexity -k 16 -w 100 -d 100 linguistic, or mean path coverage outside Q1/Q3 -/+ 1.5 IQR.
 fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashSet<u32>> {
-    const K: usize = 16;
     const W: usize = 100;
     const MERGE: usize = 100;
+    let measure = panplexity::Measure::Linguistic { k: 16 };
     let path_sequence = |path: &GraphPath| -> io::Result<Vec<u8>> {
-        let mut seq = Vec::with_capacity(path.length as usize);
-        for step in &path.steps {
+        let steps = path.steps.iter().map(|step| {
             let segment = &graph.segments[step.segment_index];
             let s = segment.sequence.as_deref().ok_or_else(|| {
                 io::Error::new(
@@ -2597,68 +2536,30 @@ fn cosigt_node_mask(graph: &NormalizedGraph, region: &str) -> io::Result<FxHashS
                     format!("--node-mask cosigt needs segment sequences, segment '{}' has none", segment.name),
                 )
             })?;
-            if step.orientation == '-' {
-                seq.extend(s.bytes().rev().map(|b| match b {
-                    b'A' | b'a' => b'T',
-                    b'T' | b't' => b'A',
-                    b'C' | b'c' => b'G',
-                    b'G' | b'g' => b'C',
-                    _ => b,
-                }));
-            } else {
-                seq.extend_from_slice(s.as_bytes());
-            }
-        }
-        Ok(seq)
+            Ok((s.as_bytes(), step.orientation != '-'))
+        });
+        Ok(panplexity::path_sequence(steps.collect::<io::Result<Vec<_>>>()?))
     };
-    // panplexity skips paths not longer than the window
-    let distinct: Vec<Option<Vec<u8>>> = graph
+    let complexities: Vec<Option<panplexity::Complexity>> = graph
         .paths
         .par_iter()
-        .map(|path| {
-            let seq = path_sequence(path)?;
-            Ok((seq.len() > W).then(|| distinct_kmers_per_window(&seq, K, W)))
-        })
+        .map(|path| Ok(panplexity::path_complexity(&path_sequence(path)?, measure, W)))
         .collect::<io::Result<_>>()?;
-    let mult = 1.0 / (W - K + 1) as f64;
-    let complexity = |u: u8| u as f64 * mult;
-    let mut hist = vec![0u64; W - K + 2];
-    for &u in distinct.iter().flatten().flatten() {
-        hist[u as usize] += 1;
-    }
-    if hist.iter().all(|&c| c == 0) {
+    if complexities.iter().flatten().all(|c| c.is_empty()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{region}: --node-mask cosigt: no path is longer than {W} bp, no complexity threshold"),
         ));
     }
-    let (q1, q3) = (
-        panplexity_percentile(&hist, |u| complexity(u as u8), 25.0),
-        panplexity_percentile(&hist, |u| complexity(u as u8), 75.0),
-    );
-    let threshold = q1 - 1.5 * (q3 - q1);
-
+    let (q1, q3, _, threshold) = panplexity::iqr_threshold(&complexities, 1.5);
     let mut low_complexity = vec![false; graph.segments.len()];
-    for (path, distinct) in graph.paths.iter().zip(&distinct) {
-        let Some(distinct) = distinct else { continue };
-        // low windows, merged within MERGE bp
-        let mut regions: Vec<(usize, usize)> = Vec::new();
-        for (start, _) in distinct.iter().enumerate().filter(|(_, &u)| complexity(u) < threshold) {
-            match regions.last_mut() {
-                Some(last) if start <= last.1 + MERGE => last.1 = last.1.max(start + W),
-                _ => regions.push((start, start + W)),
-            }
-        }
-        // region end inclusive, as panplexity
-        let mut r = 0;
-        for step in &path.steps {
-            let (node_start, node_end) = (step.start as usize, step.end as usize);
-            while r < regions.len() && regions[r].1 < node_start {
-                r += 1;
-            }
-            if r < regions.len() && regions[r].0 < node_end {
-                low_complexity[step.segment_index] = true;
-            }
+    for (path, complexity) in graph.paths.iter().zip(&complexities) {
+        let Some(complexity) = complexity else { continue };
+        let (regions, _) =
+            panplexity::find_low_complexity_regions(complexity, threshold, W, measure.step(W), MERGE);
+        let lengths = path.steps.iter().map(|s| (s.end - s.start) as usize);
+        for (step, hit) in path.steps.iter().zip(panplexity::overlapping_steps(&regions, lengths)) {
+            low_complexity[step.segment_index] |= hit;
         }
     }
 

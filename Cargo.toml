@@ -42,6 +42,8 @@ rust-htslib = { version = "1.0.0", default-features = false, features = ["libdef
 serde_json = "1.0"
 aho-corasick = "1.1"
 sha2 = "0.10"
+# COSIGT node mask (genotype cos)
+panplexity = { git = "https://github.com/AndreaGuarracino/panplexity", rev = "b561dcb788c941a53d91643c149cb8494f082d44" }
 
 # Dependencies for AGC format (for sequences) support
 ragc-core = { git = "https://github.com/AndreaGuarracino/ragc", rev = "35284864e425678613f815c8a2edda9f5f06406b" }
