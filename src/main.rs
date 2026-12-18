@@ -4705,8 +4705,8 @@ enum GenotypeCommand {
         #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
         graph_contribution_model: genotype::GraphContributionModel,
 
-        /// Graph nodes left out of the cosine (graph backend): repeat = nodes some path visits more than once
-        #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Repeat)]
+        /// Graph nodes left out of the cosine (graph backend)
+        #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Cosigt)]
         node_mask: genotype::GraphNodeMask,
 
         /// Candidate extraction mode
@@ -4721,9 +4721,9 @@ enum GenotypeCommand {
         #[clap(long, value_parser, default_value_t = 20)]
         top_n: usize,
 
-        /// Keep only the best N single-haplotype candidates before combination search (0 = keep all)
-        #[clap(long, value_parser, default_value_t = 200)]
-        candidate_top_k: usize,
+        /// Keep only the best N single-haplotype candidates (0 = all) [default: 0 with a graph, 200 with syng]
+        #[clap(long, value_parser)]
+        candidate_top_k: Option<usize>,
 
         /// Maximum haplotype combinations to score
         #[clap(long, value_parser, default_value_t = 1_000_000)]
@@ -5401,11 +5401,11 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, value_parser)]
         gaf: String,
 
-        /// Output format: proj (projection bundle) or pack-tsv
+        /// Output format: proj (projection bundle), pack-tsv, gafpack or gafpack-column (as gafpack -c)
         #[clap(short = 'o', long, value_parser, default_value = "proj")]
         output_format: String,
 
-        /// Output projection directory or typed pack TSV path
+        /// Output projection directory or file (`-` = stdout for gafpack formats)
         #[clap(short = 'O', long, value_parser)]
         output: String,
 
@@ -5425,6 +5425,10 @@ start and rank, and does not depend on the number of threads.")]
         /// name, start and end (gafpack --weight-queries); genotyping then uses them. Needs --graph-contribution-model length-normalized
         #[clap(long = "weight-queries", action)]
         weight_queries: bool,
+
+        /// gafpack outputs: divide each node's bases by its length (gafpack --len-scale)
+        #[clap(long = "len-scale", action)]
+        len_scale: bool,
 
         // --- General ---
         #[clap(flatten)]
@@ -8706,7 +8710,7 @@ fn run() -> io::Result<()> {
                         emit_report_path: emit_report.as_deref(),
                         ploidy,
                         top_n,
-                        candidate_top_k,
+                        candidate_top_k: candidate_top_k.unwrap_or(0),
                         max_combinations,
                     })
                 } else {
@@ -8776,7 +8780,7 @@ fn run() -> io::Result<()> {
                         candidate_mode,
                         ploidy,
                         top_n,
-                        candidate_top_k,
+                        candidate_top_k: candidate_top_k.unwrap_or(200),
                         max_combinations,
                         syng_padding,
                         syng_extension,
@@ -8834,6 +8838,7 @@ fn run() -> io::Result<()> {
             graph_feature_id_mode,
             graph_contribution_model,
             weight_queries,
+            len_scale,
             common,
         } => {
             initialize_threads_and_log(&common);
@@ -8858,6 +8863,7 @@ fn run() -> io::Result<()> {
                     contribution_model: graph_contribution_model,
                     read_contributions_path: read_contributions.as_deref().map(Path::new),
                     weight_queries,
+                    len_scale,
                 },
             )?;
             info!(
