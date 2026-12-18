@@ -5420,6 +5420,39 @@ start and rank, and does not depend on the number of threads.")]
 
     /// (experimental) Project graph alignments into typed GFA genotype evidence
     #[command(alias = "projection")]
+    /// Recruit reads of each region as COSIGT: aligned to it, or unmapped with a k-mer of its sequences absent from the reference
+    Recruit {
+        /// Read alignments (BAM or CRAM, indexed)
+        #[clap(short = 'a', long, value_parser)]
+        alignment: String,
+
+        /// Reference FASTA of the alignments (also the source of k-mers to exclude)
+        #[clap(short = 'r', long, value_parser)]
+        reference: String,
+
+        /// BED of the regions: chrom, start, end, region name
+        #[clap(short = 'b', long, value_parser)]
+        regions: String,
+
+        /// TSV: region name, FASTA of the region's sequences
+        #[clap(short = 's', long, value_parser)]
+        sequences: String,
+
+        /// Output directory: NAME.mapped.fa.gz and NAME.unmapped.fa.gz per region
+        #[clap(short = 'O', long, value_parser)]
+        out_dir: String,
+
+        /// k-mer length
+        #[clap(short = 'k', long, default_value_t = 31)]
+        kmer: usize,
+
+        /// Region k-mers an unmapped read (or pair) needs to be kept
+        #[clap(short = 'n', long, default_value_t = 1)]
+        min_matches: usize,
+
+        #[clap(flatten)]
+        common: CommonOpts,
+    },
     Project {
         /// GFA graph whose S-line segment names appear in the GAF path walks
         #[clap(long = "gfa", alias = "graph", value_parser)]
@@ -8910,6 +8943,28 @@ fn run() -> io::Result<()> {
                 }
             }
         },
+        Args::Recruit {
+            alignment,
+            reference,
+            regions,
+            sequences,
+            out_dir,
+            kmer,
+            min_matches,
+            common,
+        } => {
+            initialize_threads_and_log(&common);
+            impg::commands::recruit::recruit(&impg::commands::recruit::RecruitConfig {
+                alignment: Path::new(&alignment),
+                reference: Path::new(&reference),
+                regions: Path::new(&regions),
+                sequences: Path::new(&sequences),
+                out_dir: Path::new(&out_dir),
+                kmer,
+                min_matches,
+                threads: common.threads.get(),
+            })?;
+        }
         Args::Project {
             gfa,
             gaf,

@@ -7,6 +7,7 @@ pub mod infer;
 pub mod junction_query;
 pub mod lace;
 pub mod partition;
+pub mod recruit;
 pub mod refine;
 pub mod render;
 pub mod similarity;
