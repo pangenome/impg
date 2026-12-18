@@ -709,7 +709,7 @@ pub fn partition_alignments(
             let (output_path, output_text) = if output_format == "vcf" {
                 (
                     create_output_path(output_folder, "partitions.vcf")?,
-                    crate::gfa_to_vcf_string(&final_gfa, &[])?,
+                    crate::gfa_to_vcf_string(&final_gfa, &[], false)?,
                 )
             } else {
                 (
@@ -1599,7 +1599,7 @@ fn write_partition_vcf(
         scoring_params,
         engine_config,
     )?;
-    let vcf_output = crate::gfa_to_vcf_string(&gfa_output, &[])?;
+    let vcf_output = crate::gfa_to_vcf_string(&gfa_output, &[], false)?;
 
     let filename = format!("partition{partition_num}.vcf");
     let full_path = create_output_path(output_folder, &filename)?;
