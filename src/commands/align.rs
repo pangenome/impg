@@ -21,12 +21,12 @@ use sweepga::library_api::SweepgaAlignConfig;
 /// settings, so `align`, `graph`, `query`/`partition -o gfa` and the library
 /// defaults ([`AlnOpts::default`]) cannot disagree.
 #[derive(clap::Parser, Debug, Clone)]
-// impg's --num-mappings default depends on the aligner (sweepga's own default is 1:many),
+// impg's --num-mappings default is 1:1 (sweepga's own default is 1:many),
 // FastGA uses haplotype seeds, and wfmash runs at -p90
 #[command(mut_arg("num_mappings", |a| a.default_value("auto").help(
     "n:m-best mappings kept in query:target dimensions. 1:1 (orthogonal), use ∞/many for \
-     unbounded. Default auto: 1:1 with FastGA (haplotype seeds also align repeat copies \
-     across chromosomes), many:many with wfmash or given alignments (graph -a). A bounded n:m also sets wfmash -n to the \
+     unbounded. Default auto: 1:1 with FastGA and wfmash (FastGA haplotype seeds also align \
+     repeat copies across chromosomes), many:many with given alignments (graph -a). A bounded n:m also sets wfmash -n to the \
      larger side; else wfmash keeps its default -n 1"
 )))]
 #[command(mut_arg("fastga_haplotype_seeds", |a| a.help(
@@ -102,8 +102,7 @@ impl AlnOpts {
             min_aln_length: sw.block_length.unwrap_or(0),
             no_filter: sw.no_filter,
             num_mappings: match sw.num_mappings.as_str() {
-                "auto" if fastga => "1:1".into(),
-                "auto" => "many:many".into(),
+                "auto" => "1:1".into(),
                 n => n.into(),
             },
             scaffold_jump: sw.scaffold_jump,
