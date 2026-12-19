@@ -6261,6 +6261,10 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long)]
         n_gaps_as_missing: bool,
 
+        /// Replace a site with an allele longer than this (bp) by its nested sites (0: keep all)
+        #[clap(long, value_parser, default_value_t = impg::DEFAULT_MAX_ALLELE_LENGTH)]
+        max_allele_length: usize,
+
         #[clap(flatten)]
         common: CommonOpts,
     },
@@ -9902,12 +9906,18 @@ fn run() -> io::Result<()> {
             output,
             reference_names,
             n_gaps_as_missing,
+            max_allele_length,
             common,
         } => {
             initialize_threads_and_log(&common);
             let gfa_text = read_text_from_path_or_stdin(&gfa)?;
 
-            let vcf = impg::gfa_to_vcf_string(&gfa_text, &reference_names, n_gaps_as_missing)?;
+            let vcf = impg::gfa_to_vcf_string(
+                &gfa_text,
+                &reference_names,
+                n_gaps_as_missing,
+                max_allele_length,
+            )?;
             write_text_to_path_or_stdout(&output, &vcf, true)?;
         }
         Args::GraphReport {
@@ -11422,7 +11432,12 @@ fn write_graph_output(
     reference_names: &[String],
 ) -> io::Result<()> {
     if output_format == "vcf" {
-        let vcf_output = impg::gfa_to_vcf_string(gfa_output, reference_names, false)?;
+        let vcf_output = impg::gfa_to_vcf_string(
+            gfa_output,
+            reference_names,
+            false,
+            impg::DEFAULT_MAX_ALLELE_LENGTH,
+        )?;
         out.write_all(vcf_output.as_bytes())
     } else {
         out.write_all(gfa_output.as_bytes())
@@ -16547,7 +16562,7 @@ mod tests {
     }
 
     #[test]
-    fn test_povu_gfa_to_vcf_string_simple_substitution() {
+    fn test_povu_gfa_to_vcf_string_substitution_and_long_site() {
         let gfa = concat!(
             "H\tVN:Z:1.0\n",
             "S\t0\tA\n",
@@ -16562,9 +16577,29 @@ mod tests {
             "P\talt\t0+,2+,3+\t*\n",
         );
         let refs = vec!["ref".to_string()];
-        let vcf = impg::gfa_to_vcf_string(gfa, &refs, false).unwrap();
+        let vcf = impg::gfa_to_vcf_string(gfa, &refs, false, 0).unwrap();
         assert!(vcf.contains("#CHROM\tPOS\tID\tREF\tALT"));
         assert!(vcf.contains("ref\t2\t>0>3\tC\tG"));
+
+        // Site >0>4 (REF CGT) encloses the SNV site >1>3; a 2 bp limit keeps only the SNV, now at level 0
+        let nested = concat!(
+            "S\t0\tA\nS\t1\tC\nS\t2\tG\nS\t3\tT\nS\t4\tA\nS\t5\tTTTT\nS\t6\tC\n",
+            "L\t0\t+\t1\t+\t0M\nL\t1\t+\t2\t+\t0M\nL\t2\t+\t3\t+\t0M\nL\t3\t+\t4\t+\t0M\n",
+            "L\t0\t+\t5\t+\t0M\nL\t5\t+\t4\t+\t0M\nL\t1\t+\t6\t+\t0M\nL\t6\t+\t3\t+\t0M\n",
+            "P\tref\t0+,1+,2+,3+,4+\t*\nP\talt1\t0+,5+,4+\t*\nP\talt2\t0+,1+,6+,3+,4+\t*\n",
+        );
+        let records = |max| {
+            let vcf = impg::gfa_to_vcf_string(nested, &refs, false, max).unwrap();
+            vcf.lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| l.split('\t').take(8).collect::<Vec<_>>().join("\t"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(records(0).len(), 2);
+        let popped = records(2);
+        assert_eq!(popped.len(), 1);
+        assert!(popped[0].starts_with("ref\t3\t>1>3\tG\tC\t"), "{popped:?}");
+        assert!(popped[0].contains("LV=0") && !popped[0].contains("PS="), "{popped:?}");
     }
 
     #[test]

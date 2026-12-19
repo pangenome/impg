@@ -1057,11 +1057,13 @@ pub fn apply_graph_transforms(mut gfa: String, engine_opts: &EngineOpts) -> std:
 /// `reference_names` are matched against full path names, sample names, or path
 /// prefixes by POVU; callers should pass the queried range name and the bare
 /// target sequence name when both are known. With `n_gaps_as_missing`, all-N
-/// path stretches give missing genotypes instead of sites.
+/// path stretches give missing genotypes instead of sites. A site with an allele
+/// longer than `max_allele_length` bp (0: no limit) is replaced by its nested sites.
 pub fn gfa_to_vcf_string(
     gfa: &str,
     reference_names: &[String],
     n_gaps_as_missing: bool,
+    max_allele_length: usize,
 ) -> std::io::Result<String> {
     if !gfa
         .lines()
@@ -1076,10 +1078,64 @@ pub fn gfa_to_vcf_string(
     let graph = povu::NativeGfa::parse(gfa)
         .map_err(povu_to_io_error)?
         .with_n_gaps_as_missing(n_gaps_as_missing);
-    let document = graph
+    let mut document = graph
         .to_vcf_document(reference_names)
         .map_err(povu_to_io_error)?;
+    if max_allele_length > 0 {
+        let popped = pop_long_sites(&mut document.calls, max_allele_length);
+        log::info!(
+            "gfa2vcf: replaced {} site(s) with an allele > {} bp by their nested sites, {} record(s) left",
+            popped,
+            max_allele_length,
+            document.calls.len()
+        );
+    }
     document.to_vcf_string().map_err(povu_to_io_error)
+}
+
+/// Default of `gfa2vcf --max-allele-length`.
+pub const DEFAULT_MAX_ALLELE_LENGTH: usize = 10_000;
+
+/// Removes sites that have nested sites and an allele > `max_len` bp (as vcfbub -a);
+/// each nested site moves up one level per removed ancestor. Returns the removed count.
+fn pop_long_sites(calls: &mut Vec<povu::VariantCall>, max_len: usize) -> usize {
+    use povu::VariantSource::Flubble;
+    let parents: std::collections::HashSet<String> = calls
+        .iter()
+        .filter_map(|c| match &c.source {
+            Flubble { parent_id, .. } => parent_id.clone(),
+            _ => None,
+        })
+        .collect();
+    let popped: std::collections::HashMap<String, Option<String>> = calls
+        .iter()
+        .filter_map(|c| match &c.source {
+            Flubble {
+                site_id, parent_id, ..
+            } if parents.contains(site_id)
+                && (c.ref_allele.len() > max_len
+                    || c.alternates
+                        .iter()
+                        .any(|a| a.construction.alternate_allele().len() > max_len)) =>
+            {
+                Some((site_id.clone(), parent_id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    calls.retain(|c| !matches!(&c.source, Flubble { site_id, .. } if popped.contains_key(site_id)));
+    for c in calls.iter_mut() {
+        if let Flubble {
+            parent_id, level, ..
+        } = &mut c.source
+        {
+            while let Some(grandparent) = parent_id.as_ref().and_then(|p| popped.get(p)) {
+                *parent_id = grandparent.clone();
+                *level -= 1;
+            }
+        }
+    }
+    popped.len()
 }
 
 fn povu_to_io_error(err: povu::Error) -> std::io::Error {
