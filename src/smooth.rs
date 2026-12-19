@@ -109,6 +109,8 @@ struct SeqEntry {
     path_name: String,
     left_pad: usize,
     right_pad: usize,
+    /// Fed to POA reverse-complemented, its P-line flipped back.
+    reverse: bool,
 }
 
 #[derive(Clone)]
@@ -1721,6 +1723,48 @@ fn break_blocks(blocks: &mut Vec<Block>, graph: &SmoothGraph, max_poa_length: us
     *blocks = new_blocks;
 }
 
+/// True when most bp of the range step nodes in reverse (POA it in node orientation, as smoothxg).
+fn range_is_reverse(graph: &SmoothGraph, range: &PathRange) -> bool {
+    let (mut fwd, mut rev) = (0usize, 0usize);
+    for &(node_idx, is_reverse) in
+        &graph.paths[range.path_idx].steps[range.begin_step..range.end_step]
+    {
+        let len = graph.nodes[node_idx].len();
+        if is_reverse {
+            rev += len
+        } else {
+            fwd += len
+        }
+    }
+    rev > fwd
+}
+
+/// Reverse the step order and flip each step of the named P-lines.
+fn flip_reverse_paths<'a>(gfa: &str, names: impl Iterator<Item = &'a str>) -> String {
+    let names: FxHashSet<&str> = names.collect();
+    if names.is_empty() {
+        return gfa.to_string();
+    }
+    let mut out = String::with_capacity(gfa.len());
+    for line in gfa.lines() {
+        let mut f: Vec<String> = line.split('\t').map(str::to_string).collect();
+        if f.len() >= 3 && f[0] == "P" && names.contains(f[1].as_str()) {
+            f[2] = f[2]
+                .split(',')
+                .rev()
+                .map(|s| {
+                    let (id, o) = s.split_at(s.len() - 1);
+                    format!("{id}{}", if o == "+" { "-" } else { "+" })
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        out.push_str(&f.join("\t"));
+        out.push('\n');
+    }
+    out
+}
+
 /// Extract the nucleotide sequence for a path range.
 fn extract_path_range_sequence(graph: &SmoothGraph, range: &PathRange) -> Vec<u8> {
     let path = &graph.paths[range.path_idx];
@@ -2107,13 +2151,25 @@ fn poasta_block(
 
     let mut headers = Vec::with_capacity(block.path_ranges.len());
     let mut sequences = Vec::with_capacity(block.path_ranges.len());
+    let mut reverse = Vec::new();
     for range in &block.path_ranges {
         let path = &graph.paths[range.path_idx];
         headers.push(block_path_name(path, &path_positions[range.path_idx], range));
-        sequences.push(extract_path_range_sequence(graph, range));
+        let seq = extract_path_range_sequence(graph, range);
+        if range_is_reverse(graph, range) {
+            reverse.push(headers.len() - 1);
+            sequences.push(reverse_complement(&seq));
+        } else {
+            sequences.push(seq);
+        }
     }
 
-    crate::resolution::poasta_sequences_to_gfa(&headers, &sequences, config.scoring_params)
+    let gfa =
+        crate::resolution::poasta_sequences_to_gfa(&headers, &sequences, config.scoring_params)?;
+    Ok(flip_reverse_paths(
+        &gfa,
+        reverse.iter().map(|&i| headers[i].as_str()),
+    ))
 }
 
 fn smooth_entries_without_padding(
@@ -2140,7 +2196,13 @@ fn smooth_entries_without_padding(
         .map(|entry| entry.path_name.clone())
         .collect();
     let gfa = spoa_graph.generate_gfa(&headers, false);
-    unchop_gfa(&gfa)
+    unchop_gfa(&flip_reverse_paths(
+        &gfa,
+        entries
+            .iter()
+            .filter(|e| e.reverse)
+            .map(|e| e.path_name.as_str()),
+    ))
 }
 
 /// Smooth a single block: extract sequences → SPOA → GFA.
@@ -2184,14 +2246,21 @@ fn smooth_block(
         let right_pad_seq =
             extract_right_pad_sequence(graph, &path.steps, range.end_step, poa_padding);
 
-        let actual_left_pad = left_pad_seq.len();
-        let actual_right_pad = right_pad_seq.len();
+        let mut actual_left_pad = left_pad_seq.len();
+        let mut actual_right_pad = right_pad_seq.len();
 
         // Combine: left_pad + core + right_pad
         let mut full_seq = Vec::with_capacity(actual_left_pad + core_seq.len() + actual_right_pad);
         full_seq.extend_from_slice(&left_pad_seq);
         full_seq.extend_from_slice(&core_seq);
         full_seq.extend_from_slice(&right_pad_seq);
+        let mut core_seq = core_seq;
+        let reverse = range_is_reverse(graph, range);
+        if reverse {
+            full_seq = reverse_complement(&full_seq);
+            core_seq = reverse_complement(&core_seq);
+            std::mem::swap(&mut actual_left_pad, &mut actual_right_pad);
+        }
 
         let path_name = block_path_name(path, &path_positions[range.path_idx], range);
 
@@ -2201,6 +2270,7 @@ fn smooth_block(
             path_name,
             left_pad: actual_left_pad,
             right_pad: actual_right_pad,
+            reverse,
         });
     }
 
@@ -2305,7 +2375,13 @@ fn smooth_block(
         .map(|e| e.path_name.clone())
         .collect();
     let gfa = graph2.generate_gfa(&headers, false);
-    unchop_gfa(&gfa)
+    unchop_gfa(&flip_reverse_paths(
+        &gfa,
+        entries
+            .iter()
+            .filter(|e| e.reverse)
+            .map(|e| e.path_name.as_str()),
+    ))
 }
 
 /// Find the MSA column range corresponding to the core (non-padding) region.
@@ -2996,6 +3072,47 @@ P\tt:0-34\t1+,2-,3+,4+\t*
             v
         };
         assert_eq!(named(&smooth_gfa(gfa, &config).unwrap()), named(gfa));
+    }
+
+    #[test]
+    fn test_smooth_gfa_keeps_inverted_path_reverse() {
+        let gfa = "\
+H\tVN:Z:1.0
+S\t1\tATGCA
+S\t2\tTTTCCGG
+S\t3\tGTCAGTCAGTCA
+S\t4\tTTAACCTTGG
+L\t1\t+\t2\t+\t0M
+L\t2\t+\t3\t+\t0M
+L\t3\t+\t4\t+\t0M
+P\tp1:0-34\t1+,2+,3+,4+\t*
+P\tp2:0-34\t1+,2+,3+,4+\t*
+P\tp3:0-34\t4-,3-,2-,1-\t*
+";
+        let config = SmoothConfig {
+            target_poa_lengths: vec![40],
+            max_node_length: 10,
+            pre_sorted: true,
+            num_threads: 1,
+            ..SmoothConfig::new(3)
+        };
+        let smoothed = smooth_gfa(gfa, &config).unwrap();
+        assert_eq!(keyed_path_sequences(&smoothed), keyed_path_sequences(gfa));
+        // p3 steps p1's nodes, each in the opposite orientation
+        let graph = parse_gfa(&smoothed);
+        let steps = |name: &str| {
+            &graph
+                .paths
+                .iter()
+                .find(|p| p.name.starts_with(name))
+                .unwrap()
+                .steps
+        };
+        let p1: FxHashMap<usize, bool> = steps("p1").iter().copied().collect();
+        assert!(
+            steps("p3").iter().all(|(n, r)| p1.get(n) == Some(&!r)),
+            "{smoothed}"
+        );
     }
 
     fn keyed_path_sequences(gfa: &str) -> FxHashMap<String, String> {
