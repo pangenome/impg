@@ -712,6 +712,7 @@ fn emit_syng_map<W: Write>(
     min_anchors: usize,
     chain_budget: u64,
     max_hits: usize,
+    seed_filter: impg::syng::SyngSeedFilter,
 ) -> io::Result<()> {
     let syncmer_len = (syng_index.params.k + syng_index.params.w) as u64;
     match output_format {
@@ -737,8 +738,13 @@ fn emit_syng_map<W: Write>(
         }
         "paf" => {
             for (query_name, query_seq) in queries {
-                let mut hits =
-                    syng_index.map_sequence(&query_name, &query_seq, min_anchors, chain_budget)?;
+                let mut hits = syng_index.map_sequence(
+                    &query_name,
+                    &query_seq,
+                    min_anchors,
+                    chain_budget,
+                    seed_filter,
+                )?;
                 if max_hits > 0 && hits.len() > max_hits {
                     hits.truncate(max_hits);
                 }
@@ -4430,22 +4436,32 @@ struct SyngQueryOpts {
     syng_seed_walk_anchors: usize,
 }
 
+/// Seed filter from the `--syng-seed-*` options of `impg query` and `impg map`.
+fn syng_seed_filter(
+    drop_top_fraction: f64,
+    max_occurrences: u32,
+    walk_anchors: usize,
+) -> io::Result<impg::syng::SyngSeedFilter> {
+    if !drop_top_fraction.is_finite() || !(0.0..1.0).contains(&drop_top_fraction) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--syng-seed-drop-top-fraction must be finite and in [0, 1)",
+        ));
+    }
+    Ok(impg::syng::SyngSeedFilter {
+        max_occurrences: (max_occurrences > 0).then_some(max_occurrences),
+        drop_top_fraction,
+        walk_anchors: walk_anchors.max(1),
+    })
+}
+
 impl SyngQueryOpts {
     fn seed_filter(&self) -> io::Result<impg::syng::SyngSeedFilter> {
-        if !self.syng_seed_drop_top_fraction.is_finite()
-            || !(0.0..1.0).contains(&self.syng_seed_drop_top_fraction)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--syng-seed-drop-top-fraction must be finite and in [0, 1)",
-            ));
-        }
-        Ok(impg::syng::SyngSeedFilter {
-            max_occurrences: (self.syng_seed_max_occurrences > 0)
-                .then_some(self.syng_seed_max_occurrences),
-            drop_top_fraction: self.syng_seed_drop_top_fraction,
-            walk_anchors: self.syng_seed_walk_anchors.max(1),
-        })
+        syng_seed_filter(
+            self.syng_seed_drop_top_fraction,
+            self.syng_seed_max_occurrences,
+            self.syng_seed_walk_anchors,
+        )
     }
 
     /// The SYNG index at `prefix` queried with the one-hop query of `impg
@@ -6438,6 +6454,14 @@ start and rank, and does not depend on the number of threads.")]
         /// Maximum PAF hits to emit per query (0 = no limit)
         #[clap(long, value_parser, default_value_t = 0)]
         max_hits: usize,
+
+        /// PAF only: drop this fraction of the query syncmer seed nodes with the highest GBWT occurrence counts (0 = off)
+        #[clap(long, value_parser, default_value_t = 0.0)]
+        syng_seed_drop_top_fraction: f64,
+
+        /// PAF only: drop syncmer seed nodes occurring more than this many times across both GBWT orientations (0 = no cap)
+        #[clap(long, value_parser, default_value_t = 0)]
+        syng_seed_max_occurrences: u32,
 
         /// Zstd compression level for binary pack output (1..=22; 19 is compact but slower)
         #[clap(long, value_parser, default_value_t = 12)]
@@ -10068,11 +10092,15 @@ fn run() -> io::Result<()> {
             min_anchors,
             chain_budget,
             max_hits,
+            syng_seed_drop_top_fraction,
+            syng_seed_max_occurrences,
             pack_compression_level,
             pack_block_size,
             common,
         } => {
             initialize_threads_and_log(&common);
+            let seed_filter =
+                syng_seed_filter(syng_seed_drop_top_fraction, syng_seed_max_occurrences, 1)?;
 
             let syng_prefix = detect_syng_prefix(&index).unwrap_or(index);
             if !matches!(output_format.as_str(), "gaf" | "paf" | "proj")
@@ -10198,6 +10226,7 @@ fn run() -> io::Result<()> {
                             min_anchors,
                             chain_budget,
                             max_hits,
+                            seed_filter,
                         )?;
                     }
                     _ => unreachable!(),
@@ -10265,6 +10294,7 @@ fn run() -> io::Result<()> {
                             min_anchors,
                             chain_budget,
                             max_hits,
+                            seed_filter,
                         )?;
                     }
                     _ => unreachable!(),

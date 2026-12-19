@@ -4835,6 +4835,7 @@ impl SyngIndex {
         query_seq: &[u8],
         min_anchors: usize,
         chain_budget: u64,
+        seed_filter: SyngSeedFilter,
     ) -> io::Result<Vec<SyngMapHit>> {
         unsafe { syng_ffi::impg_syng_suppress_debug() };
 
@@ -4854,7 +4855,12 @@ impl SyngIndex {
         }
 
         let raw_hits = self
-            .query_region_from_node_positions(query_node_positions, 0, None)?
+            .query_region_from_node_positions_seed_filtered(
+                query_node_positions,
+                0,
+                None,
+                seed_filter,
+            )?
             .into_iter()
             .filter(|hit| hit.anchors.len() >= min_anchors)
             .collect();
@@ -7043,7 +7049,7 @@ mod tests {
 
         let query = &shared[100..800];
         let hits = index
-            .map_sequence("read1", query, 2, 10_000)
+            .map_sequence("read1", query, 2, 10_000, SyngSeedFilter::default())
             .expect("sampled-position PAF mapping should succeed");
         assert!(
             hits.iter().any(|h| h.target_name == "sampleA#0#chr1"),
@@ -7075,7 +7081,7 @@ mod tests {
         assert!(loaded.has_sampled_path_steps());
         assert!(loaded.has_sampled_checkpoints());
         let loaded_hits = loaded
-            .map_sequence("read1", query, 2, 10_000)
+            .map_sequence("read1", query, 2, 10_000, SyngSeedFilter::default())
             .expect("loaded sampled-position PAF mapping should succeed");
         assert!(
             loaded_hits
@@ -7091,6 +7097,15 @@ mod tests {
             "loaded sampled mapping should include sampleB, got: {:?}",
             loaded_hits
         );
+        // Shared syncmers occur twice, so a cap of 1 drops every seed
+        let capped = SyngSeedFilter {
+            max_occurrences: Some(1),
+            ..SyngSeedFilter::default()
+        };
+        assert!(loaded
+            .map_sequence("read1", query, 2, 10_000, capped)
+            .unwrap()
+            .is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }
