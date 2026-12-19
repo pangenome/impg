@@ -16599,7 +16599,10 @@ mod tests {
         let popped = records(2);
         assert_eq!(popped.len(), 1);
         assert!(popped[0].starts_with("ref\t3\t>1>3\tG\tC\t"), "{popped:?}");
-        assert!(popped[0].contains("LV=0") && !popped[0].contains("PS="), "{popped:?}");
+        assert!(
+            popped[0].contains("LV=0") && !popped[0].contains("PS="),
+            "{popped:?}"
+        );
     }
 
     #[test]
