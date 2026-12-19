@@ -1,7 +1,7 @@
 //! `impg align` and `impg graph` resolve their alignment settings in one
 //! place (`AlnOpts::sweepga_config`), so with default settings they keep the
 //! same alignments, for FastGA and wfmash, from one FASTA or several. With
-//! the default `--num-mappings many:many`, both run wfmash with its default -n.
+//! the default `--num-mappings 1:1`, both run wfmash with -n 1.
 //!
 //! Input: the first 100 kb of each yeast chrV sequence in
 //! tests/test_data/yeast.chrV.fa.gz, in one file or one file per sequence.
