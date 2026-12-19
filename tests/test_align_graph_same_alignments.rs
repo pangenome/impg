@@ -99,8 +99,8 @@ fn check(aligner: &str, split: bool) {
     assert!(!align.is_empty(), "{aligner}: no alignments");
     for log in [&align_log, &graph_log] {
         assert!(
-            aligner != "wfmash" || log.contains("wfmash -n None"),
-            "wfmash must run with its default -n:\n{log}"
+            aligner != "wfmash" || log.contains("wfmash -n Some(1)"),
+            "wfmash must run with -n 1:\n{log}"
         );
     }
     assert!(
