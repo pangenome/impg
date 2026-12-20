@@ -251,6 +251,7 @@ pub struct SyngCosigtConfig<'a> {
     pub min_span_fraction: f64,
     pub min_anchor_ratio: f64,
     pub keep_shared_nodes: bool,
+    pub node_weight: GraphNodeWeight,
 }
 
 pub struct SyngCosigtQuery<'a> {
@@ -1295,7 +1296,7 @@ pub fn run_syng_cosigt<W: Write>(out: &mut W, config: &SyngCosigtConfig<'_>) -> 
         min_anchor_ratio: config.min_anchor_ratio,
         max_copy_gap: 0,
         keep_shared_nodes: config.keep_shared_nodes,
-        node_weight: GraphNodeWeight::None,
+        node_weight: config.node_weight,
     };
     let result = compute_syng_cosigt(&syng_index, &coverage, &query)?;
     if result.results.is_empty() {
