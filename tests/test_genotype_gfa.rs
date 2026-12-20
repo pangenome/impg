@@ -154,6 +154,8 @@ P\tlong\t1+,3+,4+\t*
             "3",
             "--node-mask",
             "none",
+            "--node-weight",
+            "none",
             "--debug-report",
             report.to_str().unwrap(),
         ])

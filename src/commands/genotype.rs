@@ -349,6 +349,15 @@ impl GraphNodeMask {
     }
 }
 
+/// Weight of each graph node in the cosine, from how many candidate paths carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GraphNodeWeight {
+    /// Every node weight 1, as COSIGT.
+    None,
+    /// Rarity w = ln(H/n), H candidate paths, n carrying the node; values times sqrt(w), so the node counts w (SIFT).
+    SqrtIdf,
+}
+
 pub enum GraphSource<'a> {
     Gfa {
         path: &'a str,
@@ -373,6 +382,7 @@ pub struct GraphCosigtConfig<'a> {
     pub feature_id_mode: GraphFeatureIdMode,
     pub contribution_model: GraphContributionModel,
     pub node_mask: GraphNodeMask,
+    pub node_weight: GraphNodeWeight,
     pub emit_report_path: Option<&'a str>,
     pub ploidy: usize,
     pub top_n: usize,
@@ -2418,6 +2428,7 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
     }
     // As COSIGT: norm over every unmasked node, zero coverage scored, ties by name
     let norm_features: Vec<u32> = graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect();
+    let rank_weights = idf_weight_vectors(&mut candidates, &sample_weights, config.node_weight, &region_name);
     info!(
         "{region_name}: ranking {} candidate paths (--candidate-top-k {}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
         candidates.len(),
@@ -2426,7 +2437,7 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
     );
     let (mut results, selected_features) = rank_graph_cosigt(
         &mut candidates,
-        &sample_weights,
+        rank_weights.as_ref().unwrap_or(&sample_weights),
         config.ploidy,
         usize::MAX,
         config.candidate_top_k,
@@ -2455,6 +2466,37 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         pack_syncmer_anchors: coverage.syncmer_anchors,
         results,
     })
+}
+
+/// Scales candidate and sample values by the node weight; None with `GraphNodeWeight::None`. Nodes on all or no paths get 0.
+fn idf_weight_vectors(
+    candidates: &mut [GraphHaplotypeCandidate],
+    sample_weights: &FxHashMap<u32, f64>,
+    mode: GraphNodeWeight,
+    region: &str,
+) -> Option<FxHashMap<u32, f64>> {
+    if mode == GraphNodeWeight::None {
+        return None;
+    }
+    let mut paths_with: FxHashMap<u32, usize> = FxHashMap::default();
+    for c in candidates.iter() {
+        for &(node, _) in &c.scoring_features {
+            *paths_with.entry(node).or_insert(0) += 1;
+        }
+    }
+    let h = candidates.len() as f64;
+    let w: FxHashMap<u32, f64> = paths_with
+        .iter()
+        .map(|(&node, &n)| (node, (h / n as f64).ln().sqrt()))
+        .collect();
+    let zero = w.values().filter(|&&x| x == 0.0).count();
+    info!("{region}: node weight {mode:?} over {} candidate paths, {} nodes, {zero} on every path (weight 0)", candidates.len(), w.len());
+    for c in candidates.iter_mut() {
+        for (node, v) in c.scoring_features.iter_mut() {
+            *v *= w[node];
+        }
+    }
+    Some(sample_weights.iter().map(|(n, &v)| (*n, v * w.get(n).copied().unwrap_or(0.0))).collect())
 }
 
 /// Removes from the candidates' scoring features the nodes that some candidate path visits more than once. Reads from
@@ -3221,6 +3263,28 @@ mod tests {
         assert!(uses_two_copies_of_one_path(&candidates, &[0, 1]));
     }
 
+    #[test]
+    fn sqrt_idf_weights_nodes_by_rarity() {
+        let cand = |name: &str, nodes: &[u32]| GraphHaplotypeCandidate {
+            path_name: name.to_string(),
+            start: 0,
+            end: 1,
+            strand: '+',
+            anchors: 0,
+            query_span_fraction: 1.0,
+            features: Vec::new(),
+            scoring_features: nodes.iter().map(|&n| (n, 1.0)).collect(),
+            single_similarity: 0.0,
+        };
+        // node 1 on all 4 paths (w = 0), node 2 on one (w = ln 4), node 3 on none
+        let mut cands = [cand("a", &[1, 2]), cand("b", &[1]), cand("c", &[1]), cand("d", &[1])];
+        let sample: FxHashMap<u32, f64> = [(1, 2.0), (2, 2.0), (3, 2.0)].into_iter().collect();
+        let w = idf_weight_vectors(&mut cands, &sample, GraphNodeWeight::SqrtIdf, "t").unwrap();
+        let w2 = 4f64.ln().sqrt();
+        assert_eq!(cands[0].scoring_features, [(1, 0.0), (2, w2)]);
+        assert_eq!((w[&1], w[&2], w[&3]), (0.0, 2.0 * w2, 0.0));
+    }
+
     const TWO_HAP_GFA: &str = "\
 H\tVN:Z:1.0
 S\t1\tA
@@ -3265,6 +3329,7 @@ P\th2\t1+,3+,4+\t*
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model,
             node_mask: GraphNodeMask::None,
+            node_weight: GraphNodeWeight::None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3534,6 +3599,7 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model: GraphContributionModel::Raw,
             node_mask: GraphNodeMask::None,
+            node_weight: GraphNodeWeight::None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3624,6 +3690,7 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             feature_id_mode: GraphFeatureIdMode::SegmentName,
             contribution_model: GraphContributionModel::Raw,
             node_mask: GraphNodeMask::None,
+            node_weight: GraphNodeWeight::None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,

@@ -44,6 +44,8 @@ The command now has two concrete `cos` backends:
    - `--node-mask repeat` (default) leaves out of the cosine the segments that
      some candidate path visits more than once, unless that leaves no segment
      separating the candidates or no sample coverage (`--node-mask none` keeps all);
+   - `--node-weight sqrt-idf` (default) weights each segment by w = ln(H/n), n of
+     the H candidate paths carrying it, as SIFT does per base (`none`: weight 1);
   - sample evidence comes from a typed graph pack or a projection bundle
     produced by `impg project --gfa graph.gfa --gaf reads.gaf`;
   - graph evidence is guarded by explicit feature-space, graph ID, feature ID
