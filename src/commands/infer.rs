@@ -63,6 +63,7 @@ pub struct InferConfig<'a> {
     pub min_span_fraction: f64,
     pub min_anchor_ratio: f64,
     pub keep_shared_nodes: bool,
+    pub node_weight: genotype::GraphNodeWeight,
     pub gaf_path: Option<&'a str>,
     pub stitch: StitchMode,
     pub phase_block_size: usize,
@@ -479,6 +480,7 @@ fn compute_local_call_sets(
             min_span_fraction: config.min_span_fraction,
             min_anchor_ratio: config.min_anchor_ratio,
             keep_shared_nodes: config.keep_shared_nodes,
+            node_weight: config.node_weight,
             // -d: the largest gap or SV absorbed inside one interval
             max_copy_gap: config
                 .discovery
@@ -1815,6 +1817,7 @@ mod tests {
             min_span_fraction: 0.0,
             min_anchor_ratio: 0.0,
             keep_shared_nodes: false,
+            node_weight: genotype::GraphNodeWeight::None,
             gaf_path: None,
             min_read_link_anchors: 1,
             read_resync_bp: None,

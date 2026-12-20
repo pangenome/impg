@@ -4750,7 +4750,7 @@ enum GenotypeCommand {
         #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Cosigt)]
         node_mask: genotype::GraphNodeMask,
 
-        /// Node weight in the cosine: sqrt-idf favours nodes that few candidate paths carry (graph backend)
+        /// Node weight in the cosine: sqrt-idf favours nodes that few candidate paths carry
         #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
         node_weight: genotype::GraphNodeWeight,
 
@@ -5654,6 +5654,10 @@ start and rank, and does not depend on the number of threads.")]
         /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
         #[clap(long, action)]
         keep_shared_nodes: bool,
+
+        /// Syncmer node weight in the cosine: sqrt-idf favours syncmers that few candidates carry
+        #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
+        node_weight: genotype::GraphNodeWeight,
 
         /// Output file path (default: stdout; .zst/.zstd enables zstd compression)
         #[clap(short = 'O', long, value_parser)]
@@ -8932,6 +8936,7 @@ fn run() -> io::Result<()> {
                         min_span_fraction,
                         min_anchor_ratio,
                         keep_shared_nodes,
+                        node_weight,
                     })
                 };
 
@@ -9075,6 +9080,7 @@ fn run() -> io::Result<()> {
             min_span_fraction,
             min_anchor_ratio,
             keep_shared_nodes,
+            node_weight,
             output,
             stitch,
             phase_block_size,
@@ -9272,6 +9278,7 @@ fn run() -> io::Result<()> {
                 min_span_fraction,
                 min_anchor_ratio,
                 keep_shared_nodes,
+                node_weight,
                 gaf_path: gaf_path.as_deref(),
                 stitch,
                 phase_block_size,

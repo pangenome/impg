@@ -2639,6 +2639,8 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     let infer_range = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -2698,6 +2700,8 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     let infer_bed = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -2754,6 +2758,8 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     let infer_partitions = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -2822,6 +2828,8 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     let no_d = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -2842,6 +2850,8 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     let infer_discovery = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3334,6 +3344,8 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
     let infer = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3377,6 +3389,8 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
     let infer_blocks = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3738,6 +3752,8 @@ fn test_syng_infer_nested_sv_noisy_low_coverage_phase_blocks() {
     let infer = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3937,6 +3953,8 @@ fn test_syng_infer_read_walk_emission_resolves_order_decoy() {
     let infer = Command::new(&bin)
         .args([
             "genotype-infer",
+            "--node-weight",
+            "none",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
