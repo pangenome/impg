@@ -273,6 +273,8 @@ pub struct SyngCosigtQuery<'a> {
     /// Keep in the cosine the nodes the panel also carries outside the
     /// candidates (by default they are left out).
     pub keep_shared_nodes: bool,
+    /// Syncmer node weight in the cosine (as `--node-weight` of the graph backend).
+    pub node_weight: GraphNodeWeight,
 }
 
 #[derive(Debug)]
@@ -1293,6 +1295,7 @@ pub fn run_syng_cosigt<W: Write>(out: &mut W, config: &SyngCosigtConfig<'_>) -> 
         min_anchor_ratio: config.min_anchor_ratio,
         max_copy_gap: 0,
         keep_shared_nodes: config.keep_shared_nodes,
+        node_weight: GraphNodeWeight::None,
     };
     let result = compute_syng_cosigt(&syng_index, &coverage, &query)?;
     if result.results.is_empty() {
@@ -1389,15 +1392,18 @@ pub fn compute_syng_cosigt(
         }
     }
 
-    let (results, selected_features) = rank_cosigt(
-        &mut candidates,
-        &coverage.counts,
-        query.ploidy,
-        query.top_n,
-        query.candidate_top_k,
-        query.max_combinations,
-        query.candidate_mode == CandidateMode::Spanning,
-    )?;
+    let (results, selected_features) = match query.node_weight {
+        GraphNodeWeight::None => rank_cosigt(
+            &mut candidates,
+            &coverage.counts,
+            query.ploidy,
+            query.top_n,
+            query.candidate_top_k,
+            query.max_combinations,
+            query.candidate_mode == CandidateMode::Spanning,
+        )?,
+        GraphNodeWeight::SqrtIdf => rank_syng_sqrt_idf(&mut candidates, &coverage.counts, query, &region_name)?,
+    };
 
     Ok(SyngCosigtOutput {
         region_name,
@@ -1412,6 +1418,91 @@ pub fn compute_syng_cosigt(
         pack_syncmer_anchors: coverage.syncmer_anchors,
         results,
     })
+}
+
+/// SYNG candidate with syncmer counts scaled by the sqrt-idf node weight.
+struct WeightedSyngCandidate {
+    c: HaplotypeCandidate,
+    w: Vec<(u32, f64)>,
+}
+
+impl CosigtCandidate for WeightedSyngCandidate {
+    type Weight = f64;
+    fn path_name(&self) -> &str {
+        &self.c.path_name
+    }
+    fn start(&self) -> u64 {
+        self.c.start
+    }
+    fn end(&self) -> u64 {
+        self.c.end
+    }
+    fn strand(&self) -> char {
+        self.c.strand
+    }
+    fn anchors(&self) -> usize {
+        self.c.anchors
+    }
+    fn query_span_fraction(&self) -> f64 {
+        self.c.query_span_fraction
+    }
+    fn raw_features(&self) -> &[(u32, u64)] {
+        &self.c.features
+    }
+    fn scoring_features(&self) -> &[(u32, f64)] {
+        &self.w
+    }
+    fn single_similarity(&self) -> f64 {
+        self.c.single_similarity
+    }
+    fn set_single_similarity(&mut self, value: f64) {
+        self.c.single_similarity = value;
+    }
+}
+
+/// rank_cosigt with each syncmer node weighted w = ln(H/n) in the dot product (values times sqrt(w)), as the graph backend.
+fn rank_syng_sqrt_idf(
+    candidates: &mut Vec<HaplotypeCandidate>,
+    sample_counts: &FxHashMap<u32, u64>,
+    query: &SyngCosigtQuery<'_>,
+    region: &str,
+) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
+    let mut paths_with: FxHashMap<u32, usize> = FxHashMap::default();
+    for c in candidates.iter() {
+        for &(node, _) in &c.features {
+            *paths_with.entry(node).or_insert(0) += 1;
+        }
+    }
+    let h = candidates.len() as f64;
+    let w: FxHashMap<u32, f64> = paths_with.iter().map(|(&n, &k)| (n, (h / k as f64).ln().sqrt())).collect();
+    let zero = w.values().filter(|&&x| x == 0.0).count();
+    info!("{region}: syncmer node weight sqrt-idf over {} candidates, {} nodes, {zero} on every candidate (weight 0)", candidates.len(), w.len());
+    let sample: FxHashMap<u32, f64> = sample_counts.iter().filter_map(|(n, &v)| w.get(n).map(|x| (*n, v as f64 * x))).collect();
+    let mut wc: Vec<WeightedSyngCandidate> = candidates
+        .drain(..)
+        .map(|c| {
+            let wf = c.features.iter().map(|&(n, v)| (n, v as f64 * w[&n])).collect();
+            WeightedSyngCandidate { c, w: wf }
+        })
+        .collect();
+    let (mut results, selected) = rank_candidates_with(
+        &mut wc,
+        query.candidate_top_k,
+        usize::MAX,
+        |cands| genotyping::feature_universe_f64(cands.iter().map(CosigtCandidate::scoring_features)),
+        |features| genotyping::sample_norm_sq_for_weight_features(&sample, features),
+        |features, norm_sq| genotyping::cosine_for_feature_weights(features, &sample, norm_sq),
+        |cand_features, norm_sq| {
+            genotyping::run_cosine_combination_search_f64(cand_features, &sample, norm_sq, query.ploidy, query.max_combinations)
+        },
+        false,
+    )?;
+    candidates.extend(wc.into_iter().map(|x| x.c));
+    if query.candidate_mode == CandidateMode::Spanning {
+        results.retain(|result| !uses_two_copies_of_one_path(candidates, &result.combination));
+    }
+    results.truncate(query.top_n);
+    Ok((results, selected))
 }
 
 pub fn write_syng_cosigt_output<W: Write>(

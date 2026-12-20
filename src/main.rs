@@ -5655,6 +5655,10 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, action)]
         keep_shared_nodes: bool,
 
+        /// Syncmer node weight in the cosine: sqrt-idf favours syncmers that few candidates carry
+        #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::None)]
+        node_weight: genotype::GraphNodeWeight,
+
         /// Output file path (default: stdout; .zst/.zstd enables zstd compression)
         #[clap(short = 'O', long, value_parser)]
         output: Option<String>,
@@ -9075,6 +9079,7 @@ fn run() -> io::Result<()> {
             min_span_fraction,
             min_anchor_ratio,
             keep_shared_nodes,
+            node_weight,
             output,
             stitch,
             phase_block_size,
@@ -9272,6 +9277,7 @@ fn run() -> io::Result<()> {
                 min_span_fraction,
                 min_anchor_ratio,
                 keep_shared_nodes,
+                node_weight,
                 gaf_path: gaf_path.as_deref(),
                 stitch,
                 phase_block_size,
