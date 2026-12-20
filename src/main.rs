@@ -4734,6 +4734,10 @@ enum GenotypeCommand {
         #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Cosigt)]
         node_mask: genotype::GraphNodeMask,
 
+        /// Node weight in the cosine: sqrt-idf favours nodes that few candidate paths carry (graph backend)
+        #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
+        node_weight: genotype::GraphNodeWeight,
+
         /// Candidate extraction mode
         #[clap(long, value_enum, default_value_t = genotype::CandidateMode::Spanning)]
         candidate_mode: genotype::CandidateMode,
@@ -8690,6 +8694,7 @@ fn run() -> io::Result<()> {
                 graph_feature_id_mode,
                 graph_contribution_model,
                 node_mask,
+                node_weight,
                 candidate_mode,
                 ploidy,
                 top_n,
@@ -8821,6 +8826,7 @@ fn run() -> io::Result<()> {
                         feature_id_mode: graph_feature_id_mode,
                         contribution_model: graph_contribution_model,
                         node_mask,
+                        node_weight,
                         emit_report_path: emit_report.as_deref(),
                         ploidy,
                         top_n,
