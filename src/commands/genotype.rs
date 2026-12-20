@@ -3377,6 +3377,41 @@ mod tests {
         assert_eq!((w[&1], w[&2], w[&3]), (0.0, 2.0 * w2, 0.0));
     }
 
+    #[test]
+    fn syng_sqrt_idf_favours_rare_syncmers() {
+        let cand = |name: &str, features: Vec<(u32, u64)>| {
+            let mut c = HaplotypeCandidate::new_for_test(name, 0, 100, '+');
+            c.features = features;
+            c
+        };
+        // syncmer 1 on all 3 candidates, 2 on "a" only, 3 on "b" and "c", 4 on "c" only
+        let mk = || vec![cand("a", vec![(1, 5), (2, 1)]), cand("b", vec![(1, 5), (3, 1)]), cand("c", vec![(1, 5), (3, 1), (4, 1)])];
+        let sample: FxHashMap<u32, u64> = [(1, 10), (2, 2), (3, 3)].into_iter().collect();
+        let query = SyngCosigtQuery {
+            target_range: "t",
+            candidate_mode: CandidateMode::Overlapping,
+            ploidy: 1,
+            top_n: 1,
+            candidate_top_k: 0,
+            max_combinations: 1000,
+            syng_padding: 0,
+            syng_extension: 0,
+            min_anchors: 0,
+            min_span_fraction: 0.0,
+            min_anchor_ratio: 0.0,
+            max_copy_gap: 0,
+            keep_shared_nodes: false,
+            node_weight: GraphNodeWeight::SqrtIdf,
+        };
+        let best = |c: &[HaplotypeCandidate], r: &[CosigtResult]| c[r[0].combination[0]].path_name.clone();
+        let mut c = mk();
+        let (r, _) = rank_cosigt(&mut c, &sample, 1, 1, 0, 1000, false).unwrap();
+        assert_eq!(best(&c, &r), "b");
+        let mut c = mk();
+        let (r, _) = rank_syng_sqrt_idf(&mut c, &sample, &query, "t").unwrap();
+        assert_eq!(best(&c, &r), "a");
+    }
+
     const TWO_HAP_GFA: &str = "\
 H\tVN:Z:1.0
 S\t1\tA
