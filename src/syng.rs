@@ -5376,20 +5376,12 @@ impl SyngIndex {
         walk_anchors: usize,
         tasks: &mut Vec<WalkSeedTask>,
     ) {
-        if run.len() < walk_anchors {
-            return;
-        }
-        for seed_start in (0..=run.len() - walk_anchors).step_by(walk_anchors) {
-            let seed_end = seed_start + walk_anchors;
+        // One seed per start: tiled seeds miss a matching stretch of walk_anchors syncmers that crosses a tile edge
+        for steps in run.windows(walk_anchors) {
             tasks.push(WalkSeedTask {
                 strand,
-                steps: run[seed_start..seed_end].to_vec(),
+                steps: steps.to_vec(),
             });
-        }
-        // The last run.len() % walk_anchors steps fit no seed above: one more seed ends the run
-        if !run.len().is_multiple_of(walk_anchors) {
-            let steps = run[run.len() - walk_anchors..].to_vec();
-            tasks.push(WalkSeedTask { strand, steps });
         }
     }
 
@@ -6627,8 +6619,8 @@ mod tests {
         let mut tasks = Vec::new();
         SyngIndex::push_walk_seed_tasks_from_run(&run, '+', 5, &mut tasks);
         let first: Vec<i32> = tasks.iter().map(|t| t.steps[0].signed_node).collect();
-        assert_eq!(first, [1, 6, 11, 12]);
-        assert_eq!(tasks[3].steps.last().unwrap().signed_node, 16);
+        assert_eq!(first, (1..=12).collect::<Vec<_>>());
+        assert_eq!(tasks[11].steps.last().unwrap().signed_node, 16);
     }
 
     #[test]
