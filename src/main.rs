@@ -4400,9 +4400,10 @@ struct SyngQueryOpts {
     /// Minimum scaffold mass (bp) of a syng chain, as SweepGA
     /// --scaffold-mass. Chains are kept when their scaffold covers at
     /// least the larger of this value and the anchor-count threshold
-    /// times the syncmer length. Chains on short queries cannot reach a
-    /// value above the query length. Default 0 keeps the anchor-count
-    /// threshold alone.
+    /// times the syncmer length. Chains are built on syncmers up to this
+    /// many bp past each query edge, so a short query keeps homologs
+    /// longer than the floor, then cut back to the query. Default 0 keeps
+    /// the anchor-count threshold alone.
     #[arg(help_heading = "Syng input")]
     #[clap(long, value_parser, default_value_t = 0)]
     syng_min_scaffold_mass: u64,

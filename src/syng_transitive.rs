@@ -1218,7 +1218,8 @@ pub fn one_hop_with_query_spans(
 /// [`one_hop_with_query_spans`] that also returns the syncmer anchors of
 /// each homolog's chain when `keep_anchors` is set (empty otherwise).
 /// `min_scaffold_mass` (bp) raises the SweepGA scaffold-mass threshold above
-/// the anchor-count one; 0 keeps the anchor-count threshold alone.
+/// the anchor-count one, on anchors read up to that many bp past each query
+/// edge; 0 keeps the anchor-count threshold alone.
 #[allow(clippy::too_many_arguments)]
 pub fn one_hop_with_anchors(
     syng_index: &SyngIndex,
@@ -1242,17 +1243,25 @@ pub fn one_hop_with_anchors(
     check_max_chain_gap(max_chain_gap)?;
     let prof = std::env::var("SYNG_PROFILE").is_ok();
     let t0 = Instant::now();
+    // A chain is judged by its length up to `min_scaffold_mass` bp past
+    // each query edge, as an alignment is by its full length, and is cut
+    // back to the query after the scaffold-mass and anchor-count tests.
     let hits = syng_index.query_region_with_anchors_ext_visited_seed_filtered(
         query_name,
         query_start,
         query_end,
         padding,
-        query_extension,
+        query_extension.saturating_add(min_scaffold_mass),
         visited_nodes,
         seed_filter,
     )?;
     if prof {
-        eprintln!("PROF emit={:?} hits={}", t0.elapsed(), hits.len());
+        eprintln!(
+            "PROF emit={:?} hits={} flank={}",
+            t0.elapsed(),
+            hits.len(),
+            min_scaffold_mass
+        );
     }
     let syncmer_len = (syng_index.params.w + syng_index.params.k) as u64;
     let query_range_len = query_end.saturating_sub(query_start);
@@ -1288,12 +1297,23 @@ pub fn one_hop_with_anchors(
     // Chain query-extent = a_last.query_pos + syncmer_len - a_first.query_pos.
     // Threshold in bp; 0 means "no extent filter".
     let min_chain_extent_bp = (query_range_len as f64 * min_chain_fraction.max(0.0)) as u64;
+    let (lo, hi) = (
+        query_start.saturating_sub(query_extension),
+        query_end.saturating_add(query_extension),
+    );
     let hits: Vec<HomologousIntervalWithAnchors> = hits
         .into_iter()
-        .filter(|h| {
-            if h.anchors.len() < effective_min {
-                return false;
+        .filter(|h| h.anchors.len() >= effective_min)
+        .filter_map(|mut h| {
+            if min_scaffold_mass == 0 {
+                return Some(h);
             }
+            h.anchors.retain(|a| a.query_pos >= lo && a.query_pos < hi);
+            h.start = h.anchors.iter().map(|a| a.target_pos).min()?;
+            h.end = h.anchors.iter().map(|a| a.target_pos + syncmer_len).max()?;
+            Some(h)
+        })
+        .filter(|h| {
             if min_chain_extent_bp == 0 {
                 return true;
             }
