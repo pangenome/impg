@@ -71,14 +71,14 @@ zstd = { version = "0.13.3", features = ["zstdmt"] }
 gzp = "1.0.1"
 
 # Dependencies for graph building (sweepga + seqwish integration)
-sweepga = { git = "https://github.com/pangenome/sweepga", rev = "81ee4488bd85215fa695e0bf7723b2550d889998", default-features = false }
+sweepga = { git = "https://github.com/pangenome/sweepga", rev = "5e09ea7831223c629cd0b3c426e3f1786a1ca2e7", default-features = false }
 # build.rs copies wfmash and the FastGA utilities next to the impg binary. Both
 # crates export their binary directory as `links` metadata, which cargo passes
 # only to direct dependents (DEP_WFMASH_BINDIR, DEP_FASTGA_BINDIR), so they are
 # listed here although the code does not use them. Revisions must match the ones
 # sweepga pins: cargo rejects two packages with the same `links` value.
 wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "6f5705627c4ebe142bfcd8782885a885aa1b3edd" }
-fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "12ebbcb13138d34d2a22396104927f56695595e8" }
+fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "d10b442d64584bb1cc210bb9a7608cf4a3f47e4c" }
 seqwish = { git = "https://github.com/pangenome/seqwish", branch = "rust-3" }
 allwave = { git = "https://github.com/pangenome/allwave", rev = "5cfe01a96b299d46207c18fab9a6b9bc0dd78b98", default-features = false }
 
