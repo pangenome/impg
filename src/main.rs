@@ -4754,6 +4754,14 @@ enum GenotypeCommand {
         #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
         node_weight: genotype::GraphNodeWeight,
 
+        /// GAF of the reads on the graph: adds adjacent node pairs (edges) to the cosine features (graph backend)
+        #[clap(long, value_parser)]
+        gaf: Option<String>,
+
+        /// Score nodes only, without the edge features of --gaf
+        #[clap(long, action)]
+        no_edge_features: bool,
+
         /// Candidate extraction mode
         #[clap(long, value_enum, default_value_t = genotype::CandidateMode::Spanning)]
         candidate_mode: genotype::CandidateMode,
@@ -5658,6 +5666,10 @@ start and rank, and does not depend on the number of threads.")]
         /// Syncmer node weight in the cosine: sqrt-idf favours syncmers that few candidates carry
         #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
         node_weight: genotype::GraphNodeWeight,
+
+        /// Score syncmer nodes only, without adjacent syncmer pairs (edges) of the --gaf read walks
+        #[clap(long, action)]
+        no_edge_features: bool,
 
         /// Output file path (default: stdout; .zst/.zstd enables zstd compression)
         #[clap(short = 'O', long, value_parser)]
@@ -8723,6 +8735,8 @@ fn run() -> io::Result<()> {
                 graph_contribution_model,
                 node_mask,
                 node_weight,
+                gaf,
+                no_edge_features,
                 candidate_mode,
                 ploidy,
                 top_n,
@@ -8855,6 +8869,7 @@ fn run() -> io::Result<()> {
                         contribution_model: graph_contribution_model,
                         node_mask,
                         node_weight,
+                        edge_gaf: if no_edge_features { None } else { gaf.as_deref() },
                         emit_report_path: emit_report.as_deref(),
                         ploidy,
                         top_n,
@@ -8862,6 +8877,9 @@ fn run() -> io::Result<()> {
                         max_combinations,
                     })
                 } else {
+                    if gaf.is_some() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--gaf needs the graph backend (--graph)"));
+                    }
                     let (syng_prefix, resolved_target_range) = if let Some(bundle) =
                         &loaded_render_bundle
                     {
@@ -9081,6 +9099,7 @@ fn run() -> io::Result<()> {
             min_anchor_ratio,
             keep_shared_nodes,
             node_weight,
+            no_edge_features,
             output,
             stitch,
             phase_block_size,
@@ -9280,6 +9299,7 @@ fn run() -> io::Result<()> {
                 keep_shared_nodes,
                 node_weight,
                 gaf_path: gaf_path.as_deref(),
+                edge_features: !no_edge_features,
                 stitch,
                 phase_block_size,
                 stitch_beam,

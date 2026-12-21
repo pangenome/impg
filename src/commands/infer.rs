@@ -65,6 +65,8 @@ pub struct InferConfig<'a> {
     pub keep_shared_nodes: bool,
     pub node_weight: genotype::GraphNodeWeight,
     pub gaf_path: Option<&'a str>,
+    /// Add adjacent syncmer pairs (edges) of the `gaf_path` read walks to the cosine features.
+    pub edge_features: bool,
     pub stitch: StitchMode,
     pub phase_block_size: usize,
     pub stitch_beam: usize,
@@ -463,6 +465,7 @@ fn compute_local_call_sets(
     coverage: &pack::Coverage,
     targets: &[InferTarget],
     config: &InferConfig<'_>,
+    sample_edges: Option<&FxHashMap<(i64, i64), f64>>,
 ) -> Vec<LocalCallSet> {
     let mut call_sets = Vec::with_capacity(targets.len());
     for target in targets {
@@ -481,6 +484,7 @@ fn compute_local_call_sets(
             min_anchor_ratio: config.min_anchor_ratio,
             keep_shared_nodes: config.keep_shared_nodes,
             node_weight: config.node_weight,
+            sample_edges,
             // -d: the largest gap or SV absorbed inside one interval
             max_copy_gap: config
                 .discovery
@@ -1615,7 +1619,15 @@ pub fn run_syng_pack_infer<W: Write>(out: &mut W, config: &InferConfig<'_>) -> i
         info!("Using read-walk projection from {}", gaf_path);
     }
 
-    let call_sets = compute_local_call_sets(&syng_index, &coverage, &targets, config);
+    let sample_edges = match (config.edge_features, config.gaf_path) {
+        (false, _) => None,
+        (true, None) => {
+            warn!("No --gaf: edge features off, scoring syncmer nodes only");
+            None
+        }
+        (true, Some(gaf)) => Some(genotype::read_gaf_edges(gaf, &|n: &str| n.parse::<i64>().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("GAF node '{n}': {e}"))), false)?),
+    };
+    let call_sets = compute_local_call_sets(&syng_index, &coverage, &targets, config, sample_edges.as_ref());
     write_local_infer_output(out, &call_sets, config)?;
 
     let wants_stitch = config.stitch == StitchMode::Beam
@@ -1819,6 +1831,7 @@ mod tests {
             keep_shared_nodes: false,
             node_weight: genotype::GraphNodeWeight::None,
             gaf_path: None,
+            edge_features: false,
             min_read_link_anchors: 1,
             read_resync_bp: None,
             read_link_weight: 0.0,
