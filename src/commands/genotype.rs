@@ -1479,6 +1479,10 @@ fn rank_syng_sqrt_idf(
     let zero = w.values().filter(|&&x| x == 0.0).count();
     info!("{region}: syncmer node weight sqrt-idf over {} candidates, {} nodes, {zero} on every candidate (weight 0)", candidates.len(), w.len());
     let sample: FxHashMap<u32, f64> = sample_counts.iter().filter_map(|(n, &v)| w.get(n).map(|x| (*n, v as f64 * x))).collect();
+    if sample.values().all(|&v| v == 0.0) {
+        warn!("{region}: no sample coverage on syncmers with weight > 0, ranking with the unweighted cosine");
+        return rank_cosigt(candidates, sample_counts, query.ploidy, query.top_n, query.candidate_top_k, query.max_combinations, query.candidate_mode == CandidateMode::Spanning);
+    }
     let mut wc: Vec<WeightedSyngCandidate> = candidates
         .drain(..)
         .map(|c| {
@@ -2560,7 +2564,7 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
     })
 }
 
-/// Scales candidate and sample values by the node weight; None with `GraphNodeWeight::None`. Nodes on all or no paths get 0.
+/// Scales candidate and sample values by the node weight; None with `GraphNodeWeight::None` or zero weighted sample. Nodes on all or no paths get 0.
 fn idf_weight_vectors(
     candidates: &mut [GraphHaplotypeCandidate],
     sample_weights: &FxHashMap<u32, f64>,
@@ -2583,12 +2587,17 @@ fn idf_weight_vectors(
         .collect();
     let zero = w.values().filter(|&&x| x == 0.0).count();
     info!("{region}: node weight {mode:?} over {} candidate paths, {} nodes, {zero} on every path (weight 0)", candidates.len(), w.len());
+    let sample: FxHashMap<u32, f64> = sample_weights.iter().map(|(n, &v)| (*n, v * w.get(n).copied().unwrap_or(0.0))).collect();
+    if sample.values().all(|&v| v == 0.0) {
+        warn!("{region}: no sample coverage on nodes with weight > 0, ranking with the unweighted cosine");
+        return None;
+    }
     for c in candidates.iter_mut() {
         for (node, v) in c.scoring_features.iter_mut() {
             *v *= w[node];
         }
     }
-    Some(sample_weights.iter().map(|(n, &v)| (*n, v * w.get(n).copied().unwrap_or(0.0))).collect())
+    Some(sample)
 }
 
 /// Removes from the candidates' scoring features the nodes that some candidate path visits more than once. Reads from
@@ -3410,6 +3419,10 @@ mod tests {
         let mut c = mk();
         let (r, _) = rank_syng_sqrt_idf(&mut c, &sample, &query, "t").unwrap();
         assert_eq!(best(&c, &r), "a");
+        // sample only on syncmer 1 (weight 0): unweighted cosine, not a no-call
+        let mut c = mk();
+        let (r, _) = rank_syng_sqrt_idf(&mut c, &[(1, 10)].into_iter().collect(), &query, "t").unwrap();
+        assert_eq!(r.len(), 1);
     }
 
     const TWO_HAP_GFA: &str = "\
