@@ -276,6 +276,8 @@ pub struct SyngCosigtQuery<'a> {
     pub keep_shared_nodes: bool,
     /// Syncmer node weight in the cosine (as `--node-weight` of the graph backend).
     pub node_weight: GraphNodeWeight,
+    /// Edge counts of the read walks (adjacent syncmer pairs), added as features; None = syncmer nodes only.
+    pub sample_edges: Option<&'a FxHashMap<(i64, i64), f64>>,
 }
 
 #[derive(Debug)]
@@ -361,6 +363,79 @@ pub enum GraphNodeWeight {
     SqrtIdf,
 }
 
+/// Feature ids of edge features (adjacent node pairs) start here, above every node id.
+const EDGE_ID_BASE: u32 = 1 << 31;
+
+/// Key of the step pair a then b, the same for its reverse (-b then -a).
+fn edge_key(a: i64, b: i64) -> (i64, i64) {
+    (a, b).min((-b, -a))
+}
+
+/// Edges of a signed walk and how often it crosses each; steps on skipped nodes break the walk.
+fn walk_edges(walk: &[i64], skip: &FxHashSet<u32>) -> BTreeMap<(i64, i64), u64> {
+    let mut edges = BTreeMap::new();
+    for w in walk.windows(2) {
+        if !skip.contains(&(w[0].unsigned_abs() as u32)) && !skip.contains(&(w[1].unsigned_abs() as u32)) {
+            *edges.entry(edge_key(w[0], w[1])).or_insert(0) += 1;
+        }
+    }
+    edges
+}
+
+/// Edge counts of the reads in a GAF: each pair of adjacent path steps of a record, counted 1, or 1 / the records of
+/// the same query name, start and end with `weight_queries` (as `impg project --weight-queries`).
+pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, weight_queries: bool) -> io::Result<FxHashMap<(i64, i64), f64>> {
+    let open = || -> io::Result<BufReader<Box<dyn Read>>> {
+        let (r, _) = niffler::get_reader(Box::new(File::open(path)?)).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
+        Ok(BufReader::new(r))
+    };
+    let key = |f: &[&str]| format!("{}\t{}\t{}", f[0], f[2], f[3]);
+    let mut per_query: FxHashMap<String, u32> = FxHashMap::default();
+    if weight_queries {
+        for line in open()?.lines() {
+            let line = line?;
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() >= 6 {
+                *per_query.entry(key(&f)).or_insert(0) += 1;
+            }
+        }
+    }
+    let (mut edges, mut records, mut steps) = (FxHashMap::default(), 0u64, Vec::new());
+    for (no, line) in open()?.lines().enumerate() {
+        let line = line?;
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 6 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path} line {}: fewer than 6 GAF columns", no + 1)));
+        }
+        let w = if weight_queries { 1.0 / per_query[&key(&f)] as f64 } else { 1.0 };
+        steps.clear();
+        let p = f[5];
+        let mut i = 0;
+        while i < p.len() {
+            let sign = match p.as_bytes()[i] {
+                b'>' => 1,
+                b'<' => -1,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path} line {}: GAF path '{p}' is not an oriented walk", no + 1))),
+            };
+            let j = p[i + 1..].find(['>', '<']).map_or(p.len(), |k| i + 1 + k);
+            steps.push(sign * resolve(&p[i + 1..j])?);
+            i = j;
+        }
+        for s in steps.windows(2) {
+            *edges.entry(edge_key(s[0], s[1])).or_insert(0.0) += w;
+        }
+        records += 1;
+    }
+    info!("Edge features from {path}: {records} GAF records, {} distinct edges (weight queries: {weight_queries})", edges.len());
+    Ok(edges)
+}
+
+/// Region-local feature ids of the candidates' edges, in key order from EDGE_ID_BASE.
+fn edge_ids(cand_edges: &[BTreeMap<(i64, i64), u64>]) -> BTreeMap<(i64, i64), u32> {
+    let keys: BTreeSet<(i64, i64)> = cand_edges.iter().flat_map(|e| e.keys().copied()).collect();
+    keys.into_iter().enumerate().map(|(i, k)| (k, EDGE_ID_BASE + i as u32)).collect()
+}
+
 pub enum GraphSource<'a> {
     Gfa {
         path: &'a str,
@@ -386,6 +461,8 @@ pub struct GraphCosigtConfig<'a> {
     pub contribution_model: GraphContributionModel,
     pub node_mask: GraphNodeMask,
     pub node_weight: GraphNodeWeight,
+    /// GAF of the reads on the graph: its adjacent node pairs (edges) are added as features; None = nodes only.
+    pub edge_gaf: Option<&'a str>,
     pub emit_report_path: Option<&'a str>,
     pub ploidy: usize,
     pub top_n: usize,
@@ -1297,6 +1374,7 @@ pub fn run_syng_cosigt<W: Write>(out: &mut W, config: &SyngCosigtConfig<'_>) -> 
         max_copy_gap: 0,
         keep_shared_nodes: config.keep_shared_nodes,
         node_weight: config.node_weight,
+        sample_edges: None,
     };
     let result = compute_syng_cosigt(&syng_index, &coverage, &query)?;
     if result.results.is_empty() {
@@ -1393,17 +1471,51 @@ pub fn compute_syng_cosigt(
         }
     }
 
+    // Edge features: adjacent syncmer pairs of each candidate walk, sample side from the read walks
+    let mut local_counts: Option<FxHashMap<u32, u64>> = None;
+    if let Some(sample_edges) = query.sample_edges {
+        if let Some(n) = candidates.iter().flat_map(|c| c.features.iter().map(|f| f.0)).find(|&n| n >= EDGE_ID_BASE) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("syncmer id {n} collides with edge feature ids")));
+        }
+        let cand_edges: Vec<_> = candidates
+            .iter()
+            .map(|c| walk_edges(&c.oriented_walk.iter().map(|s| s.signed_node as i64).collect::<Vec<_>>(), &shared))
+            .collect();
+        let ids = edge_ids(&cand_edges);
+        let mut local: FxHashMap<u32, u64> = FxHashMap::default();
+        for c in &candidates {
+            for &(n, _) in &c.features {
+                if let Some(&v) = coverage.counts.get(&n) {
+                    local.insert(n, v);
+                }
+            }
+        }
+        let mut with_reads = 0usize;
+        for (k, &id) in &ids {
+            if let Some(&v) = sample_edges.get(k) {
+                local.insert(id, v.round() as u64);
+                with_reads += 1;
+            }
+        }
+        for (c, e) in candidates.iter_mut().zip(&cand_edges) {
+            c.features.extend(e.iter().map(|(k, &n)| (ids[k], n)));
+            c.features.sort_unstable();
+        }
+        info!("{region_name}: edge features: {} candidate edges, {with_reads} crossed by reads", ids.len());
+        local_counts = Some(local);
+    }
+    let sample_counts = local_counts.as_ref().unwrap_or(&coverage.counts);
     let (results, selected_features) = match query.node_weight {
         GraphNodeWeight::None => rank_cosigt(
             &mut candidates,
-            &coverage.counts,
+            sample_counts,
             query.ploidy,
             query.top_n,
             query.candidate_top_k,
             query.max_combinations,
             query.candidate_mode == CandidateMode::Spanning,
         )?,
-        GraphNodeWeight::SqrtIdf => rank_syng_sqrt_idf(&mut candidates, &coverage.counts, query, &region_name)?,
+        GraphNodeWeight::SqrtIdf => rank_syng_sqrt_idf(&mut candidates, sample_counts, query, &region_name)?,
     };
 
     Ok(SyngCosigtOutput {
@@ -2519,7 +2631,45 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         c.scoring_features.retain(|(node, _)| !masked.contains(node));
     }
     // As COSIGT: norm over every unmasked node, zero coverage scored, ties by name
-    let norm_features: Vec<u32> = graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect();
+    let mut norm_features: Vec<u32> = graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect();
+    // Edge features: adjacent node pairs of each candidate path, sample side from the read paths of the GAF
+    let mut sample_weights = sample_weights;
+    if let Some(gaf) = config.edge_gaf {
+        if let Some(&n) = graph.feature_ids.iter().next_back().filter(|&&n| n >= EDGE_ID_BASE) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("graph feature id {n} collides with edge feature ids")));
+        }
+        let by_name: FxHashMap<&str, u32> = graph.segments.iter().map(|s| (s.name.as_str(), s.feature_id)).collect();
+        let resolve = |name: &str| -> io::Result<i64> {
+            by_name.get(name).map(|&f| f as i64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("GAF segment '{name}' is not in the graph")))
+        };
+        let sample_edges = read_gaf_edges(gaf, &resolve, true)?;
+        let cand_edges: Vec<_> = candidates
+            .iter()
+            .map(|c| {
+                let steps = &graph.paths[graph.path_name_to_index[&c.path_name]].steps;
+                let walk: Vec<i64> = steps.iter().map(|s| if s.orientation == '-' { -(s.feature_id as i64) } else { s.feature_id as i64 }).collect();
+                walk_edges(&walk, &masked)
+            })
+            .collect();
+        let ids = edge_ids(&cand_edges);
+        let mut with_reads = 0usize;
+        for (k, &id) in &ids {
+            if let Some(&v) = sample_edges.get(k) {
+                sample_weights.insert(id, v);
+                with_reads += 1;
+            }
+        }
+        for (c, e) in candidates.iter_mut().zip(&cand_edges) {
+            c.features.extend(e.iter().map(|(k, &n)| (ids[k], n)));
+            c.scoring_features.extend(e.iter().map(|(k, &n)| (ids[k], n as f64)));
+            c.features.sort_unstable_by_key(|x| x.0);
+            c.scoring_features.sort_unstable_by_key(|x| x.0);
+        }
+        norm_features.extend(ids.values());
+        info!("{region_name}: edge features: {} candidate edges, {with_reads} crossed by reads", ids.len());
+    } else {
+        info!("{region_name}: node features only (no --gaf, or --no-edge-features)");
+    }
     let rank_weights = idf_weight_vectors(&mut candidates, &sample_weights, config.node_weight, &region_name);
     info!(
         "{region_name}: ranking {} candidate paths (--candidate-top-k {}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
@@ -3402,6 +3552,7 @@ mod tests {
             max_copy_gap: 0,
             keep_shared_nodes: false,
             node_weight: GraphNodeWeight::SqrtIdf,
+            sample_edges: None,
         };
         let best = |c: &[HaplotypeCandidate], r: &[CosigtResult]| c[r[0].combination[0]].path_name.clone();
         let mut c = mk();
@@ -3457,6 +3608,7 @@ P\th2\t1+,3+,4+\t*
             contribution_model,
             node_mask: GraphNodeMask::None,
             node_weight: GraphNodeWeight::None,
+            edge_gaf: None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3678,6 +3830,22 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
     }
 
     #[test]
+    fn edge_features_separate_candidates_with_equal_nodes_in_different_order() {
+        let gfa = "H\tVN:Z:1.0\nS\t1\tA\nS\t2\tC\nS\t3\tG\nS\t4\tT\nP\th1\t1+,2+,3+,4+\t*\nP\th2\t1+,3+,2+,4+\t*\n";
+        let dir = tempfile::tempdir().unwrap();
+        let pack = write_pack(dir.path(), &[(1, 2), (2, 2), (3, 2), (4, 2)], true);
+        let gaf = dir.path().join("reads.gaf");
+        std::fs::write(&gaf, "r1\t4\t0\t4\t+\t>1>3>2>4\t4\t0\t4\t4\t4\t60\nr2\t2\t0\t2\t+\t<2<3\t2\t0\t2\t2\t2\t60\n").unwrap();
+        let mut config = graph_config(gfa, pack.to_str().unwrap(), GraphContributionModel::Raw);
+        for (edge_gaf, call) in [(None, ["h1", "h1"]), (gaf.to_str(), ["h2", "h2"])] {
+            config.edge_gaf = edge_gaf;
+            let result = compute_graph_cosigt(&config).unwrap();
+            let haps: Vec<&str> = result.results[0].combination.iter().map(|&i| result.candidates[i].path_name.as_str()).collect();
+            assert_eq!(haps, call.to_vec());
+        }
+    }
+
+    #[test]
     fn zero_coverage_sample_scores_zero_and_ties_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let pack = write_pack(dir.path(), &[(1, 0), (2, 0), (3, 0), (4, 0)], true);
@@ -3727,6 +3895,7 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             contribution_model: GraphContributionModel::Raw,
             node_mask: GraphNodeMask::None,
             node_weight: GraphNodeWeight::None,
+            edge_gaf: None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
@@ -3818,6 +3987,7 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
             contribution_model: GraphContributionModel::Raw,
             node_mask: GraphNodeMask::None,
             node_weight: GraphNodeWeight::None,
+            edge_gaf: None,
             emit_report_path: None,
             ploidy: 2,
             top_n: 5,
