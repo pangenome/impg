@@ -68,11 +68,12 @@ impl TpaParser {
             }
         }
 
-        let metadata_iter = reader.iter_record_metadata(threads).map_err(|e| {
+        let mut metadata_iter = reader.iter_record_metadata(threads).map_err(|e| {
             ParseErr::InvalidFormat(format!("Failed to create metadata iterator: {}", e))
         })?;
-        for (record_id, result) in metadata_iter.enumerate() {
-            let compact = result.map_err(|e| {
+        let positioned = std::iter::from_fn(|| metadata_iter.next_with_position());
+        for (record_id, result) in positioned.enumerate() {
+            let (position, compact) = result.map_err(|e| {
                 ParseErr::InvalidFormat(format!(
                     "Failed to read record metadata {}: {}",
                     record_id, e
@@ -113,9 +114,16 @@ impl TpaParser {
                 target_id,
                 target_start,
                 target_end,
-                strand_and_data_offset: record_id as u64, // Store record ID for O(1) seeking
-                data_bytes: 0,                            // Tracepoints not loaded during indexing
+                strand_and_data_offset: position, // Record position in the file
+                data_bytes: 0,                    // Tracepoints not loaded during indexing
             };
+            // The top two bits hold the strand and the reversed flag
+            if position >> 62 != 0 {
+                return Err(ParseErr::InvalidFormat(format!(
+                    "TPA record {} position {} needs more than 62 bits",
+                    record_id, position
+                )));
+            }
             record.set_strand(strand);
 
             records.push(record);
@@ -130,10 +138,10 @@ impl TpaParser {
         Ok(records)
     }
 
-    /// Fetch a single alignment from a TPA reader, converting to OneAlnAlignment
+    /// Fetch the alignment at `position`, a record position from `parse_alignments`
     pub fn fetch_alignment(
         reader: &mut TpaReader,
-        record_id: u64,
+        position: u64,
     ) -> Result<OneAlnAlignment, ParseErr> {
         let header = reader.header();
         let tp_type = header.tp_type();
@@ -141,10 +149,10 @@ impl TpaParser {
         let max_complexity = header.max_complexity();
         let distance = header.distance();
 
-        let compact = reader.get_compact_record(record_id).map_err(|e| {
+        let compact = reader.get_compact_record_at_offset(position).map_err(|e| {
             ParseErr::InvalidFormat(format!(
-                "Failed to read compact record {}: {}",
-                record_id, e
+                "Failed to read the TPA record at {}: {}",
+                position, e
             ))
         })?;
 
@@ -213,8 +221,8 @@ impl TpaParser {
                                 'D' => (0, len),
                                 other => {
                                     return Err(ParseErr::InvalidFormat(format!(
-                                        "TPA record {}: unsupported CIGAR op '{}' in mixed tracepoints",
-                                        record_id, other
+                                        "TPA record at {}: unsupported CIGAR op '{}' in mixed tracepoints",
+                                        position, other
                                     )));
                                 }
                             };
@@ -241,8 +249,8 @@ impl TpaParser {
 
         if !is_fastga && query_deltas.len() != tracepoints.len() {
             return Err(ParseErr::InvalidFormat(format!(
-                "TPA record {}: {} tracepoints but {} query deltas (tracepoint type '{}')",
-                record_id,
+                "TPA record at {}: {} tracepoints but {} query deltas (tracepoint type '{}')",
+                position,
                 tracepoints.len(),
                 query_deltas.len(),
                 tp_type.as_str()
@@ -281,8 +289,8 @@ impl TpaParser {
                 .checked_sub(compact.residue_matches)
                 .ok_or_else(|| {
                     ParseErr::InvalidFormat(format!(
-                        "TPA record {}: {} residue matches exceed alignment block length {}",
-                        record_id, compact.residue_matches, compact.alignment_block_len
+                        "TPA record at {}: {} residue matches exceed alignment block length {}",
+                        position, compact.residue_matches, compact.alignment_block_len
                     ))
                 })? as i64,
             tracepoints,
