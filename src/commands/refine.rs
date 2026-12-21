@@ -54,6 +54,7 @@ pub struct SyngRefine<'a> {
     pub min_chain_fraction: f64,
     pub seed_filter: SyngSeedFilter,
     pub max_chain_gap: u64,
+    pub min_scaffold_mass: u64,
 }
 
 /// Summary for each refined interval produced by [`run_refine`].
@@ -505,6 +506,7 @@ fn query_overlaps(
             syng.seed_filter,
             config.merge_distance,
             syng.max_chain_gap,
+            syng.min_scaffold_mass,
             syng.sequence_index,
         )?;
         // Each homolog with the span of the region it covers as its target.

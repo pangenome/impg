@@ -102,6 +102,7 @@ impl<'a> SyngOneHopIndex<'a> {
             p.seed_filter,
             self.merge_distance,
             p.max_chain_gap,
+            p.min_scaffold_mass,
             p.sequence_index,
             true,
         )?;
@@ -281,6 +282,7 @@ impl<'a> SyngOneHopIndex<'a> {
             p.seed_filter,
             self.merge_distance,
             p.max_chain_gap,
+            p.min_scaffold_mass,
             p.sequence_index,
         )?;
         let mut results = vec![make_self_interval(target_id, range_start, range_end, false)];

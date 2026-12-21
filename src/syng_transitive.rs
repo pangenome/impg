@@ -1128,6 +1128,7 @@ pub fn one_hop_ext_visited(
         SyngSeedFilter::default(),
         -1,
         DEFAULT_MAX_CHAIN_GAP_BP,
+        0,
         sequence_index,
     )
 }
@@ -1164,6 +1165,7 @@ pub fn one_hop_ext_visited_with_seed_filter(
         seed_filter,
         merge_distance,
         max_chain_gap,
+        0,
         sequence_index,
     )?
     .into_iter()
@@ -1188,6 +1190,7 @@ pub fn one_hop_with_query_spans(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_scaffold_mass: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<(HomologousInterval, (u64, u64))>> {
     Ok(one_hop_with_anchors(
@@ -1204,6 +1207,7 @@ pub fn one_hop_with_query_spans(
         seed_filter,
         merge_distance,
         max_chain_gap,
+        min_scaffold_mass,
         sequence_index,
         false,
     )?
@@ -1214,6 +1218,8 @@ pub fn one_hop_with_query_spans(
 
 /// [`one_hop_with_query_spans`] that also returns the syncmer anchors of
 /// each homolog's chain when `keep_anchors` is set (empty otherwise).
+/// `min_scaffold_mass` (bp) raises the SweepGA scaffold-mass threshold above
+/// the anchor-count one; 0 keeps the anchor-count threshold alone.
 #[allow(clippy::too_many_arguments)]
 pub fn one_hop_with_anchors(
     syng_index: &SyngIndex,
@@ -1229,6 +1235,7 @@ pub fn one_hop_with_anchors(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_scaffold_mass: u64,
     sequence_index: &UnifiedSequenceIndex,
     keep_anchors: bool,
 ) -> io::Result<Vec<(HomologousInterval, (u64, u64), Vec<Anchor>)>> {
@@ -1273,7 +1280,9 @@ pub fn one_hop_with_anchors(
         hits,
         syncmer_len,
         chain_gap,
-        (effective_min as u64).saturating_mul(syncmer_len),
+        (effective_min as u64)
+            .saturating_mul(syncmer_len)
+            .max(min_scaffold_mass),
     )?;
     let hits = split_off_band(hits, chain_gap, syncmer_len);
     let pre_filter = hits.len();
@@ -1641,6 +1650,7 @@ pub fn query_transitive_ext_with_seed_filter(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_scaffold_mass: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<HomologousInterval>> {
     let hits = query_transitive_with_sources(
@@ -1657,6 +1667,7 @@ pub fn query_transitive_ext_with_seed_filter(
         seed_filter,
         merge_distance,
         max_chain_gap,
+        min_scaffold_mass,
         sequence_index,
     )?;
     Ok(merge_nearby_on_same_path(
@@ -1682,6 +1693,7 @@ pub fn query_transitive_with_sources(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_scaffold_mass: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<(HomologousInterval, (String, u64, u64))>> {
     check_max_chain_gap(max_chain_gap)?;
@@ -1722,6 +1734,7 @@ pub fn query_transitive_with_sources(
                 seed_filter,
                 merge_distance,
                 max_chain_gap,
+                min_scaffold_mass,
                 sequence_index,
             )
             .map_err(|e| {

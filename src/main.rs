@@ -4397,6 +4397,16 @@ struct SyngQueryOpts {
     #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MIN_CHAIN_ANCHORS)]
     syng_min_chain_anchors: usize,
 
+    /// Minimum scaffold mass (bp) of a syng chain, as SweepGA
+    /// --scaffold-mass. Chains are kept when their scaffold covers at
+    /// least the larger of this value and the anchor-count threshold
+    /// times the syncmer length. Chains on short queries cannot reach a
+    /// value above the query length. Default 0 keeps the anchor-count
+    /// threshold alone.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = 0)]
+    syng_min_scaffold_mass: u64,
+
     /// Minimum chain query-extent as a fraction of the queried
     /// range (0.0 to 1.0). Chains whose anchor span on the query
     /// axis covers less than `fraction × query_range_len` are
@@ -4486,6 +4496,7 @@ impl SyngQueryOpts {
                 min_chain_fraction: self.syng_min_chain_fraction,
                 seed_filter,
                 max_chain_gap: self.syng_max_chain_gap,
+                min_scaffold_mass: self.syng_min_scaffold_mass,
             },
         ))
     }
@@ -7188,6 +7199,7 @@ fn run() -> io::Result<()> {
                 syng_max_chain_gap,
                 syng_min_chain_anchors,
                 syng_min_chain_fraction,
+                syng_min_scaffold_mass,
                 ..
             } = syng;
 
@@ -7459,6 +7471,7 @@ fn run() -> io::Result<()> {
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
                                     syng_max_chain_gap,
+                                    syng_min_scaffold_mass,
                                     sequence_index.as_ref().unwrap(),
                                 )?
                             } else {
@@ -7538,6 +7551,7 @@ fn run() -> io::Result<()> {
                                         syng_seed_filter,
                                         query.effective_merge_distance(),
                                         syng_max_chain_gap,
+                                        syng_min_scaffold_mass,
                                         seq_idx,
                                     )?
                                 } else {
@@ -7634,6 +7648,7 @@ fn run() -> io::Result<()> {
                                             syng_seed_filter,
                                             query.effective_merge_distance(),
                                             syng_max_chain_gap,
+                                            syng_min_scaffold_mass,
                                             sequence_index.as_ref().unwrap(),
                                         )?
                                         } else {
@@ -7728,6 +7743,7 @@ fn run() -> io::Result<()> {
                                         syng_seed_filter,
                                         query.effective_merge_distance(),
                                         syng_max_chain_gap,
+                                        syng_min_scaffold_mass,
                                         sequence_index.as_ref().unwrap(),
                                     )?
                                 } else {
@@ -7811,6 +7827,7 @@ fn run() -> io::Result<()> {
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
                                     syng_max_chain_gap,
+                                    syng_min_scaffold_mass,
                                     seq_idx,
                                 )?
                             } else {
@@ -7858,6 +7875,7 @@ fn run() -> io::Result<()> {
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
                                     syng_max_chain_gap,
+                                    syng_min_scaffold_mass,
                                     seq_idx,
                                 )?
                             } else {
@@ -8491,6 +8509,7 @@ fn run() -> io::Result<()> {
                     min_chain_fraction: syng.syng_min_chain_fraction,
                     seed_filter,
                     max_chain_gap: syng.syng_max_chain_gap,
+                    min_scaffold_mass: syng.syng_min_scaffold_mass,
                 };
                 run_refine_command(&wrapper, &refine, Some(syng_refine))?;
             } else {
