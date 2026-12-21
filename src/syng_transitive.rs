@@ -1128,7 +1128,6 @@ pub fn one_hop_ext_visited(
         SyngSeedFilter::default(),
         -1,
         DEFAULT_MAX_CHAIN_GAP_BP,
-        0,
         sequence_index,
     )
 }
@@ -1629,6 +1628,7 @@ pub fn query_transitive_ext(
         SyngSeedFilter::default(),
         merge_distance,
         DEFAULT_MAX_CHAIN_GAP_BP,
+        0,
         sequence_index,
     )
 }
