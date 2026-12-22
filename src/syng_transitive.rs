@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::io;
 
 use lib_wfa2::affine_wavefront::{AffineWavefronts, AlignmentStatus, Distance, MemoryMode};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use rayon::prelude::*;
 
@@ -979,6 +979,69 @@ fn split_off_band(
     out
 }
 
+fn haplotype_of(name: &str) -> String {
+    sweepga::pansn::extract_pansn_key(name, sweepga::pansn::PanSnLevel::Haplotype)
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Default `--syng-min-chain-ratio`, see [`retain_chain_ratio`].
+pub const DEFAULT_MIN_CHAIN_RATIO: f64 = 0.1;
+
+/// Query span (bp) from which [`retain_chain_ratio`] keeps every chain: Alu and
+/// most LINE chains are shorter, segmental duplications longer.
+const CHAIN_RATIO_KEEP_SPAN_BP: u64 = 5_000;
+
+/// Drop the dispersed repeats: a chain goes when it has fewer than `min_ratio`
+/// times the anchors of the best chain of its haplotype, spans less than
+/// [`CHAIN_RATIO_KEEP_SPAN_BP`] of the query, and at least half of that span
+/// lies under chains of the haplotype that reach the ratio. The last test keeps
+/// the pieces of a homolog split by an insertion or a contig end.
+fn retain_chain_ratio(
+    hits: Vec<HomologousIntervalWithAnchors>,
+    min_ratio: f64,
+    syncmer_len: u64,
+) -> Vec<HomologousIntervalWithAnchors> {
+    if min_ratio <= 0.0 {
+        return hits;
+    }
+    let span = |h: &HomologousIntervalWithAnchors| {
+        let positions = h.anchors.iter().map(|a| a.query_pos);
+        let start = positions.clone().min().unwrap_or(0);
+        (start, positions.max().map_or(start, |p| p + syncmer_len))
+    };
+    let mut groups: FxHashMap<String, Vec<HomologousIntervalWithAnchors>> = FxHashMap::default();
+    for h in hits {
+        groups.entry(haplotype_of(&h.genome)).or_default().push(h);
+    }
+    let mut out = Vec::new();
+    for group in groups.into_values() {
+        let best = group.iter().map(|h| h.anchors.len()).max().unwrap_or(0) as f64;
+        let reaches =
+            |h: &HomologousIntervalWithAnchors| h.anchors.len() as f64 >= min_ratio * best;
+        let mut strong: Vec<(u64, u64)> = group.iter().filter(|h| reaches(h)).map(span).collect();
+        strong.sort_unstable();
+        out.extend(group.into_iter().filter(|h| {
+            let (start, end) = span(h);
+            if reaches(h) || end - start >= CHAIN_RATIO_KEEP_SPAN_BP {
+                return true;
+            }
+            let (mut covered, mut reached) = (0, start);
+            for &(s, e) in &strong {
+                let (s, e) = (s.max(reached), e.min(end));
+                if s < e {
+                    covered += e - s;
+                    reached = e;
+                }
+            }
+            2 * covered < end - start
+        }));
+    }
+    out.sort_by(|a, b| {
+        (&a.genome, a.strand, a.start, a.end).cmp(&(&b.genome, b.strand, b.start, b.end))
+    });
+    out
+}
+
 /// Default cap on the adaptive minimum anchor count per chain for emission.
 ///
 /// The actual threshold is derived from query length, syncmer density, and an
@@ -1164,6 +1227,7 @@ pub fn one_hop_ext_visited_with_seed_filter(
         seed_filter,
         merge_distance,
         max_chain_gap,
+        0.0,
         sequence_index,
     )?
     .into_iter()
@@ -1188,6 +1252,7 @@ pub fn one_hop_with_query_spans(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_chain_ratio: f64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<(HomologousInterval, (u64, u64))>> {
     Ok(one_hop_with_anchors(
@@ -1204,6 +1269,7 @@ pub fn one_hop_with_query_spans(
         seed_filter,
         merge_distance,
         max_chain_gap,
+        min_chain_ratio,
         sequence_index,
         false,
     )?
@@ -1214,6 +1280,7 @@ pub fn one_hop_with_query_spans(
 
 /// [`one_hop_with_query_spans`] that also returns the syncmer anchors of
 /// each homolog's chain when `keep_anchors` is set (empty otherwise).
+/// `min_chain_ratio` is the threshold of [`retain_chain_ratio`].
 #[allow(clippy::too_many_arguments)]
 pub fn one_hop_with_anchors(
     syng_index: &SyngIndex,
@@ -1229,29 +1296,15 @@ pub fn one_hop_with_anchors(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_chain_ratio: f64,
     sequence_index: &UnifiedSequenceIndex,
     keep_anchors: bool,
 ) -> io::Result<Vec<(HomologousInterval, (u64, u64), Vec<Anchor>)>> {
     use std::time::Instant;
     check_max_chain_gap(max_chain_gap)?;
     let prof = std::env::var("SYNG_PROFILE").is_ok();
-    let t0 = Instant::now();
-    let hits = syng_index.query_region_with_anchors_ext_visited_seed_filtered(
-        query_name,
-        query_start,
-        query_end,
-        padding,
-        query_extension,
-        visited_nodes,
-        seed_filter,
-    )?;
-    if prof {
-        eprintln!("PROF emit={:?} hits={}", t0.elapsed(), hits.len());
-    }
     let syncmer_len = (syng_index.params.w + syng_index.params.k) as u64;
     let query_range_len = query_end.saturating_sub(query_start);
-    let t1 = Instant::now();
-    let total_anchors: usize = hits.iter().map(|h| h.anchors.len()).sum();
     let chain_gap = query_scaled_chain_limits(
         query_range_len,
         extend_budget,
@@ -1269,39 +1322,68 @@ pub fn one_hop_with_anchors(
         syng_index.params.k as u64,
         min_chain_anchors,
     );
-    let hits = chain_anchors_with_sweepga_scaffold_mass(
-        hits,
-        syncmer_len,
-        chain_gap,
-        (effective_min as u64).saturating_mul(syncmer_len),
-    )?;
-    let hits = split_off_band(hits, chain_gap, syncmer_len);
-    let pre_filter = hits.len();
+    // Later searches: one syncmer less each, down to `rescue_walk_anchors`
+    let shorter = match seed_filter.rescue_walk_anchors {
+        0 => 0..0,
+        n => n..seed_filter.walk_anchors,
+    };
+    // They must see the nodes that the first search marks as visited
+    let visited_before = (!shorter.is_empty()).then(|| visited_nodes.as_deref().cloned()).flatten();
     // Chain query-extent = a_last.query_pos + syncmer_len - a_first.query_pos.
     // Threshold in bp; 0 means "no extent filter".
     let min_chain_extent_bp = (query_range_len as f64 * min_chain_fraction.max(0.0)) as u64;
-    let hits: Vec<HomologousIntervalWithAnchors> = hits
-        .into_iter()
-        .filter(|h| {
-            if h.anchors.len() < effective_min {
-                return false;
-            }
-            if min_chain_extent_bp == 0 {
-                return true;
-            }
-            let mut qmin = u64::MAX;
-            let mut qmax = 0u64;
-            for a in &h.anchors {
-                qmin = qmin.min(a.query_pos);
-                qmax = qmax.max(a.query_pos);
-            }
-            let extent = qmax.saturating_sub(qmin).saturating_add(syncmer_len);
-            extent >= min_chain_extent_bp
-        })
-        .collect();
-    if prof {
-        eprintln!(
-            "PROF chain_anchors={:?} total_anchors={} chains={} after_filter={} (min_anchors={} eff={} min_frac={} min_bp={} chain_gap={})",
+    let passes = |h: &HomologousIntervalWithAnchors| {
+        if h.anchors.len() < effective_min {
+            return false;
+        }
+        if min_chain_extent_bp == 0 {
+            return true;
+        }
+        let mut qmin = u64::MAX;
+        let mut qmax = 0u64;
+        for a in &h.anchors {
+            qmin = qmin.min(a.query_pos);
+            qmax = qmax.max(a.query_pos);
+        }
+        let extent = qmax.saturating_sub(qmin).saturating_add(syncmer_len);
+        extent >= min_chain_extent_bp
+    };
+    let search = |walk_anchors,
+                  visited: Option<&mut FxHashSet<u32>>,
+                  only: Option<&FxHashSet<String>>| {
+        let t0 = Instant::now();
+        let mut hits = syng_index.query_region_with_anchors_ext_visited_seed_filtered(
+            query_name,
+            query_start,
+            query_end,
+            padding,
+            query_extension,
+            visited,
+            SyngSeedFilter {
+                walk_anchors,
+                ..seed_filter
+            },
+        )?;
+        if let Some(only) = only {
+            hits.retain(|h| only.contains(&haplotype_of(&h.genome)));
+        }
+        let total_anchors: usize = hits.iter().map(|h| h.anchors.len()).sum();
+        let t1 = Instant::now();
+        let hits = chain_anchors_with_sweepga_scaffold_mass(
+            hits,
+            syncmer_len,
+            chain_gap,
+            (effective_min as u64).saturating_mul(syncmer_len),
+        )?;
+        let mut hits = split_off_band(hits, chain_gap, syncmer_len);
+        let pre_filter = hits.len();
+        hits.retain(passes);
+        let hits = retain_chain_ratio(hits, min_chain_ratio, syncmer_len);
+        if prof {
+            eprintln!(
+            "PROF walk_anchors={} emit={:?} chain_anchors={:?} total_anchors={} chains={} after_filter={} (min_anchors={} eff={} min_frac={} min_bp={} chain_gap={})",
+            walk_anchors,
+            t1 - t0,
             t1.elapsed(),
             total_anchors,
             pre_filter,
@@ -1312,6 +1394,31 @@ pub fn one_hop_with_anchors(
             min_chain_extent_bp,
             chain_gap,
         );
+        }
+        Ok::<_, io::Error>(hits)
+    };
+    let mut hits = search(seed_filter.walk_anchors, visited_nodes, None)?;
+    if !shorter.is_empty() {
+        let mut missing: FxHashSet<String> = syng_index
+            .name_map
+            .path_to_name
+            .iter()
+            .map(|name| haplotype_of(name))
+            .collect();
+        for h in &hits {
+            missing.remove(&haplotype_of(&h.genome));
+        }
+        for walk_anchors in shorter.rev() {
+            if missing.is_empty() {
+                break;
+            }
+            let mut visited = visited_before.clone();
+            let found = search(walk_anchors, visited.as_mut(), Some(&missing))?;
+            for h in &found {
+                missing.remove(&haplotype_of(&h.genome));
+            }
+            hits.extend(found);
+        }
     }
     let t2 = Instant::now();
     let hits = dedupe_strand_overlaps(hits);
@@ -1620,6 +1727,7 @@ pub fn query_transitive_ext(
         SyngSeedFilter::default(),
         merge_distance,
         DEFAULT_MAX_CHAIN_GAP_BP,
+        0.0,
         sequence_index,
     )
 }
@@ -1641,6 +1749,7 @@ pub fn query_transitive_ext_with_seed_filter(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_chain_ratio: f64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<HomologousInterval>> {
     let hits = query_transitive_with_sources(
@@ -1657,6 +1766,7 @@ pub fn query_transitive_ext_with_seed_filter(
         seed_filter,
         merge_distance,
         max_chain_gap,
+        min_chain_ratio,
         sequence_index,
     )?;
     Ok(merge_nearby_on_same_path(
@@ -1682,6 +1792,7 @@ pub fn query_transitive_with_sources(
     seed_filter: SyngSeedFilter,
     merge_distance: i32,
     max_chain_gap: u64,
+    min_chain_ratio: f64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<(HomologousInterval, (String, u64, u64))>> {
     check_max_chain_gap(max_chain_gap)?;
@@ -1722,6 +1833,7 @@ pub fn query_transitive_with_sources(
                 seed_filter,
                 merge_distance,
                 max_chain_gap,
+                min_chain_ratio,
                 sequence_index,
             )
             .map_err(|e| {
@@ -2355,6 +2467,37 @@ mod tests {
         assert!(!out.is_empty());
         let max_len = out.iter().map(|iv| iv.anchors.len()).max().unwrap();
         assert!(max_len >= 3);
+    }
+
+    #[test]
+    fn retain_chain_ratio_keeps_copies_and_pieces_and_drops_repeats() {
+        // s#1: two gene copies, a repeat under them, a long paralog piece, and
+        // a piece of the homolog past them; s#2 has only its own best chain.
+        let hits = [
+            ("s#1#a", 0, 100, 100),
+            ("s#1#b", 0, 90, 100),
+            ("s#1#repeat", 1000, 3, 100),
+            ("s#1#paralog", 1000, 6, 1000),
+            ("s#1#piece", 20000, 3, 100),
+            ("s#2#a", 1000, 3, 100),
+        ]
+        .map(|(genome, q, n, step)| HomologousIntervalWithAnchors {
+            genome: genome.into(),
+            start: 0,
+            end: 1000,
+            strand: '+',
+            anchors: (0..n).map(|i| mk_anchor(q + i * step, i * step)).collect(),
+        })
+        .to_vec();
+        let kept = |r| {
+            let v = retain_chain_ratio(hits.clone(), r, TEST_SYNCMER_LEN);
+            v.into_iter().map(|h| h.genome).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(0.0).len(), 6);
+        assert_eq!(
+            kept(0.1),
+            ["s#1#a", "s#1#b", "s#1#paralog", "s#1#piece", "s#2#a"]
+        );
     }
 
     #[test]

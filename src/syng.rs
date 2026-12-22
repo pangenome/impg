@@ -163,7 +163,8 @@ pub struct SampledPositionBuildStats {
 }
 
 pub const DEFAULT_POSITION_SAMPLE_RATE: u32 = 256;
-pub const DEFAULT_WALK_SEED_ANCHORS: usize = 5;
+pub const DEFAULT_WALK_SEED_ANCHORS: usize = 4;
+pub const DEFAULT_RESCUE_WALK_SEED_ANCHORS: usize = 2;
 
 fn syng_sidecar_path(prefix: &str, suffix: &str) -> String {
     if prefix.ends_with(".syng") {
@@ -2030,6 +2031,9 @@ pub struct SyngSeedFilter {
     /// seeding candidate ranges while still allowing divergent homologs
     /// to chain through short exact walks.
     pub walk_anchors: usize,
+    /// Further searches with one syncmer less each, down to this many, only
+    /// for the haplotypes without a homolog so far. 0 disables them.
+    pub rescue_walk_anchors: usize,
 }
 
 impl Default for SyngSeedFilter {
@@ -2038,6 +2042,7 @@ impl Default for SyngSeedFilter {
             max_occurrences: None,
             drop_top_fraction: 0.0,
             walk_anchors: 1,
+            rescue_walk_anchors: 0,
         }
     }
 }
@@ -6609,6 +6614,7 @@ mod tests {
                     max_occurrences: None,
                     drop_top_fraction: 0.0005,
                     walk_anchors: 3,
+                    rescue_walk_anchors: 0,
                 },
             )
             .unwrap();
@@ -6669,6 +6675,7 @@ mod tests {
             max_occurrences: None,
             drop_top_fraction: 0.0005,
             walk_anchors: 3,
+            rescue_walk_anchors: 0,
         };
 
         let one_thread = rayon::ThreadPoolBuilder::new()

@@ -509,8 +509,11 @@ filter; raise it to require a chain to cover that fraction of the query
 window), and the seed-frequency filters
 `--syng-seed-max-occurrences` / `--syng-seed-drop-top-fraction`.
 By default syng query drops the top 0.05% most frequent query-local seed
-syncmers, seeds ranges from bounded exact GBWT walk seeds of five
-syncmers (`--syng-seed-walk-anchors`; set `3` for more sensitive seeds),
+syncmers, seeds ranges from bounded exact GBWT walk seeds of four
+syncmers (`--syng-seed-walk-anchors`), searches again with seeds of three
+and then two for the haplotypes without a homolog (`--syng-seed-rescue-anchors`), drops
+short chains with few anchors next to better ones of the same haplotype
+(`--syng-min-chain-ratio`, default `0.1`),
 and does not use a fixed absolute occurrence cap; set
 `--syng-seed-max-occurrences` only when a hard panel-specific ceiling is
 desired. High-frequency syncmers are ignored only while seeding candidate
