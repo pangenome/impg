@@ -1944,24 +1944,27 @@ impl Impg {
         )
     }
 
-    /// CIGAR of the first and last overlapping segments, with the segments between
-    /// them as one `I` and one `D` run: same projected borders, no middle alignment.
+    /// CIGAR of the segments that the range cuts (`cut`: first, last), with the rest
+    /// as one `I` and one `D` run: same projected borders, no other alignment.
     fn process_edge_tracepoints(
         &self,
         alignment: &OneAlnAlignment,
         metadata: &QueryMetadata,
         target_id: u32,
         subset: &SubsettingResult,
+        cut: (bool, bool),
         sequence_index: &UnifiedSequenceIndex,
     ) -> Vec<CigarOp> {
         let n = alignment.tracepoints.len();
-        let first = subset.segment(subset.first_idx, subset.first_segment_info);
-        let last = subset.segment(subset.last_idx, subset.last_segment_info);
+        let first = cut.0.then(|| subset.segment(subset.first_idx, subset.first_segment_info));
+        let last = cut.1.then(|| subset.segment(subset.last_idx, subset.last_segment_info));
         let spans = |s: &SubsettingResult| {
             let (scan_lo, scan_hi, proj_lo, proj_hi) = s.bounds(n, metadata);
             (scan_hi - scan_lo, proj_hi - proj_lo)
         };
-        let ((scan, proj), (scan_f, proj_f), (scan_l, proj_l)) = (spans(subset), spans(&first), spans(&last));
+        let (scan, proj) = spans(subset);
+        let (scan_f, proj_f) = first.as_ref().map_or((0, 0), spans);
+        let (scan_l, proj_l) = last.as_ref().map_or((0, 0), spans);
         let (scan_mid, proj_mid) = (scan - scan_f - scan_l, proj - proj_f - proj_l);
         let (q_mid, t_mid) = if metadata.is_reversed() { (scan_mid, proj_mid) } else { (proj_mid, scan_mid) };
 
@@ -1969,15 +1972,20 @@ impl Impg {
         let descending = metadata.strand() == Strand::Reverse
             && matches!(alignment.mode_data, TracepointModeData::Fastga { .. });
         let (lo, hi) = if descending { (&last, &first) } else { (&first, &last) };
-        let mut cigar = self.process_subset_tracepoints(alignment, metadata, target_id, lo, sequence_index);
+        let align = |s: &Option<SubsettingResult>| {
+            s.as_ref().map_or_else(Vec::new, |s| {
+                self.process_subset_tracepoints(alignment, metadata, target_id, s, sequence_index)
+            })
+        };
+        let mut cigar = align(lo);
         push_cigar_run(&mut cigar, q_mid.into(), 'I');
         push_cigar_run(&mut cigar, t_mid.into(), 'D');
-        cigar.extend(self.process_subset_tracepoints(alignment, metadata, target_id, hi, sequence_index));
+        cigar.extend(align(hi));
         cigar
     }
 
     /// Without `need_cigar` and an identity threshold, tracepoint alignments are
-    /// realigned only at the two borders and the returned CIGAR is not usable.
+    /// realigned only where the range cuts them and the returned CIGAR is not usable.
     #[allow(clippy::too_many_arguments)]
     fn project_overlapping_interval(
         &self,
@@ -2036,11 +2044,13 @@ impl Impg {
             // Reconstruct CIGAR from subset tracepoints
             // Note: When last_idx is the actual last tracepoint, process_subset_tracepoints
             // uses metadata boundaries to handle the potentially shorter last segment correctly
+            let cut_ends = (metadata.target_start < range_start, metadata.target_end > range_end);
+            let cut = if subset.scan_dir == 1 { cut_ends } else { (cut_ends.1, cut_ends.0) };
             let edges_only = !need_cigar
                 && min_gap_compressed_identity.is_none()
-                && subset.last_idx - subset.first_idx > 1;
+                && subset.last_idx - subset.first_idx + 1 > cut.0 as usize + cut.1 as usize;
             let cigar_ops = if edges_only {
-                self.process_edge_tracepoints(&alignment, metadata, target_id, &subset, sequence_index)
+                self.process_edge_tracepoints(&alignment, metadata, target_id, &subset, cut, sequence_index)
             } else {
                 self.process_subset_tracepoints(&alignment, metadata, target_id, &subset, sequence_index)
             };
