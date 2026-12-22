@@ -1570,7 +1570,7 @@ dependencies = [
  "sweepga",
  "syng-rs",
  "tempfile",
- "tpa",
+ "tpa 0.1.0 (git+https://github.com/AndreaGuarracino/tpa?rev=a81142d7d12114c19999d1ba248f378b54e0e110)",
  "tracepoints",
  "wfmash-rs",
  "zstd",
@@ -3136,7 +3136,7 @@ dependencies = [
  "rayon",
  "rust-htslib",
  "tempfile",
- "tpa",
+ "tpa 0.1.0 (git+https://github.com/AndreaGuarracino/tpa?rev=5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c)",
  "wfmash-rs",
 ]
 
@@ -3345,6 +3345,22 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 name = "tpa"
 version = "0.1.0"
 source = "git+https://github.com/AndreaGuarracino/tpa?rev=5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c#5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c"
+dependencies = [
+ "bgzip",
+ "env_logger",
+ "flate2",
+ "lib_wfa2",
+ "log",
+ "noodles 0.100.0",
+ "rayon",
+ "tracepoints",
+ "zstd",
+]
+
+[[package]]
+name = "tpa"
+version = "0.1.0"
+source = "git+https://github.com/AndreaGuarracino/tpa?rev=a81142d7d12114c19999d1ba248f378b54e0e110#a81142d7d12114c19999d1ba248f378b54e0e110"
 dependencies = [
  "bgzip",
  "env_logger",
