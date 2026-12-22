@@ -3115,7 +3115,7 @@ dependencies = [
 [[package]]
 name = "sweepga"
 version = "0.2.0"
-source = "git+https://github.com/pangenome/sweepga?rev=5e09ea7831223c629cd0b3c426e3f1786a1ca2e7#5e09ea7831223c629cd0b3c426e3f1786a1ca2e7"
+source = "git+https://github.com/pangenome/sweepga?rev=29655df3a5abdf998c60619a479fdabd2961aca4#29655df3a5abdf998c60619a479fdabd2961aca4"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3344,7 +3344,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 [[package]]
 name = "tpa"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/tpa?rev=93988387c57a7300cc7a6215f8cd0b4076fb44ac#93988387c57a7300cc7a6215f8cd0b4076fb44ac"
+source = "git+https://github.com/AndreaGuarracino/tpa?rev=5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c#5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c"
 dependencies = [
  "bgzip",
  "env_logger",

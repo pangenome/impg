@@ -55,7 +55,7 @@ onecode = { git = "https://github.com/pangenome/onecode-rs", rev = "2ddd58320889
 syng-rs = { git = "https://github.com/AndreaGuarracino/syng-rs", rev = "ded9495b5b82d861b9cfc577baff1d485f39ddbb", default-features = false }
 # Dependencies for TPA format (for alignments) support
 #tpa = { path = "/home/guarracino/git/tpa" }
-tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "93988387c57a7300cc7a6215f8cd0b4076fb44ac" }
+tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c" }
 # Dependencies for 1ALN and TPA formats (for alignments) support
 lib_wfa2 = { git = "https://github.com/AndreaGuarracino/lib_wfa2", rev = "05aff6313dac58c5fe556591f4a1b1338670121d" }
 #lib_wfa2 = { path = "/home/guarracino/Dropbox/git//lib_wfa2"}
@@ -71,7 +71,7 @@ zstd = { version = "0.13.3", features = ["zstdmt"] }
 gzp = "1.0.1"
 
 # Dependencies for graph building (sweepga + seqwish integration)
-sweepga = { git = "https://github.com/pangenome/sweepga", rev = "5e09ea7831223c629cd0b3c426e3f1786a1ca2e7", default-features = false }
+sweepga = { git = "https://github.com/pangenome/sweepga", rev = "29655df3a5abdf998c60619a479fdabd2961aca4", default-features = false }
 # build.rs copies wfmash and the FastGA utilities next to the impg binary. Both
 # crates export their binary directory as `links` metadata, which cargo passes
 # only to direct dependents (DEP_WFMASH_BINDIR, DEP_FASTGA_BINDIR), so they are
