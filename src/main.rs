@@ -6801,11 +6801,89 @@ fn reject_unused_sweepga_args(cmd: &mut clap::Command, matches: &clap::ArgMatche
     }
 }
 
+/// Alignment options that every command ignores on a SYNG index.
+const ALIGNMENT_INDEX_ARGS: &[&str] = &[
+    "index",
+    "force_reindex",
+    "index_mode",
+    "trace_spacing",
+    "unidirectional",
+];
+
+/// Alignment options that `command` ignores on a SYNG index.
+fn alignment_only_args(command: &str) -> &'static [&'static str] {
+    match command {
+        "query" => &[
+            "transitive_dfs",
+            "min_transitive_len",
+            "min_distance_between_ranges",
+            "min_result_identity",
+            "min_output_length",
+            "subset_sequence_list",
+            "approximate",
+        ],
+        "partition" => &[
+            "transitive_dfs",
+            "max_depth",
+            "min_transitive_len",
+            "min_distance_between_ranges",
+            "min_result_identity",
+            "approximate",
+        ],
+        "refine" | "similarity" => &[
+            "transitive_dfs",
+            "min_transitive_len",
+            "min_distance_between_ranges",
+        ],
+        _ => &[],
+    }
+}
+
+/// Error for the options of the other input type: `--syng-*` on alignments,
+/// alignment-only options on a SYNG index. Both would have no effect.
+fn reject_other_input_args(cmd: &mut clap::Command, matches: &clap::ArgMatches) {
+    let Some((name, matches)) = matches.subcommand() else {
+        return;
+    };
+    let files: Vec<&String> = match matches.try_get_many::<String>("alignment_files") {
+        Ok(files) => files.into_iter().flatten().collect(),
+        Err(_) => return,
+    };
+    let syng = files.len() == 1 && detect_syng_prefix(files[0]).is_some();
+    let cmd = cmd.find_subcommand_mut(name).expect("parsed subcommand");
+    let flags: Vec<String> = cmd
+        .get_arguments()
+        .filter(|a| {
+            let id = a.get_id().as_str();
+            matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+                && if syng {
+                    ALIGNMENT_INDEX_ARGS.contains(&id) || alignment_only_args(name).contains(&id)
+                } else {
+                    id.starts_with("syng_")
+                }
+        })
+        .map(|a| format!("--{}", a.get_long().unwrap_or(a.get_id().as_str())))
+        .collect();
+    if !flags.is_empty() {
+        let (needs, input) = if syng {
+            ("alignments (PAF, .1aln or .tpa)", "a SYNG index")
+        } else {
+            ("a SYNG index", "alignments")
+        };
+        cmd.error(
+            clap::error::ErrorKind::ArgumentConflict,
+            format!("only for {needs}, but the input is {input}: {}", flags.join(", ")),
+        )
+        .exit();
+    }
+}
+
 fn run() -> io::Result<()> {
     let mut cmd = adapt_sweepga_args(Args::command());
     cmd.build();
     let matches = cmd.clone().get_matches();
     reject_unused_sweepga_args(&mut cmd, &matches);
+    reject_other_input_args(&mut cmd, &matches);
     let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if let Some(aln) = args.aln_opts_mut() {
         if let Err(e) = resolve_aligner_shorthand(&mut aln.sw) {
@@ -7256,26 +7334,6 @@ fn run() -> io::Result<()> {
                 info!("Exclude BED {}: {} ranges", region_filter.exclude_bed.as_deref().unwrap(), bed.len());
             }
             if let Some(ref syng_prefix) = effective_syng {
-                // The syng backend has its own transitive machinery and does not
-                // honor the alignment-backend transitive options; warn rather
-                // than silently no-op them.
-                let mut ignored_transitive_opts: Vec<&str> = Vec::new();
-                if query.transitive_opts.transitive_dfs {
-                    ignored_transitive_opts.push("--transitive-dfs");
-                }
-                if query.transitive_opts.effective_min_transitive_len() != 101 {
-                    ignored_transitive_opts.push("--min-transitive-len");
-                }
-                if query.transitive_opts.min_distance_between_ranges != 10 {
-                    ignored_transitive_opts.push("--min-distance-between-ranges");
-                }
-                if !ignored_transitive_opts.is_empty() {
-                    warn!(
-                        "syng index input ignores these alignment-backend transitive options, which have no effect here: {}",
-                        ignored_transitive_opts.join(", ")
-                    );
-                }
-
                 // Validate that alignment files are NOT also provided
                 // (conflicts_with_all handles this at clap level, but be explicit)
 
