@@ -715,6 +715,19 @@ struct SubsettingResult {
 }
 
 impl SubsettingResult {
+    /// The subset holding only the overlapping segment `idx`.
+    fn segment(&self, idx: usize, info: (i32, i32, i32, i32, i32, i32)) -> Self {
+        SubsettingResult {
+            first_idx: idx,
+            last_idx: idx,
+            first_query_pos: info.0,
+            last_query_pos: info.0 + info.1,
+            first_segment_info: info,
+            last_segment_info: info,
+            ..*self
+        }
+    }
+
     /// Compute normalized `(scan_start, scan_end, proj_lo, proj_hi)` bounds for the subset.
     /// When the subset reaches the last tracepoint (`tracepoints_len - 1`), clamp the trailing
     /// endpoint along `scan_dir` / `project_dir` to the exact metadata boundary.
@@ -1931,6 +1944,49 @@ impl Impg {
         )
     }
 
+    /// CIGAR of the segments that the range cuts (`cut`: first, last), with the rest
+    /// as one `I` and one `D` run: same projected borders, no other alignment.
+    fn process_edge_tracepoints(
+        &self,
+        alignment: &OneAlnAlignment,
+        metadata: &QueryMetadata,
+        target_id: u32,
+        subset: &SubsettingResult,
+        cut: (bool, bool),
+        sequence_index: &UnifiedSequenceIndex,
+    ) -> Vec<CigarOp> {
+        let n = alignment.tracepoints.len();
+        let first = cut.0.then(|| subset.segment(subset.first_idx, subset.first_segment_info));
+        let last = cut.1.then(|| subset.segment(subset.last_idx, subset.last_segment_info));
+        let spans = |s: &SubsettingResult| {
+            let (scan_lo, scan_hi, proj_lo, proj_hi) = s.bounds(n, metadata);
+            (scan_hi - scan_lo, proj_hi - proj_lo)
+        };
+        let (scan, proj) = spans(subset);
+        let (scan_f, proj_f) = first.as_ref().map_or((0, 0), spans);
+        let (scan_l, proj_l) = last.as_ref().map_or((0, 0), spans);
+        let (scan_mid, proj_mid) = (scan - scan_f - scan_l, proj - proj_f - proj_l);
+        let (q_mid, t_mid) = if metadata.is_reversed() { (scan_mid, proj_mid) } else { (proj_mid, scan_mid) };
+
+        // CIGARs follow the original target; reverse FastGA segments run against it
+        let descending = metadata.strand() == Strand::Reverse
+            && matches!(alignment.mode_data, TracepointModeData::Fastga { .. });
+        let (lo, hi) = if descending { (&last, &first) } else { (&first, &last) };
+        let align = |s: &Option<SubsettingResult>| {
+            s.as_ref().map_or_else(Vec::new, |s| {
+                self.process_subset_tracepoints(alignment, metadata, target_id, s, sequence_index)
+            })
+        };
+        let mut cigar = align(lo);
+        push_cigar_run(&mut cigar, q_mid.into(), 'I');
+        push_cigar_run(&mut cigar, t_mid.into(), 'D');
+        cigar.extend(align(hi));
+        cigar
+    }
+
+    /// Without `need_cigar` and an identity threshold, tracepoint alignments are
+    /// realigned only where the range cuts them and the returned CIGAR is not usable.
+    #[allow(clippy::too_many_arguments)]
     fn project_overlapping_interval(
         &self,
         metadata: &QueryMetadata,
@@ -1939,6 +1995,7 @@ impl Impg {
         range_end: i32,
         sequence_index: Option<&UnifiedSequenceIndex>,
         min_gap_compressed_identity: Option<f64>,
+        need_cigar: bool,
     ) -> Option<(Interval<u32>, Vec<CigarOp>, Interval<u32>)> {
         // Check if this is a tracepoint file that supports subsetting
         let file_index = metadata.alignment_file_index as usize;
@@ -1987,13 +2044,16 @@ impl Impg {
             // Reconstruct CIGAR from subset tracepoints
             // Note: When last_idx is the actual last tracepoint, process_subset_tracepoints
             // uses metadata boundaries to handle the potentially shorter last segment correctly
-            let cigar_ops = self.process_subset_tracepoints(
-                &alignment,
-                metadata,
-                target_id,
-                &subset,
-                sequence_index,
-            );
+            let cut_ends = (metadata.target_start < range_start, metadata.target_end > range_end);
+            let cut = if subset.scan_dir == 1 { cut_ends } else { (cut_ends.1, cut_ends.0) };
+            let edges_only = !need_cigar
+                && min_gap_compressed_identity.is_none()
+                && subset.last_idx - subset.first_idx + 1 > cut.0 as usize + cut.1 as usize;
+            let cigar_ops = if edges_only {
+                self.process_edge_tracepoints(&alignment, metadata, target_id, &subset, cut, sequence_index)
+            } else {
+                self.process_subset_tracepoints(&alignment, metadata, target_id, &subset, sequence_index)
+            };
 
             // For reversed entries, the CIGAR was reconstructed in the original alignment
             // perspective. Invert it to the metadata's (reversed) perspective so that
@@ -2771,6 +2831,7 @@ impl Impg {
                         range_end,
                         sequence_index,
                         min_gap_compressed_identity,
+                        store_cigar,
                     )
                 };
 
@@ -3027,6 +3088,7 @@ impl Impg {
                                 overlap_range.1,
                                 sequence_index,
                                 min_gap_compressed_identity,
+                                store_cigar,
                             )
                         };
                         projection_result.and_then(
@@ -3232,6 +3294,7 @@ impl Impg {
                                                 overlap_end,
                                                 sequence_index,
                                                 min_gap_compressed_identity,
+                                                store_cigar,
                                             )
                                         };
 
@@ -4799,15 +4862,25 @@ mod tests {
             };
 
         use tpa::TracepointType as T;
-        for tp_type in [T::Standard, T::Variable, T::Mixed, T::Fastga, T::FastgaNoDiff] {
-            let tpa_path = dir.join(format!("{tp_type:?}.tpa"));
+        // Complexity 5 gives more than two segments, realigned only at the borders; FastGA has them at 50
+        for (tp_type, max_complexity) in [
+            (T::Standard, 50),
+            (T::Variable, 50),
+            (T::Mixed, 50),
+            (T::Standard, 5),
+            (T::Variable, 5),
+            (T::Mixed, 5),
+            (T::Fastga, 50),
+            (T::FastgaNoDiff, 50),
+        ] {
+            let tpa_path = dir.join(format!("{tp_type:?}.{max_complexity}.tpa"));
             let tpa_str = tpa_path.to_string_lossy().into_owned();
             tpa::paf_to_tpa(
                 paf_path.to_str().unwrap(),
                 tpa_path.to_str().unwrap(),
                 tpa::CompressionConfig {
                     tp_type,
-                    max_complexity: 50,
+                    max_complexity,
                     ..tpa::CompressionConfig::default()
                 },
             )
@@ -4848,10 +4921,15 @@ mod tests {
                     &tpa_impg,
                     tpa_impg.query(tpa_tid, start, end, false, None, Some(&seq_index_uni), false),
                 );
+                let full = normalize_results(
+                    &tpa_impg,
+                    tpa_impg.query(tpa_tid, start, end, true, None, Some(&seq_index_uni), false),
+                );
                 assert_eq!(
                     actual, expected,
-                    "{tp_type:?} projection diverged for {seq_name}:{start}-{end}"
+                    "{tp_type:?} {max_complexity} projection diverged for {seq_name}:{start}-{end}, full CIGAR: {full:?}"
                 );
+                assert_eq!(actual, full, "{tp_type:?} borders differ from the full CIGAR");
 
                 // Approximate mode must preserve self-interval forward orientation
                 // (`qs < qe`), reverse-strand projected orientation (`qs > qe`), and
