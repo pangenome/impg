@@ -269,9 +269,14 @@ Important CLI defaults in `src/main.rs`:
 - `--syng-min-chain-anchors 20` as a cap on the adaptive threshold; `0`
   disables anchor-count filtering
 - `--syng-min-chain-fraction 0.0`
+- `--syng-min-chain-ratio 0.1`: drops a chain with fewer than 0.1 times the
+  anchors of the best chain of its haplotype, when it spans less than 5 kb of
+  the query and better chains cover at least half of that span
 - `--syng-seed-drop-top-fraction 0.0005`
 - `--syng-seed-max-occurrences 0` (disabled)
-- `--syng-seed-walk-anchors 5`
+- `--syng-seed-walk-anchors 4`
+- `--syng-seed-rescue-anchors 2`: further searches with one syncmer less per
+  seed each, down to 2, only for the haplotypes without a homolog so far
 - boundary realignment is enabled by default and requires `--sequence-files` or
   `--sequence-list`; `--syng-raw` disables it and emits raw syncmer-resolution
   intervals.

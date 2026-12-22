@@ -4397,6 +4397,15 @@ struct SyngQueryOpts {
     #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MIN_CHAIN_ANCHORS)]
     syng_min_chain_anchors: usize,
 
+    /// Drop a syng chain with fewer than this fraction (0.0 to 1.0) of the
+    /// anchors of the best chain of the same haplotype, when it spans less
+    /// than 5 kb of the query and better chains of the haplotype cover that
+    /// part. It removes dispersed repeat copies and keeps the copies of a
+    /// multi-copy gene and the pieces of a split homolog. 0 disables it.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = impg::syng_transitive::DEFAULT_MIN_CHAIN_RATIO)]
+    syng_min_chain_ratio: f64,
+
     /// Minimum chain query-extent as a fraction of the queried
     /// range (0.0 to 1.0). Chains whose anchor span on the query
     /// axis covers less than `fraction × query_range_len` are
@@ -4425,15 +4434,21 @@ struct SyngQueryOpts {
     #[clap(long, value_parser, default_value_t = 0)]
     syng_seed_max_occurrences: u32,
 
-    /// Consecutive syncmers per bounded exact GBWT walk seed. Default
-    /// 5 prevents isolated high-copy syncmers from seeding ranges, but
-    /// a seed then needs about 5 adjacent identical syncmers: on yeast
-    /// at 87% identity (S. paradoxus vs S. cerevisiae) 0.17% of seeds
-    /// hit. Set 3, or 1 with a shorter syncmer length, for divergent
-    /// homologs, at the cost of more off-target ranges.
+    /// Consecutive syncmers per bounded exact GBWT walk seed. The default
+    /// prevents isolated high-copy syncmers from seeding ranges, but a
+    /// seed then needs that many adjacent identical syncmers. Set 3, or 1
+    /// with a shorter syncmer length, for divergent homologs, at the cost
+    /// of more off-target ranges.
     #[arg(help_heading = "Syng input")]
     #[clap(long, value_parser, default_value_t = impg::syng::DEFAULT_WALK_SEED_ANCHORS)]
     syng_seed_walk_anchors: usize,
+
+    /// Further searches with one syncmer less per seed each, down to this
+    /// many, only for the haplotypes without a homolog so far. No effect
+    /// unless smaller than --syng-seed-walk-anchors. 0 disables them.
+    #[arg(help_heading = "Syng input")]
+    #[clap(long, value_parser, default_value_t = impg::syng::DEFAULT_RESCUE_WALK_SEED_ANCHORS)]
+    syng_seed_rescue_anchors: usize,
 }
 
 /// Seed filter from the `--syng-seed-*` options of `impg query` and `impg map`.
@@ -4452,6 +4467,7 @@ fn syng_seed_filter(
         max_occurrences: (max_occurrences > 0).then_some(max_occurrences),
         drop_top_fraction,
         walk_anchors: walk_anchors.max(1),
+        rescue_walk_anchors: 0,
     })
 }
 
@@ -4462,6 +4478,10 @@ impl SyngQueryOpts {
             self.syng_seed_max_occurrences,
             self.syng_seed_walk_anchors,
         )
+        .map(|f| impg::syng::SyngSeedFilter {
+            rescue_walk_anchors: self.syng_seed_rescue_anchors,
+            ..f
+        })
     }
 
     /// The SYNG index at `prefix` queried with the one-hop query of `impg
@@ -4486,6 +4506,7 @@ impl SyngQueryOpts {
                 min_chain_fraction: self.syng_min_chain_fraction,
                 seed_filter,
                 max_chain_gap: self.syng_max_chain_gap,
+                min_chain_ratio: self.syng_min_chain_ratio,
             },
         ))
     }
@@ -7267,6 +7288,7 @@ fn run() -> io::Result<()> {
                 syng_max_chain_gap,
                 syng_min_chain_anchors,
                 syng_min_chain_fraction,
+                syng_min_chain_ratio,
                 ..
             } = syng;
 
@@ -7518,6 +7540,7 @@ fn run() -> io::Result<()> {
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
                                     syng_max_chain_gap,
+                                    syng_min_chain_ratio,
                                     sequence_index.as_ref().unwrap(),
                                 )?
                             } else {
@@ -7597,6 +7620,7 @@ fn run() -> io::Result<()> {
                                         syng_seed_filter,
                                         query.effective_merge_distance(),
                                         syng_max_chain_gap,
+                                        syng_min_chain_ratio,
                                         seq_idx,
                                     )?
                                 } else {
@@ -7693,6 +7717,7 @@ fn run() -> io::Result<()> {
                                             syng_seed_filter,
                                             query.effective_merge_distance(),
                                             syng_max_chain_gap,
+                                            syng_min_chain_ratio,
                                             sequence_index.as_ref().unwrap(),
                                         )?
                                         } else {
@@ -7787,6 +7812,7 @@ fn run() -> io::Result<()> {
                                         syng_seed_filter,
                                         query.effective_merge_distance(),
                                         syng_max_chain_gap,
+                                        syng_min_chain_ratio,
                                         sequence_index.as_ref().unwrap(),
                                     )?
                                 } else {
@@ -7870,6 +7896,7 @@ fn run() -> io::Result<()> {
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
                                     syng_max_chain_gap,
+                                    syng_min_chain_ratio,
                                     seq_idx,
                                 )?
                             } else {
@@ -7917,6 +7944,7 @@ fn run() -> io::Result<()> {
                                     syng_seed_filter,
                                     query.effective_merge_distance(),
                                     syng_max_chain_gap,
+                                    syng_min_chain_ratio,
                                     seq_idx,
                                 )?
                             } else {
@@ -8550,6 +8578,7 @@ fn run() -> io::Result<()> {
                     min_chain_fraction: syng.syng_min_chain_fraction,
                     seed_filter,
                     max_chain_gap: syng.syng_max_chain_gap,
+                    min_chain_ratio: syng.syng_min_chain_ratio,
                 };
                 run_refine_command(&wrapper, &refine, Some(syng_refine))?;
             } else {

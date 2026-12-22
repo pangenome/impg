@@ -98,6 +98,7 @@ fn test_syng_max_chain_gap_splits_distant_repeat_copies() {
             impg::syng::SyngSeedFilter::default(),
             0,
             max_chain_gap,
+            0.0,
             &sequence_index,
         )
         .unwrap()
@@ -144,6 +145,7 @@ fn test_syng_max_chain_gap_splits_distant_repeat_copies() {
         impg::syng::SyngSeedFilter::default(),
         0,
         0,
+        0.0,
         &sequence_index,
     );
     assert_eq!(
