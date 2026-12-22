@@ -5764,7 +5764,8 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(flatten)]
         alignment: AlignmentOpts,
 
-        // Required with a SYNG index, for the realignment of homolog edges
+        // Required with a SYNG index, for the realignment of homolog edges, and
+        // for --use-BFS on .1aln/.tpa
         #[clap(flatten)]
         sequence: SequenceOpts,
 
@@ -9528,7 +9529,7 @@ fn run() -> io::Result<()> {
                 )));
             }
             let syng_prefix = resolve_syng_prefix(&alignment);
-            let config = depth::DepthConfig {
+            let mut config = depth::DepthConfig {
                 transitive,
                 transitive_dfs: transitive_opts.transitive_dfs,
                 max_depth: transitive_opts.max_depth,
@@ -9536,6 +9537,7 @@ fn run() -> io::Result<()> {
                 min_distance_between_ranges: transitive_opts.min_distance_between_ranges,
                 merge_adjacent,
                 use_cigar_bfs: use_bfs,
+                sequence_index: None,
                 // A SYNG query finds the homologs of any sequence
                 bidirectional_index: syng_prefix.is_some() || !alignment.unidirectional,
             };
@@ -9599,6 +9601,17 @@ fn run() -> io::Result<()> {
                 )?;
             } else {
                 let alignment_files = resolve_alignment_files(&alignment)?;
+                let has_tracepoints = alignment_files
+                    .iter()
+                    .any(|f| f.ends_with(".1aln") || f.ends_with(".tpa"));
+                let sequence_index = if use_bfs && has_tracepoints {
+                    Some(sequence.build_sequence_index()?.ok_or_else(|| {
+                        invalid("Sequence files are required for depth --use-BFS on tracepoint alignment files (.1aln/.tpa). Use --sequence-files or --sequence-list".to_string())
+                    })?)
+                } else {
+                    None
+                };
+                config.sequence_index = sequence_index.as_ref();
                 let impg = initialize_index(&common, &alignment, &alignment_files, Vec::new(), false)?;
                 run_depth_command(
                     &impg,

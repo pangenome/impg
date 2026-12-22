@@ -14,6 +14,7 @@
 
 use crate::impg::SortedRanges;
 use crate::impg_index::{ImpgIndex, RawAlignmentInterval};
+use crate::sequence_index::UnifiedSequenceIndex;
 use bitvec::prelude::*;
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info};
@@ -23,7 +24,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufWriter, Write};
 
 /// How homologs are searched, in every mode.
-pub struct DepthConfig {
+pub struct DepthConfig<'a> {
     pub transitive: bool,
     pub transitive_dfs: bool,
     pub max_depth: u16,
@@ -34,12 +35,14 @@ pub struct DepthConfig {
     /// Use the CIGAR-precise query/BFS (`--use-BFS`) instead of raw alignment
     /// extents with linear interpolation
     pub use_cigar_bfs: bool,
+    /// Sequences for `use_cigar_bfs` on tracepoint alignments (.1aln/.tpa)
+    pub sequence_index: Option<&'a UnifiedSequenceIndex>,
     /// The index stores each alignment in the trees of both its sequences
     /// (the default; `--unidirectional` stores it in its target's tree only)
     pub bidirectional_index: bool,
 }
 
-impl DepthConfig {
+impl DepthConfig<'_> {
     fn is_transitive(&self) -> bool {
         self.transitive || self.transitive_dfs
     }
@@ -878,7 +881,7 @@ fn transitive_hits<I: ImpgIndex>(
         None,
         false,
         None,
-        None,
+        config.sequence_index,
         false,
         None,
         false,
@@ -960,7 +963,7 @@ fn is_self_alignment(
 /// What the whole-pangenome mode shares across anchor regions.
 struct GlobalCtx<'a, I: ImpgIndex> {
     impg: &'a I,
-    config: &'a DepthConfig,
+    config: &'a DepthConfig<'a>,
     samples: &'a SampleTable,
     /// Sequences long enough for --min-seq-length
     seq_included: &'a [bool],
@@ -1858,7 +1861,7 @@ fn query_region_depth(
             target_end,
             false,
             None,
-            None,
+            config.sequence_index,
             false,
         )? {
             let query_name = impg.seq_index().name_of(query.metadata)?;
