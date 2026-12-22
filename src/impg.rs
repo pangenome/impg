@@ -1944,11 +1944,6 @@ impl Impg {
         )
     }
 
-    fn has_tracepoints(&self, metadata: &QueryMetadata) -> bool {
-        let file = &self.alignment_files[metadata.alignment_file_index as usize];
-        matches!(QueryMetadata::get_file_type(file), FileType::OneAln | FileType::Tpa)
-    }
-
     /// CIGAR of the first and last overlapping segments, with the segments between
     /// them as one `I` and one `D` run: same projected borders, no middle alignment.
     fn process_edge_tracepoints(
@@ -1994,8 +1989,16 @@ impl Impg {
         min_gap_compressed_identity: Option<f64>,
         need_cigar: bool,
     ) -> Option<(Interval<u32>, Vec<CigarOp>, Interval<u32>)> {
+        // Check if this is a tracepoint file that supports subsetting
+        let file_index = metadata.alignment_file_index as usize;
+        let alignment_file = &self.alignment_files[file_index];
+        let is_tracepoint_file = matches!(
+            QueryMetadata::get_file_type(alignment_file),
+            FileType::OneAln | FileType::Tpa
+        );
+
         // Try subsetting approach for tracepoint files
-        if let (true, Some(sequence_index)) = (self.has_tracepoints(metadata), sequence_index) {
+        if let (true, Some(sequence_index)) = (is_tracepoint_file, sequence_index) {
             // Pre-filter: coitrees uses closed-interval overlap, but coordinates are half-open.
             // Skip alignments that merely touch at an endpoint (no actual overlap).
             if metadata.target_start >= range_end || metadata.target_end <= range_start {
@@ -2836,16 +2839,13 @@ impl Impg {
         target_id: u32,
         range_start: i32,
         range_end: i32,
-        min_gap_compressed_identity: Option<f64>,
+        _min_gap_compressed_identity: Option<f64>,
         sequence_index: Option<&UnifiedSequenceIndex>,
         cache: &mut FxHashMap<(u32, u64), Vec<CigarOp>>,
     ) {
         if let Some(tree) = self.get_or_load_tree(target_id) {
             tree.query(range_start, range_end, |interval| {
                 let metadata = &interval.metadata;
-                if min_gap_compressed_identity.is_none() && self.has_tracepoints(metadata) {
-                    return; // only the borders are realigned, per query
-                }
                 let cache_key = metadata.cigar_cache_key();
                 cache
                     .entry(cache_key)
@@ -2897,19 +2897,6 @@ impl Impg {
                         let cigar_vec = if store_cigar { cigar_ops } else { Vec::new() };
                         results.push((query_interval, cigar_vec, target_interval));
                     }
-                    return;
-                }
-
-                if !store_cigar && min_gap_compressed_identity.is_none() && self.has_tracepoints(metadata) {
-                    results.extend(self.project_overlapping_interval(
-                        metadata,
-                        target_id,
-                        range_start,
-                        range_end,
-                        sequence_index,
-                        None,
-                        false,
-                    ).map(|(query, _, target)| (query, Vec::new(), target)));
                     return;
                 }
 
