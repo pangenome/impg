@@ -752,3 +752,24 @@ fn test_tpa_query_with_missing_sequence_is_an_error() {
     let output = query(&get_impg_binary(), work_dir, &args);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+/// `depth --use-BFS` realigns tracepoints, so it needs the sequences too.
+#[test]
+fn test_tpa_depth_use_bfs_matches_the_paf_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let work_dir = temp_dir.path();
+    let binary = get_impg_binary();
+    write_fixtures(work_dir);
+    for extra in [&["-r", "t:0-1200"][..], &["-x"]] {
+        let depth = |alignment: &str, sequences: &[&str]| {
+            let args = [&["depth", "--use-BFS", "-a", alignment], extra, sequences].concat();
+            run(&binary, work_dir, &args)
+        };
+        let (tpa, paf) = (depth("a.tpa", &["--sequence-files", "seqs.fa"]), depth("a.paf", &[]));
+        assert!(tpa.status.success(), "{}", String::from_utf8_lossy(&tpa.stderr));
+        assert!(!data_rows(&paf.stdout).is_empty());
+        assert_eq!(data_rows(&tpa.stdout), data_rows(&paf.stdout));
+        let stderr = depth("a.tpa", &[]).stderr;
+        assert!(String::from_utf8_lossy(&stderr).contains("Sequence files are required"));
+    }
+}
