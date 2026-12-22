@@ -1032,6 +1032,8 @@ pub(crate) struct LoadedIndexHeader {
 const MAGIC_V1: &[u8] = b"IMPGIDX1";
 const MAGIC_V2: &[u8] = b"IMPGIDX2";
 const MAGIC_V4: &[u8] = b"IMPGIDX4";
+/// V4 layout; TPA entries hold record positions, not record numbers
+const MAGIC_V5: &[u8] = b"IMPGIDX5";
 
 /// Read the direction an `.impg` index was built in, from its magic and header
 /// only, without the sequence index and the forest map.
@@ -1044,7 +1046,7 @@ pub fn index_built_bidirectional(index_file_path: &str) -> std::io::Result<bool>
         Ok(false)
     } else if magic_buf == MAGIC_V2 {
         Ok(true)
-    } else if magic_buf == MAGIC_V4 {
+    } else if magic_buf == MAGIC_V4 || magic_buf == MAGIC_V5 {
         reader.seek(SeekFrom::Current(8))?; // forest map offset
         let header: IndexHeaderInfo =
             bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())
@@ -1077,13 +1079,25 @@ pub(crate) fn read_index_header<R: std::io::Read + std::io::Seek>(
 ) -> std::io::Result<LoadedIndexHeader> {
     let mut magic_buf = [0u8; 8];
     reader.read_exact(&mut magic_buf)?;
-    if magic_buf != MAGIC_V1 && magic_buf != MAGIC_V2 && magic_buf != MAGIC_V4 {
+    if ![MAGIC_V1, MAGIC_V2, MAGIC_V4, MAGIC_V5].contains(&&magic_buf[..]) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "Invalid magic bytes - not a valid IMPG index file '{}' (got {:?})",
                 index_file_path,
                 String::from_utf8_lossy(&magic_buf)
+            ),
+        ));
+    }
+    let is_tpa = |f: &&String| matches!(QueryMetadata::get_file_type(f), FileType::Tpa);
+    if let Some(tpa) = alignment_files.iter().find(is_tpa).filter(|_| magic_buf != MAGIC_V5) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Index '{}' ({}) stores TPA records by number, as impg did before IMPGIDX5: rebuild it to use '{}'",
+                index_file_path,
+                String::from_utf8_lossy(&magic_buf),
+                tpa
             ),
         ));
     }
@@ -1096,7 +1110,7 @@ pub(crate) fn read_index_header<R: std::io::Read + std::io::Seek>(
     reader.read_exact(&mut offset_buf)?;
     let forest_map_offset = u64::from_le_bytes(offset_buf);
 
-    let header_info: Option<IndexHeaderInfo> = if magic_buf == MAGIC_V4 {
+    let header_info: Option<IndexHeaderInfo> = if magic_buf == MAGIC_V4 || magic_buf == MAGIC_V5 {
         Some(
             bincode::serde::decode_from_std_read(&mut *reader, bincode::config::standard())
                 .map_err(|e| {
@@ -1384,12 +1398,8 @@ impl Impg {
             &TPA_HANDLE,
             file_path,
             |path| {
-                let mut reader = tpa::TpaReader::new(path)
-                    .map_err(|e| format!("Failed to open TPA file '{}': {}", path, e))?;
-                reader
-                    .load_string_table()
-                    .map_err(|e| format!("Failed to load TPA string table '{}': {}", path, e))?;
-                Ok(reader)
+                tpa::TpaReader::new_positional(path)
+                    .map_err(|e| format!("Failed to open TPA file '{}': {}", path, e))
             },
             |handle| f(handle).map_err(|e| e.to_string()),
         )
@@ -1398,15 +1408,15 @@ impl Impg {
     fn get_tpa_alignment(&self, metadata: &QueryMetadata) -> Result<OneAlnAlignment, String> {
         let file_index = metadata.alignment_file_index as usize;
         let alignment_file = &self.alignment_files[file_index];
-        let record_id = metadata.data_offset();
+        let position = metadata.data_offset();
 
         self.with_tpa_reader(file_index, |reader| {
-            TpaParser::fetch_alignment(reader, record_id)
+            TpaParser::fetch_alignment(reader, position)
         })
         .map_err(|e| {
             format!(
-                "Failed to fetch TPA alignment {} from '{}': {}",
-                record_id, alignment_file, e
+                "Failed to fetch TPA alignment at {} from '{}': {}",
+                position, alignment_file, e
             )
         })
     }
@@ -2501,7 +2511,7 @@ impl Impg {
         &self,
         mut writer: W,
     ) -> std::io::Result<()> {
-        const MAGIC: &[u8] = MAGIC_V4;
+        const MAGIC: &[u8] = MAGIC_V5;
         let mut forest_map = ForestMap::new();
 
         // Write magic bytes

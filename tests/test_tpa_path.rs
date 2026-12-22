@@ -134,6 +134,8 @@ fn test_tpa_index_and_query_match_the_paf_path() {
     let binary = get_impg_binary();
     let tpa_path = write_fixtures(work_dir);
     let tpa_arg = tpa_path.to_string_lossy().into_owned();
+    // The writer leaves a `.tpa.idx`: impg must neither need nor rebuild it
+    std::fs::remove_file(work_dir.join("a.tpa.idx")).unwrap();
 
     index_file(&binary, work_dir, &tpa_arg, "tpa.impg");
     index_file(&binary, work_dir, "a.paf", "paf.impg");
@@ -216,6 +218,16 @@ fn test_tpa_index_and_query_match_the_paf_path() {
         tpa_paf, paf_paf,
         "the projected paf row must not depend on the input format"
     );
+
+    assert!(!work_dir.join("a.tpa.idx").exists());
+    // An index from before IMPGIDX5 holds record numbers: refuse it
+    let mut old = std::fs::read(work_dir.join("tpa.impg")).unwrap();
+    old[..8].copy_from_slice(b"IMPGIDX4");
+    std::fs::write(work_dir.join("old.impg"), old).unwrap();
+    let args = ["-a", &tpa_arg, "-i", "old.impg", "--sequence-files", "seqs.fa", "-r", "t:0-1000", "-d", "0"];
+    let output = query(&binary, work_dir, &args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("rebuild it"), "{stderr}");
 }
 
 /// Tracepoint input cannot be turned into CIGARs without the sequences, and
