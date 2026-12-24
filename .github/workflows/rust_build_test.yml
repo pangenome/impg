@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ main ]
 
+# A new push to a PR cancels the run of the push it supersedes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   PORTABLE: 1
@@ -70,6 +75,9 @@ jobs:
         with:
           prefix-key: v2-rust-${{ steps.cpu_sig.outputs.sig }}
           cache-bin: false
+          # Only main saves caches: PR caches (1 GB each) pushed the repo past the
+          # 10 GB limit (11.05 GB on 2026-12-16) and evicted the main entries.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # One compile for build and tests: dev-dependencies change the feature
       # set of shared crates, so a plain `cargo build` here made `cargo test`
