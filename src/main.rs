@@ -12123,7 +12123,7 @@ fn load_or_build_per_file_index(
 
                 // Build index for this single alignment file (no progress bar, tracked at per-file level)
                 let single_file = vec![aln_file.clone()];
-                let impg = build_single_index(
+                build_single_index(
                     &single_file,
                     index_threads,
                     Some(index_path.to_string_lossy().as_ref()),
@@ -12131,11 +12131,6 @@ fn load_or_build_per_file_index(
                     false,
                     bidirectional,
                 )?;
-
-                // Save the index
-                let file = File::create(index_path)?;
-                let mut writer = BufWriter::new(file);
-                impg.serialize_with_forest_map(&mut writer)?;
 
                 debug!("Built index: {:?}", index_path);
 
@@ -12537,11 +12532,7 @@ fn build_single_index(
         )
     })?;
 
-    // Serialize the index with embedded forest map
-    let index_file_path = index_file.clone();
-    let file = File::create(&index_file_path)?;
-    let mut writer = BufWriter::new(file);
-    impg.serialize_with_forest_map(&mut writer)?;
+    impg.save(&index_file)?;
 
     Ok(impg)
 }

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::cmp::{max, min};
 use std::fs::File;
-use std::io::{self, BufReader, Seek, SeekFrom};
+use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tracepoints::{tracepoints_to_cigar_fastga_with_aligner, tracepoints_to_cigar_with_aligner};
@@ -1181,6 +1181,13 @@ pub(crate) fn read_index_header<R: std::io::Read + std::io::Seek>(
     let mut offset_buf = [0u8; 8];
     reader.read_exact(&mut offset_buf)?;
     let forest_map_offset = u64::from_le_bytes(offset_buf);
+    // The offset is written last
+    if forest_map_offset == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Index '{index_file_path}' is incomplete, its writing was interrupted or is still running: rebuild it with `impg index -f`"),
+        ));
+    }
 
     let header_info: Option<IndexHeaderInfo> = if [MAGIC_V4, MAGIC_V5, MAGIC_V6].contains(&&magic_buf[..]) {
         Some(
@@ -2628,6 +2635,23 @@ impl Impg {
         }
         impg.trees = Arc::new(RwLock::new(TreeCache::unbounded(trees)));
         Ok(impg)
+    }
+
+    /// Write the index under a temporary name and rename it, so that no other run sees it incomplete
+    pub fn save(&self, path: &str) -> io::Result<()> {
+        // the counter: two threads can index the same file, when a list names it twice
+        static SAVES: AtomicU64 = AtomicU64::new(0);
+        let tmp = format!("{path}.{}.{}.tmp", std::process::id(), SAVES.fetch_add(1, Ordering::Relaxed));
+        let write = || {
+            let mut writer = BufWriter::new(File::create(&tmp)?);
+            self.serialize_with_forest_map(&mut writer)?;
+            writer.flush()?;
+            std::fs::rename(&tmp, path)
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            io::Error::new(e.kind(), format!("Failed to write index '{path}': {e}"))
+        })
     }
 
     /// Serialize the IMPG index to a writer with embedded forest map
@@ -4617,6 +4641,12 @@ mod tests {
         )
         .expect("the same file list must load");
         assert!(loaded.built_bidirectional);
+
+        // An index whose writing was interrupted has no forest map offset yet.
+        let mut partial = bytes.clone();
+        partial[8..16].fill(0);
+        let err = Impg::load_from_file(std::io::Cursor::new(partial), &files, "idx".to_string(), None).err();
+        assert!(err.unwrap().to_string().contains("incomplete"));
 
         // A different file list is refused rather than reading wrong offsets.
         let mut other = files.clone();
