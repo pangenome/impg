@@ -219,6 +219,52 @@ pub struct QueryMetadata {
     data_bytes: usize,
 }
 
+/// `QueryMetadata` as the trees and the index file hold it, in 28 bytes: the interval gives the target ends
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[repr(C, packed(4))]
+pub struct TreeEntry {
+    query_id: u32,
+    query_start: i32,
+    query_end: i32,
+    alignment_file_index: u32,
+    data_offset: u64,
+    bytes_and_flags: u32, // strand and reversed in the two low bits: high bits take 9 bytes on disk
+}
+
+pub type AlignmentTree = BasicCOITree<TreeEntry, u32>;
+
+impl TreeEntry {
+    pub fn query_id(&self) -> u32 {
+        self.query_id
+    }
+
+    pub(crate) fn new(m: &QueryMetadata) -> Self {
+        Self {
+            query_id: m.query_id,
+            query_start: m.query_start,
+            query_end: m.query_end,
+            alignment_file_index: m.alignment_file_index,
+            data_offset: m.data_offset(),
+            bytes_and_flags: u32::try_from(m.data_bytes << 2).expect("a CIGAR of 1 GB or more")
+                | (m.strand_and_data_offset >> 62) as u32,
+        }
+    }
+
+    /// The full metadata of the entry stored under the interval `first`-`last`
+    pub(crate) fn at(&self, first: i32, last: i32) -> QueryMetadata {
+        QueryMetadata {
+            query_id: self.query_id,
+            target_start: first,
+            target_end: last,
+            query_start: self.query_start,
+            query_end: self.query_end,
+            alignment_file_index: self.alignment_file_index,
+            strand_and_data_offset: self.data_offset | (self.bytes_and_flags as u64) << 62,
+            data_bytes: (self.bytes_and_flags >> 2) as usize,
+        }
+    }
+}
+
 impl QueryMetadata {
     // Constants for bit manipulation
     const STRAND_BIT: u64 = 0x8000000000000000; // Most significant bit for u64 (bit 63)
@@ -321,6 +367,16 @@ fn validate_index_inputs(
                     ),
                 ));
             }
+            if record.data_bytes > (u32::MAX >> 2) as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "an alignment record in '{path}' has {} bytes of CIGAR, above the maximum supported value {}",
+                        record.data_bytes,
+                        u32::MAX >> 2
+                    ),
+                ));
+            }
         }
 
         if !matches!(QueryMetadata::get_file_type(path), FileType::Paf) {
@@ -340,10 +396,10 @@ fn validate_index_inputs(
 
     Ok(())
 }
-type TreeMap = FxHashMap<u32, Arc<BasicCOITree<QueryMetadata, u32>>>;
+type TreeMap = FxHashMap<u32, Arc<AlignmentTree>>;
 
 struct CachedTree {
-    tree: Arc<BasicCOITree<QueryMetadata, u32>>,
+    tree: Arc<AlignmentTree>,
     bytes: usize,
     /// Logical timestamp of the last access, for LRU eviction. Atomic so a lookup
     /// only needs a read lock.
@@ -391,14 +447,14 @@ impl TreeCache {
     }
 
     /// Approximate resident cost of a tree. A coitrees node holds the metadata plus
-    /// subtree_last, first, last and two child indices, so about 24 bytes of overhead
+    /// subtree_last, first, last and two child indices, so 20 bytes of overhead
     /// per record. This tracks the steady-state size of cached trees; the transient
     /// peak while a tree is being decoded and built is several times larger.
-    fn estimate_bytes(tree: &BasicCOITree<QueryMetadata, u32>) -> usize {
-        tree.len() * (std::mem::size_of::<QueryMetadata>() + 24)
+    fn estimate_bytes(tree: &AlignmentTree) -> usize {
+        tree.len() * (std::mem::size_of::<TreeEntry>() + 20)
     }
 
-    fn get(&self, key: u64) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    fn get(&self, key: u64) -> Option<Arc<AlignmentTree>> {
         self.map.get(&key).map(|entry| {
             entry
                 .last_used
@@ -407,7 +463,7 @@ impl TreeCache {
         })
     }
 
-    fn insert(&mut self, key: u64, tree: Arc<BasicCOITree<QueryMetadata, u32>>) {
+    fn insert(&mut self, key: u64, tree: Arc<AlignmentTree>) {
         let bytes = Self::estimate_bytes(&tree);
         let stamp = self.clock.fetch_add(1, Ordering::Relaxed);
         if let Some(previous) = self.map.insert(
@@ -458,7 +514,7 @@ impl TreeCache {
         }
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&u64, &Arc<BasicCOITree<QueryMetadata, u32>>)> {
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Arc<AlignmentTree>)> {
         self.map.iter().map(|(id, entry)| (id, &entry.tree))
     }
 }
@@ -506,19 +562,19 @@ enum FileType {
 struct SerializableInterval {
     first: i32,
     last: i32,
-    metadata: QueryMetadata,
+    metadata: TreeEntry,
 }
 
 /// Lets a decoded interval be fed straight to `BasicCOITree::new`, without first
-/// rebuilding the whole slice as `Vec<Interval<QueryMetadata>>`.
-impl GenericInterval<QueryMetadata> for SerializableInterval {
+/// rebuilding the whole slice as `Vec<Interval<TreeEntry>>`.
+impl GenericInterval<TreeEntry> for SerializableInterval {
     fn first(&self) -> i32 {
         self.first
     }
     fn last(&self) -> i32 {
         self.last
     }
-    fn metadata(&self) -> &QueryMetadata {
+    fn metadata(&self) -> &TreeEntry {
         &self.metadata
     }
 }
@@ -1040,6 +1096,7 @@ pub(crate) struct LoadedIndexHeader {
     pub(crate) seq_index: SequenceIndex,
     pub(crate) forest_map: ForestMap,
     pub(crate) built_bidirectional: bool,
+    pub(crate) old_layout: bool,
 }
 
 const MAGIC_V1: &[u8] = b"IMPGIDX1";
@@ -1047,6 +1104,8 @@ const MAGIC_V2: &[u8] = b"IMPGIDX2";
 const MAGIC_V4: &[u8] = b"IMPGIDX4";
 /// V4 layout; TPA entries hold record positions, not record numbers
 const MAGIC_V5: &[u8] = b"IMPGIDX5";
+/// V5 with `TreeEntry` in the trees, differences and lengths in place of coordinates
+const MAGIC_V6: &[u8] = b"IMPGIDX6";
 
 /// Read the direction an `.impg` index was built in, from its magic and header
 /// only, without the sequence index and the forest map.
@@ -1059,7 +1118,7 @@ pub fn index_built_bidirectional(index_file_path: &str) -> std::io::Result<bool>
         Ok(false)
     } else if magic_buf == MAGIC_V2 {
         Ok(true)
-    } else if magic_buf == MAGIC_V4 || magic_buf == MAGIC_V5 {
+    } else if [MAGIC_V4, MAGIC_V5, MAGIC_V6].contains(&&magic_buf[..]) {
         reader.seek(SeekFrom::Current(8))?; // forest map offset
         let header: IndexHeaderInfo =
             bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())
@@ -1092,7 +1151,7 @@ pub(crate) fn read_index_header<R: std::io::Read + std::io::Seek>(
 ) -> std::io::Result<LoadedIndexHeader> {
     let mut magic_buf = [0u8; 8];
     reader.read_exact(&mut magic_buf)?;
-    if ![MAGIC_V1, MAGIC_V2, MAGIC_V4, MAGIC_V5].contains(&&magic_buf[..]) {
+    if ![MAGIC_V1, MAGIC_V2, MAGIC_V4, MAGIC_V5, MAGIC_V6].contains(&&magic_buf[..]) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1103,7 +1162,7 @@ pub(crate) fn read_index_header<R: std::io::Read + std::io::Seek>(
         ));
     }
     let is_tpa = |f: &&String| matches!(QueryMetadata::get_file_type(f), FileType::Tpa);
-    if let Some(tpa) = alignment_files.iter().find(is_tpa).filter(|_| magic_buf != MAGIC_V5) {
+    if let Some(tpa) = alignment_files.iter().find(is_tpa).filter(|_| ![MAGIC_V5, MAGIC_V6].contains(&&magic_buf[..])) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1123,7 +1182,7 @@ pub(crate) fn read_index_header<R: std::io::Read + std::io::Seek>(
     reader.read_exact(&mut offset_buf)?;
     let forest_map_offset = u64::from_le_bytes(offset_buf);
 
-    let header_info: Option<IndexHeaderInfo> = if magic_buf == MAGIC_V4 || magic_buf == MAGIC_V5 {
+    let header_info: Option<IndexHeaderInfo> = if [MAGIC_V4, MAGIC_V5, MAGIC_V6].contains(&&magic_buf[..]) {
         Some(
             bincode::serde::decode_from_std_read(&mut *reader, bincode::config::standard())
                 .map_err(|e| {
@@ -1186,6 +1245,7 @@ pub(crate) fn read_index_header<R: std::io::Read + std::io::Seek>(
         built_bidirectional: header_info
             .map(|h| h.bidirectional)
             .unwrap_or(magic_buf != MAGIC_V1),
+        old_layout: magic_buf != MAGIC_V6,
     })
 }
 
@@ -1197,6 +1257,8 @@ pub struct Impg {
     alignment_files: Vec<String>,
     /// True when this index holds both directions of every record.
     built_bidirectional: bool,
+    /// True when the trees of the index file hold `QueryMetadata`, as before IMPGIDX6.
+    old_layout: bool,
     pub forest_map: ForestMap,
     index_file_path: String,
     pub sequence_files: Vec<String>,
@@ -2451,11 +2513,11 @@ impl Impg {
             })
             .collect();
 
-        let intervals: FxHashMap<u32, Vec<Interval<QueryMetadata>>> = record_chunks
+        let intervals: FxHashMap<u32, Vec<Interval<TreeEntry>>> = record_chunks
             .into_par_iter()
             .fold(
                 FxHashMap::default,
-                |mut acc: FxHashMap<u32, Vec<Interval<QueryMetadata>>>, (file_index, chunk)| {
+                |mut acc: FxHashMap<u32, Vec<Interval<TreeEntry>>>, (file_index, chunk)| {
                     for record in chunk {
                         // ENTRY 1: Original direction (query → target)
                         let forward_metadata = QueryMetadata {
@@ -2471,7 +2533,7 @@ impl Impg {
                         acc.entry(record.target_id).or_default().push(Interval {
                             first: record.target_start as i32,
                             last: record.target_end as i32,
-                            metadata: forward_metadata,
+                            metadata: TreeEntry::new(&forward_metadata),
                         });
 
                         // ENTRY 2: Reversed direction (target → query)
@@ -2492,7 +2554,7 @@ impl Impg {
                             acc.entry(record.query_id).or_default().push(Interval {
                                 first: record.query_start as i32,
                                 last: record.query_end as i32,
-                                metadata: reversed_metadata,
+                                metadata: TreeEntry::new(&reversed_metadata),
                             });
                         }
                     }
@@ -2515,6 +2577,7 @@ impl Impg {
             seq_index,
             alignment_files,
             built_bidirectional: bidirectional,
+            old_layout: false,
             forest_map: ForestMap::new(),
             index_file_path: String::new(),
             sequence_files: sequence_files.map(|s| s.to_vec()).unwrap_or_default(),
@@ -2527,25 +2590,26 @@ impl Impg {
         // twice (1,483 pairs in the released set). Two records of one direction
         // with the same endpoints do the same. Keep the entry with the lowest
         // `collision_rank`: the first entry in input order used to win.
-        let ranked: Vec<(u32, Vec<Interval<QueryMetadata>>, usize)> = intervals
+        let ranked: Vec<(u32, Vec<Interval<TreeEntry>>, usize)> = intervals
             .into_par_iter()
             .map(|(target_id, mut interval_nodes)| {
-                interval_nodes.sort_unstable_by_key(|iv| (edge_key(&iv.metadata), iv.metadata.cigar_cache_key()));
+                let full = |iv: &Interval<TreeEntry>| iv.metadata.at(iv.first, iv.last);
+                interval_nodes.sort_unstable_by_key(|iv| (edge_key(&full(iv)), full(iv).cigar_cache_key()));
                 let mut kept = Vec::with_capacity(interval_nodes.len());
                 let mut dropped = 0usize;
-                for run in interval_nodes.chunk_by(|a, b| edge_key(&a.metadata) == edge_key(&b.metadata)) {
+                for run in interval_nodes.chunk_by(|a, b| edge_key(&full(a)) == edge_key(&full(b))) {
                     let best = if run.len() == 1 {
                         0
                     } else {
                         let ranks = run
                             .iter()
-                            .map(|iv| impg.collision_rank(&iv.metadata, target_id))
+                            .map(|iv| impg.collision_rank(&full(iv), target_id))
                             .collect::<io::Result<Vec<_>>>()?;
                         dropped += run.len() - 1;
                         // The first of equal ranks: equal ranks are the same alignment
                         (0..run.len()).min_by(|&i, &j| ranks[i].cmp(&ranks[j])).unwrap()
                     };
-                    kept.push(run[best].clone());
+                    kept.push(run[best]);
                 }
                 Ok((target_id, kept, dropped))
             })
@@ -2571,7 +2635,7 @@ impl Impg {
         &self,
         mut writer: W,
     ) -> std::io::Result<()> {
-        const MAGIC: &[u8] = MAGIC_V5;
+        const MAGIC: &[u8] = MAGIC_V6;
         let mut forest_map = ForestMap::new();
 
         // Write magic bytes
@@ -2622,13 +2686,15 @@ impl Impg {
             // Record the offset before serializing this tree
             forest_map.add_entry(target_id, current_offset);
 
-            // Convert tree to serializable format
+            // On disk `first` is the difference from the previous one, and lengths replace the two ends
+            let mut previous = 0;
             let intervals: Vec<SerializableInterval> = tree
                 .iter()
-                .map(|interval| SerializableInterval {
-                    first: interval.first,
-                    last: interval.last,
-                    metadata: interval.metadata.clone(),
+                .map(|interval| {
+                    let mut metadata = *interval.metadata;
+                    metadata.query_end -= metadata.query_start;
+                    let first = interval.first - std::mem::replace(&mut previous, interval.first);
+                    SerializableInterval { first, last: interval.last - interval.first, metadata }
                 })
                 .collect();
 
@@ -2661,7 +2727,7 @@ impl Impg {
     }
 
     /// Load a specific tree from disk using the forest map
-    fn load_tree_from_disk(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    fn load_tree_from_disk(&self, target_id: u32) -> Option<Arc<AlignmentTree>> {
         // An in-memory index has no file to reload from. Callers can evict a
         // tree and ask for it again (`impg stats` does), so return nothing
         // instead of opening an empty path.
@@ -2674,11 +2740,29 @@ impl Impg {
                 .expect("Failed to seek in index file");
 
             let mut reader = BufReader::new(file);
-            let (loaded_target_id, intervals): (u32, Vec<SerializableInterval>) =
-                bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())
-                    .unwrap_or_else(|_| {
-                        panic!("Failed to deserialize tree for target {target_id}")
-                    });
+            let config = bincode::config::standard();
+            let (loaded_target_id, intervals): (u32, Vec<SerializableInterval>) = if self.old_layout {
+                bincode::serde::decode_from_std_read(&mut reader, config).map(
+                    |(id, old): (u32, Vec<(i32, i32, QueryMetadata)>)| {
+                        let new = |(first, last, m)| SerializableInterval { first, last, metadata: TreeEntry::new(&m) };
+                        (id, old.into_iter().map(new).collect())
+                    },
+                )
+            } else {
+                bincode::serde::decode_from_std_read(&mut reader, config).map(
+                    |(id, mut intervals): (u32, Vec<SerializableInterval>)| {
+                        let mut first = 0;
+                        for interval in &mut intervals {
+                            first += interval.first;
+                            interval.first = first;
+                            interval.last += first;
+                            interval.metadata.query_end += interval.metadata.query_start;
+                        }
+                        (id, intervals)
+                    },
+                )
+            }
+            .unwrap_or_else(|_| panic!("Failed to deserialize tree for target {target_id}"));
 
             // Verify we loaded the correct tree
             if loaded_target_id != target_id {
@@ -2718,7 +2802,7 @@ impl Impg {
     pub fn get_or_load_tree(
         &self,
         target_id: u32,
-    ) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    ) -> Option<Arc<AlignmentTree>> {
         // First check if the tree is already in memory.
         // The cache hands back a clone of the Arc (cheap refcount bump) so the RwLock
         // is not held while the tree is used, and so eviction can never invalidate a
@@ -2746,6 +2830,7 @@ impl Impg {
             seq_index: header.seq_index,
             alignment_files: alignment_files.to_vec(),
             built_bidirectional: header.built_bidirectional,
+            old_layout: header.old_layout,
             forest_map: header.forest_map,
             index_file_path,
             sequence_files: sequence_files.map(|s| s.to_vec()).unwrap_or_default(),
@@ -2812,7 +2897,7 @@ impl Impg {
         // Get or load the tree - if None, no overlaps exist for this target
         if let Some(tree) = self.get_or_load_tree(target_id) {
             tree.query(range_start, range_end, |interval| {
-                let metadata = &interval.metadata;
+                let metadata = &interval.metadata.at(interval.first, interval.last);
                 let projection = if approximate_mode {
                     // Approximate mode: fast projection without sequence I/O
                     self.project_overlapping_interval_fast(
@@ -2855,7 +2940,7 @@ impl Impg {
     ) {
         if let Some(tree) = self.get_or_load_tree(target_id) {
             tree.query(range_start, range_end, |interval| {
-                let metadata = &interval.metadata;
+                let metadata = &interval.metadata.at(interval.first, interval.last);
                 let cache_key = metadata.cigar_cache_key();
                 cache
                     .entry(cache_key)
@@ -2891,7 +2976,7 @@ impl Impg {
 
         if let Some(tree) = self.get_or_load_tree(target_id) {
             tree.query(range_start, range_end, |interval| {
-                let metadata = &interval.metadata;
+                let metadata = &interval.metadata.at(interval.first, interval.last);
 
                 if approximate_mode {
                     // Fast path: no CIGAR and no sequence I/O.
@@ -3065,7 +3150,7 @@ impl Impg {
                     let overlap_start = current_target_start.max(interval.first);
                     let overlap_end = current_target_end.min(interval.last);
                     if overlap_start < overlap_end {
-                        intervals.push((interval.metadata.clone(), (overlap_start, overlap_end)));
+                        intervals.push((interval.metadata.at(interval.first, interval.last), (overlap_start, overlap_end)));
                     }
                 });
 
@@ -3270,7 +3355,7 @@ impl Impg {
                                     *current_target_start,
                                     *current_target_end,
                                     |interval| {
-                                        let metadata = &interval.metadata;
+                                        let metadata = &interval.metadata.at(interval.first, interval.last);
                                         let overlap_start =
                                             (*current_target_start).max(interval.first);
                                         let overlap_end = (*current_target_end).min(interval.last);
@@ -3568,7 +3653,7 @@ impl ImpgIndex for Impg {
         ))
     }
 
-    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<AlignmentTree>> {
         Impg::get_or_load_tree(self, target_id)
     }
 
@@ -3914,21 +3999,19 @@ mod tree_cache_tests {
     use super::*;
 
     /// Build a tree with `n` one-base intervals, so its accounted size is
-    /// predictable: n * (size_of::<QueryMetadata>() + 24).
-    fn tree_of(n: usize) -> Arc<BasicCOITree<QueryMetadata, u32>> {
-        let intervals: Vec<Interval<QueryMetadata>> = (0..n)
+    /// predictable: n * (size_of::<TreeEntry>() + 20).
+    fn tree_of(n: usize) -> Arc<AlignmentTree> {
+        let intervals: Vec<Interval<TreeEntry>> = (0..n)
             .map(|i| Interval {
                 first: i as i32,
                 last: i as i32,
-                metadata: QueryMetadata {
+                metadata: TreeEntry {
                     query_id: i as u32,
-                    target_start: 0,
-                    target_end: 1,
                     query_start: 0,
                     query_end: 1,
                     alignment_file_index: 0,
-                    strand_and_data_offset: 0,
-                    data_bytes: 0,
+                    data_offset: 0,
+                    bytes_and_flags: 0,
                 },
             })
             .collect();
@@ -3936,7 +4019,27 @@ mod tree_cache_tests {
     }
 
     fn bytes_for(n: usize) -> usize {
-        n * (std::mem::size_of::<QueryMetadata>() + 24)
+        n * (std::mem::size_of::<TreeEntry>() + 20)
+    }
+
+    #[test]
+    fn tree_entry_gives_back_the_metadata() {
+        assert_eq!(std::mem::size_of::<TreeEntry>(), 28);
+        for flags in [0, 1u64 << 62, 1 << 63, 3 << 62] {
+            let m = QueryMetadata {
+                query_id: 1,
+                target_start: 2,
+                target_end: 3,
+                query_start: 4,
+                query_end: 5,
+                alignment_file_index: 6,
+                strand_and_data_offset: flags | 7,
+                data_bytes: 8,
+            };
+            let back = TreeEntry::new(&m).at(2, 3);
+            let fields = |m: &QueryMetadata| (edge_key(m), m.alignment_file_index, m.strand_and_data_offset, m.data_bytes);
+            assert_eq!(fields(&back), fields(&m));
+        }
     }
 
     #[test]

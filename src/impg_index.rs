@@ -6,12 +6,12 @@
 //! to callers.
 
 use crate::alignment_record::Strand;
-use crate::impg::{AdjustedInterval, CigarOp, Impg, QueryMetadata, SortedRanges};
+use crate::impg::{AdjustedInterval, AlignmentTree, CigarOp, Impg, SortedRanges, TreeEntry};
 use crate::multi_impg::MultiImpg;
 use crate::seqidx::SequenceIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::SubsetFilter;
-use coitrees::{BasicCOITree, IntervalTree};
+use coitrees::IntervalTree;
 use rustc_hash::FxHashMap;
 use std::{io, sync::Arc};
 
@@ -31,12 +31,13 @@ pub struct RawAlignmentInterval {
 /// to `out`, translating query ids with `map_query_id`. Entries it maps to
 /// `None` are left out.
 pub(crate) fn push_raw_alignments(
-    tree: &BasicCOITree<QueryMetadata, u32>,
+    tree: &AlignmentTree,
     range: Option<(i32, i32)>,
     map_query_id: impl Fn(u32) -> Option<u32>,
     out: &mut Vec<RawAlignmentInterval>,
 ) {
-    let mut push = |first: i32, last: i32, metadata: &QueryMetadata| {
+    let mut push = |first: i32, last: i32, entry: &TreeEntry| {
+        let metadata = entry.at(first, last);
         if let Some(query_id) = map_query_id(metadata.query_id()) {
             out.push(RawAlignmentInterval {
                 target_start: first,
@@ -143,7 +144,7 @@ pub trait ImpgIndex: Send + Sync {
     ) -> io::Result<Vec<AdjustedInterval>>;
 
     /// Get or load an interval tree for a target sequence.
-    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>>;
+    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<AlignmentTree>>;
 
     /// Get all target IDs that have interval trees (for iteration).
     fn target_ids(&self) -> Vec<u32>;
@@ -439,7 +440,7 @@ impl ImpgIndex for ImpgWrapper {
         }
     }
 
-    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<AlignmentTree>> {
         match self {
             ImpgWrapper::Single(impg) => impg.get_or_load_tree(target_id),
             ImpgWrapper::Multi(multi) => multi.get_or_load_tree(target_id),

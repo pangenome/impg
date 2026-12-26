@@ -5,7 +5,7 @@
 use crate::commands::refine::SyngRefine;
 use crate::graph::reverse_complement;
 use crate::impg::{
-    make_self_interval, push_cigar_run, AdjustedInterval, CigarOp, QueryMetadata, SortedRanges,
+    make_self_interval, push_cigar_run, AdjustedInterval, AlignmentTree, CigarOp, SortedRanges,
 };
 use crate::impg_index::{ImpgIndex, RawAlignmentInterval};
 use crate::seqidx::SequenceIndex;
@@ -15,7 +15,7 @@ use crate::syng::{Anchor, HomologousInterval};
 use crate::syng_graph::anchor_seeded_cigar;
 use crate::syng_transitive::{one_hop_with_anchors, query_transitive_with_sources};
 use crate::SyngImpgWrapper;
-use coitrees::{BasicCOITree, Interval};
+use coitrees::Interval;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::io;
@@ -498,7 +498,7 @@ impl ImpgIndex for SyngOneHopIndex<'_> {
         Ok(blocks.into_iter().flatten().collect())
     }
 
-    fn get_or_load_tree(&self, _: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    fn get_or_load_tree(&self, _: u32) -> Option<Arc<AlignmentTree>> {
         None
     }
 
