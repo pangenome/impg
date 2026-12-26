@@ -6867,12 +6867,12 @@ fn reject_other_input_args(cmd: &mut clap::Command, matches: &clap::ArgMatches) 
     let Some((name, matches)) = matches.subcommand() else {
         return;
     };
-    let files: Vec<&String> = match matches.try_get_many::<String>("alignment_files") {
-        Ok(files) => files.into_iter().flatten().collect(),
-        Err(_) => return,
-    };
-    let syng = files.len() == 1 && detect_syng_prefix(files[0]).is_some();
     let cmd = cmd.find_subcommand_mut(name).expect("parsed subcommand");
+    if !cmd.get_arguments().any(|a| a.get_id() == "alignment_files") {
+        return;
+    }
+    let files: Vec<&String> = matches.get_many("alignment_files").into_iter().flatten().collect();
+    let syng = files.len() == 1 && detect_syng_prefix(files[0]).is_some();
     let flags: Vec<String> = cmd
         .get_arguments()
         .filter(|a| {
