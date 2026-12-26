@@ -227,19 +227,18 @@ already organized so that GBWT path IDs can be attached without changing the
 source namespace model.
 
 Syng-native bundles can be used as local genotyping views by mapping reads to
-the bundle's `paths` syng index and passing the bundle to `genotype cos`:
+the bundle's `paths` syng index and passing the bundle to `genotype`:
 
 ```bash
 impg map -a c4.syng-native.impg-gbz/paths -q reads.fq.gz -o pack \
   -O c4.local.pack
-impg genotype cos --render-bundle c4.syng-native.impg-gbz --pack c4.local.pack
-impg infer --render-bundle c4.syng-native.impg-gbz --pack c4.local.pack
+impg genotype --render-bundle c4.syng-native.impg-gbz --pack c4.local.pack
 ```
 
-When `-r/--target-range` is omitted, `genotype cos` and `infer` use the source
-target from the render manifest and project it onto the containing rendered path.
+When `-r/--target-range` is omitted, `genotype` uses the source
+target from the render manifest and projects it onto the containing rendered path.
 A different source-coordinate subrange can be supplied with `-r`; it is
-projected through the same translation table before scoring. `infer
+projected through the same translation table before scoring. `genotype
 --render-bundle` currently supports this single-target mode; BED and partition
 inputs should be projected through the bundle as a deliberate batch operation in
 a later slice.
@@ -296,7 +295,7 @@ Debug exports should be optional:
 
 ## Relationship To Genotyping And Inference
 
-`impg genotype` and `impg infer` should consume typed render/projection
+`impg genotype` should consume typed render/projection
 objects instead of reimplementing path lookup for each backend.
 
 The intended flow:
@@ -340,7 +339,7 @@ only when a locus needs that representation.
 4. Implement regional syng-native render with translation tables.
 5. Implement regional local sequence graph render using POA, seqwish, and pggb,
    with threaded input haplotype paths and graph-step translation tables.
-6. Teach `genotype`/`infer` to consume render bundles as a backend.
+6. Teach `genotype` to consume render bundles as a backend.
 7. Add tiled render and merge.
 8. Add true GBZ-compatible packaging if needed for interoperability.
 9. Add local GBWT construction for explicit graph paths.
@@ -360,7 +359,7 @@ Required tests:
 - Duplicate contig names across samples do not collide.
 - Fragmentary and partial sequences can be projected without Pan-SN metadata.
 - Tile merge preserves source path identity and coordinate ranges.
-- Genotype/infer outputs retain Pan-SN names after consuming a render bundle.
+- Genotype outputs retain Pan-SN names after consuming a render bundle.
 - C4/HPRCv2 local render smoke test once the real dataset path is stable.
 
 The tests should include small synthetic Pan-SN FASTA inputs and at least one

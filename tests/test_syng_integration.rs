@@ -695,7 +695,6 @@ fn test_syng_render_bundle_preserves_source_namespace() {
     let genotype_bundle = Command::new(&bin)
         .args([
             "genotype",
-            "cos",
             "--render-bundle",
             bundle.to_str().unwrap(),
             "--pack",
@@ -710,15 +709,15 @@ fn test_syng_render_bundle_preserves_source_namespace() {
             "0",
         ])
         .output()
-        .expect("failed to run impg genotype cos --render-bundle");
+        .expect("failed to run impg genotype --render-bundle");
     assert!(
         genotype_bundle.status.success(),
-        "impg genotype cos --render-bundle failed: {}",
+        "impg genotype --render-bundle failed: {}",
         String::from_utf8_lossy(&genotype_bundle.stderr)
     );
     let genotype_stdout = String::from_utf8_lossy(&genotype_bundle.stdout);
     assert!(
-        genotype_stdout.contains("#impg genotype cos"),
+        genotype_stdout.ends_with("\tPASS\n"),
         "{}",
         genotype_stdout
     );
@@ -727,37 +726,6 @@ fn test_syng_render_bundle_preserves_source_namespace() {
         "bundle genotype should report rendered paths with source names:\n{}",
         genotype_stdout
     );
-    let infer_bundle = Command::new(&bin)
-        .args([
-            "genotype-infer",
-            "--render-bundle",
-            bundle.to_str().unwrap(),
-            "--pack",
-            local_pack.to_str().unwrap(),
-            "--ploidy",
-            "1",
-            "--top-n",
-            "1",
-            "--min-anchors",
-            "1",
-            "--min-span-fraction",
-            "0",
-        ])
-        .output()
-        .expect("failed to run impg infer --render-bundle");
-    assert!(
-        infer_bundle.status.success(),
-        "impg infer --render-bundle failed: {}",
-        String::from_utf8_lossy(&infer_bundle.stderr)
-    );
-    let infer_stdout = String::from_utf8_lossy(&infer_bundle.stdout);
-    assert!(infer_stdout.contains("#impg infer"), "{}", infer_stdout);
-    assert!(
-        infer_stdout.contains("sampleA#0#chr1"),
-        "bundle infer should report rendered paths with source names:\n{}",
-        infer_stdout
-    );
-
     let poa_bundle = dir.join("render.poa.impg-gbz");
     let render_poa = Command::new(&bin)
         .args([
@@ -1536,14 +1504,14 @@ fn test_syng_map_cli_gaf_and_paf() {
 }
 
 #[test]
-fn test_syng_genotype_cos_cli_permutations() {
+fn test_syng_genotype_cli_permutations() {
     let _guard = lock_syng();
     let Some(bin) = impg_binary() else {
         eprintln!("Skipping: impg binary not built");
         return;
     };
 
-    let dir = std::env::temp_dir().join("impg_test_syng_genotype_cos_permutations");
+    let dir = std::env::temp_dir().join("impg_test_syng_genotype_permutations");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -1686,166 +1654,108 @@ fn test_syng_genotype_cos_cli_permutations() {
         "compressed pack should have zstd magic bytes"
     );
 
-    let genotype_help = Command::new(&bin)
-        .args(["genotype", "--help"])
-        .output()
-        .expect("failed to run impg genotype --help");
-    assert!(genotype_help.status.success());
-    let genotype_help_stdout = String::from_utf8_lossy(&genotype_help.stdout);
-    assert!(
-        genotype_help_stdout.contains("  cos  "),
-        "genotype help should list cos:\n{}",
-        genotype_help_stdout
-    );
-    assert!(
-        !genotype_help_stdout.contains("cosigt"),
-        "genotype help should not list the cosigt alias:\n{}",
-        genotype_help_stdout
-    );
-
-    let gt_help = Command::new(&bin)
-        .args(["gt", "--help"])
-        .output()
-        .expect("failed to run impg gt --help");
-    assert!(gt_help.status.success());
-    let gt_help_stdout = String::from_utf8_lossy(&gt_help.stdout);
-    assert!(
-        gt_help_stdout.contains("  cos  "),
-        "gt help should list cos:\n{}",
-        gt_help_stdout
-    );
-    assert!(
-        !gt_help_stdout.contains("cosigt"),
-        "gt help should not list the cosigt alias:\n{}",
-        gt_help_stdout
-    );
-
-    let command_roots = ["genotype", "gt"];
-    let methods = ["cos", "cosigt"];
+    let command_roots = ["genotype", "gt", "genotype-infer"];
     let candidate_modes = ["spanning", "overlapping"];
     let packs = [
         ("pack-tsv", "pack", pack_path.as_path()),
         ("pack-tsv.zst", "pack", pack_zst_path.as_path()),
-        ("pack", "packbin", compact_pack_path.as_path()),
+        ("pack", "pack", compact_pack_path.as_path()),
     ];
     let mut expected_by_pack_mode: std::collections::BTreeMap<(String, String), String> =
         std::collections::BTreeMap::new();
     let mut checked = 0usize;
 
     for root in command_roots {
-        for method in methods {
-            for (pack_label, compare_label, pack_path) in packs {
-                for candidate_mode in candidate_modes {
-                    checked += 1;
-                    let output = Command::new(&bin)
-                        .args([
-                            root,
-                            method,
-                            "-a",
-                            idx_prefix.to_str().unwrap(),
-                            "-p",
-                            pack_path.to_str().unwrap(),
-                            "-r",
-                            "sampleA#0#chr1:0-2100",
-                            "--candidate-mode",
-                            candidate_mode,
-                            "--top-n",
-                            "3",
-                            "--candidate-top-k",
-                            "10",
-                            "--min-anchors",
-                            "2",
-                            "--min-span-fraction",
-                            "0.7",
-                        ])
-                        .output()
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "failed to run impg {} {} with {} {}: {}",
-                                root, method, pack_label, candidate_mode, e
-                            )
-                        });
-                    assert!(
-                        output.status.success(),
-                        "impg {} {} failed with {} {}: {}",
+        for (pack_label, compare_label, pack_path) in packs {
+            for candidate_mode in candidate_modes {
+                checked += 1;
+                let output = Command::new(&bin)
+                    .args([
                         root,
-                        method,
-                        pack_label,
+                        "-a",
+                        idx_prefix.to_str().unwrap(),
+                        "-p",
+                        pack_path.to_str().unwrap(),
+                        "-r",
+                        "sampleA#0#chr1:0-2100",
+                        "--candidate-mode",
                         candidate_mode,
-                        String::from_utf8_lossy(&output.stderr)
-                    );
+                        "--top-n",
+                        "3",
+                        "--candidate-top-k",
+                        "10",
+                        "--min-anchors",
+                        "2",
+                        "--min-span-fraction",
+                        "0.7",
+                    ])
+                    .output()
+                    .unwrap_or_else(|e| {
+                        panic!("failed to run impg {root} with {pack_label} {candidate_mode}: {e}")
+                    });
+                assert!(
+                    output.status.success(),
+                    "impg {root} failed with {pack_label} {candidate_mode}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
 
-                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                    assert!(stdout.contains("#impg genotype cos"), "{}", stdout);
-                    assert!(stdout.contains("#method\tcos"), "{}", stdout);
-                    assert!(stdout.contains("#metric\tcosine"), "{}", stdout);
-                    assert!(stdout.contains("#alias\tcosigt"), "{}", stdout);
+                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                assert!(stdout.starts_with("#impg genotype\n"), "{stdout}");
+                assert!(stdout.contains("#score\tcos"), "{stdout}");
+                let mode = if candidate_mode == "spanning" {
+                    "Spanning"
+                } else {
+                    "Overlapping"
+                };
+                assert!(
+                    stdout.contains(&format!("#candidate_mode\t{mode}")),
+                    "{stdout}"
+                );
+
+                let top = stdout
+                    .lines()
+                    .find(|line| !line.starts_with('#') && !line.trim().is_empty())
+                    .expect("expected at least one cosine genotype result row");
+                let fields: Vec<&str> = top.split('\t').collect();
+                assert_eq!(fields.len(), 14, "genotype row: {top}");
+                assert_eq!(
+                    fields[..7],
+                    ["1", "0", "sampleA#0#chr1", "0", "2100", "cos", "2"]
+                );
+                assert_eq!(fields[13], "PASS");
+
+                if candidate_mode == "spanning" {
+                    let similarity = fields[7].parse::<f64>().unwrap();
                     assert!(
-                        stdout.contains(&format!(
-                            "#candidate_mode\t{}",
-                            if candidate_mode == "spanning" {
-                                "Spanning"
-                            } else {
-                                "Overlapping"
-                            }
-                        )),
-                        "{}",
-                        stdout
+                        similarity > 0.99,
+                        "expected near-perfect heterozygous cosine score, got {similarity}\n{stdout}"
                     );
-
-                    let top = stdout
-                        .lines()
-                        .find(|line| !line.starts_with('#') && !line.trim().is_empty())
-                        .expect("expected at least one cosine genotype result row");
-                    let fields: Vec<&str> = top.split('\t').collect();
                     assert!(
-                        fields.len() >= 12,
-                        "cos genotype row should have at least 12 fields: {}",
-                        top
+                        fields[9].contains("sampleA#0#chr1") && fields[9].contains("sampleB#0#chr1"),
+                        "top spanning genotype should contain both haplotypes, got:\n{stdout}"
                     );
-                    assert_eq!(fields[0], "1");
-                    assert_eq!(fields[1], "cos");
-                    assert_eq!(fields[2], "2");
+                }
 
-                    if candidate_mode == "spanning" {
-                        let similarity = fields[3].parse::<f64>().unwrap();
-                        assert!(
-                            similarity > 0.99,
-                            "expected near-perfect heterozygous cosine score, got {}\n{}",
-                            similarity,
-                            stdout
-                        );
-                        assert!(
-                            fields[8].contains("sampleA#0#chr1")
-                                && fields[8].contains("sampleB#0#chr1"),
-                            "top spanning genotype should contain both haplotypes, got:\n{}",
-                            stdout
-                        );
-                    }
-
-                    let key = (compare_label.to_string(), candidate_mode.to_string());
-                    if let Some(expected) = expected_by_pack_mode.get(&key) {
-                        assert_eq!(
-                            &stdout, expected,
-                            "{} {} should match the first {} {} output",
-                            root, method, pack_label, candidate_mode
-                        );
-                    } else {
-                        expected_by_pack_mode.insert(key, stdout);
-                    }
+                let key = (compare_label.to_string(), candidate_mode.to_string());
+                if let Some(expected) = expected_by_pack_mode.get(&key) {
+                    assert_eq!(
+                        &stdout, expected,
+                        "{root} should match the first {pack_label} {candidate_mode} output"
+                    );
+                } else {
+                    expected_by_pack_mode.insert(key, stdout);
                 }
             }
         }
     }
     assert_eq!(
-        checked, 24,
+        checked, 18,
         "expected to exercise the full genotype CLI matrix"
     );
 
     let genotype_proj = Command::new(&bin)
         .args([
             "genotype",
-            "cos",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -1860,15 +1770,15 @@ fn test_syng_genotype_cos_cli_permutations() {
             "0.7",
         ])
         .output()
-        .expect("failed to run impg genotype cos --proj");
+        .expect("failed to run impg genotype --proj");
     assert!(
         genotype_proj.status.success(),
-        "impg genotype cos --proj failed: {}",
+        "impg genotype --proj failed: {}",
         String::from_utf8_lossy(&genotype_proj.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&genotype_proj.stdout).contains("#impg genotype cos"),
-        "genotype --proj should emit cos output"
+        String::from_utf8_lossy(&genotype_proj.stdout).ends_with("\tPASS\n"),
+        "genotype --proj should call the region"
     );
 
     let idx_prefix_str = idx_prefix.to_str().unwrap();
@@ -1877,7 +1787,6 @@ fn test_syng_genotype_cos_cli_permutations() {
     let run_gt = |extra: &[&str]| {
         let mut args = vec![
             "genotype",
-            "cos",
             "-a",
             idx_prefix_str,
             "-p",
@@ -1889,7 +1798,7 @@ fn test_syng_genotype_cos_cli_permutations() {
         Command::new(&bin)
             .args(args)
             .output()
-            .expect("failed to run impg genotype cos")
+            .expect("failed to run impg genotype")
     };
 
     let custom = run_gt(&[
@@ -1920,7 +1829,8 @@ fn test_syng_genotype_cos_cli_permutations() {
         .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
         .collect();
     assert_eq!(custom_rows.len(), 1, "top-n 1 should emit one row");
-    assert_eq!(custom_rows[0].split('\t').nth(2), Some("1"));
+    assert_eq!(custom_rows[0].split('\t').nth(6), Some("1"));
+    assert!(custom_rows[0].ends_with("\tPASS"), "{custom_stdout}");
 
     let ploidy3 = run_gt(&[
         "--ploidy",
@@ -1946,7 +1856,7 @@ fn test_syng_genotype_cos_cli_permutations() {
     assert_eq!(ploidy3_rows.len(), 2, "top-n 2 should emit two rows");
     assert!(ploidy3_rows
         .iter()
-        .all(|row| row.split('\t').nth(2) == Some("3")));
+        .all(|row| row.split('\t').nth(6) == Some("3")));
 
     let stdout_for_output = run_gt(&["--top-n", "2", "--candidate-top-k", "10"]);
     assert!(
@@ -1958,7 +1868,6 @@ fn test_syng_genotype_cos_cli_permutations() {
     let output_to_file = Command::new(&bin)
         .args([
             "genotype",
-            "cos",
             "-a",
             idx_prefix_str,
             "-p",
@@ -1973,7 +1882,7 @@ fn test_syng_genotype_cos_cli_permutations() {
             output_zst_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg genotype cos -O genotype.tsv.zst");
+        .expect("failed to run impg genotype -O genotype.tsv.zst");
     assert!(
         output_to_file.status.success(),
         "compressed genotype output failed: {}",
@@ -2017,18 +1926,6 @@ fn test_syng_genotype_cos_cli_permutations() {
             &["--min-span-fraction", "1.1"][..],
             "--min-span-fraction must be between 0 and 1",
         ),
-        (
-            "search budget",
-            &[
-                "--candidate-top-k",
-                "10",
-                "--max-combinations",
-                "1",
-                "--min-span-fraction",
-                "0.7",
-            ][..],
-            "genotype combination search exceeded --max-combinations",
-        ),
     ] {
         let failed = run_gt(extra);
         assert!(
@@ -2047,18 +1944,48 @@ fn test_syng_genotype_cos_cli_permutations() {
         );
     }
 
+    let gfa_pack = dir.join("gfa.pack.tsv");
+    std::fs::write(&gfa_pack, "#feature_space\tgfa-segment\n1\t3\n2\t3\n").unwrap();
+    let run_gfa_pack = |extra: &[&str]| {
+        Command::new(&bin)
+            .args(["genotype", "-a", idx_prefix_str, "-r", target_range, "-p"])
+            .arg(&gfa_pack)
+            .args(extra)
+            .output()
+            .expect("failed to run impg genotype with the pack of a GFA")
+    };
+    let refused = String::from_utf8_lossy(&run_gfa_pack(&[]).stderr).to_string();
+    assert!(refused.contains("does not fit a SYNG index"), "{refused}");
+    let built = run_gfa_pack(&["--gfa-engine", "syng:blunt", "--node-mask", "none", "--sequence-files", fasta_path.to_str().unwrap()]);
+    let built_stdout = String::from_utf8_lossy(&built.stdout);
+    assert!(built_stdout.contains("\n1\t0\tsampleA#0#chr1\t0\t2100\t"), "{built:?}");
+
+    let budget = run_gt(&[
+        "--candidate-top-k",
+        "10",
+        "--max-combinations",
+        "1",
+        "--min-span-fraction",
+        "0.7",
+    ]);
+    let budget_stdout = String::from_utf8_lossy(&budget.stdout);
+    assert!(
+        budget_stdout.contains("\tNO_CALL:genotype combination search exceeded --max-combinations (1), "),
+        "{budget_stdout}"
+    );
+
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn test_syng_genotype_cos_emit_report_exposes_counts() {
+fn test_syng_genotype_emit_report_exposes_counts() {
     let _guard = lock_syng();
     let Some(bin) = impg_binary() else {
         eprintln!("Skipping: impg binary not built");
         return;
     };
 
-    let dir = std::env::temp_dir().join("impg_test_syng_genotype_cos_emit_report");
+    let dir = std::env::temp_dir().join("impg_test_syng_genotype_emit_report");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -2152,7 +2079,6 @@ fn test_syng_genotype_cos_emit_report_exposes_counts() {
     let pack_path_str = pack_path.to_str().unwrap();
     let base_args = vec![
         "genotype",
-        "cos",
         "-a",
         idx_prefix_str,
         "-p",
@@ -2172,10 +2098,10 @@ fn test_syng_genotype_cos_emit_report_exposes_counts() {
     let baseline = Command::new(&bin)
         .args(&base_args)
         .output()
-        .expect("failed to run baseline impg genotype cos");
+        .expect("failed to run baseline impg genotype");
     assert!(
         baseline.status.success(),
-        "baseline impg genotype cos failed: {}",
+        "baseline impg genotype failed: {}",
         String::from_utf8_lossy(&baseline.stderr)
     );
 
@@ -2185,10 +2111,10 @@ fn test_syng_genotype_cos_emit_report_exposes_counts() {
     let with_report = Command::new(&bin)
         .args(&report_args)
         .output()
-        .expect("failed to run impg genotype cos --emit-report");
+        .expect("failed to run impg genotype --emit-report");
     assert!(
         with_report.status.success(),
-        "impg genotype cos --emit-report failed: {}",
+        "impg genotype --emit-report failed: {}",
         String::from_utf8_lossy(&with_report.stderr)
     );
     assert_eq!(
@@ -2203,13 +2129,13 @@ fn test_syng_genotype_cos_emit_report_exposes_counts() {
         .expect("expected at least one cosine genotype result row");
     let top_fields: Vec<&str> = top.split('\t').collect();
     assert!(
-        top_fields[8].contains("sampleA#0#chr1") && top_fields[8].contains("sampleB#0#chr1"),
+        top_fields[9].contains("sampleA#0#chr1") && top_fields[9].contains("sampleB#0#chr1"),
         "top genotype should be the synthetic A/B diploid, got:\n{}",
         stdout
     );
 
     let report = std::fs::read_to_string(&report_path).unwrap();
-    assert!(report.contains("#impg genotype cos report"), "{report}");
+    assert!(report.contains("#impg genotype report"), "{report}");
     assert!(
         report.contains("sample_pack_counting_semantics\tdistinct_nodes_per_read"),
         "report should state pack counting semantics:\n{report}"
@@ -2308,27 +2234,12 @@ fn test_syng_genotype_cos_emit_report_exposes_counts() {
         "report should include result scores"
     );
     let report_top_fields: Vec<&str> = result_rows[1].split('\t').collect();
-    assert_eq!(report_top_fields[0], top_fields[0], "rank should match");
-    assert_eq!(report_top_fields[1], top_fields[1], "method should match");
-    assert_eq!(report_top_fields[2], top_fields[2], "ploidy should match");
-    assert_eq!(
-        report_top_fields[3], top_fields[3],
-        "similarity should match"
-    );
-    assert_eq!(report_top_fields[4], top_fields[4], "qv should match");
-    assert_eq!(report_top_fields[5], top_fields[5], "dot should match");
-    assert_eq!(
-        report_top_fields[6], top_fields[6],
-        "sample norm should match"
-    );
-    assert_eq!(
-        report_top_fields[7], top_fields[7],
-        "genotype norm should match"
-    );
-    assert_eq!(
-        report_top_fields[9], top_fields[8],
-        "report haplotypes should match primary output"
-    );
+    // rank, method, ploidy, similarity, qv, haplotypes
+    for (report_col, col) in [(0, 0), (1, 5), (2, 6), (3, 7), (4, 8), (9, 9)] {
+        assert_eq!(report_top_fields[report_col], top_fields[col]);
+    }
+    let value = |col: usize| report_top_fields[col].parse::<f64>().unwrap();
+    assert!((value(5) / (value(6) * value(7)) - value(3)).abs() < 1e-3, "{report}");
 
     let result_feature_rows = report_section_lines(&report, "result_features");
     assert_eq!(
@@ -2368,7 +2279,7 @@ fn test_syng_genotype_cos_emit_report_exposes_counts() {
 }
 
 #[test]
-fn test_syng_genotype_cos_short_read_simulation_calls_heterozygote() {
+fn test_syng_genotype_short_read_simulation_calls_heterozygote() {
     let _guard = lock_syng();
     let Some(bin) = impg_binary() else {
         eprintln!("Skipping: impg binary not built");
@@ -2478,7 +2389,6 @@ fn test_syng_genotype_cos_short_read_simulation_calls_heterozygote() {
     let gt = Command::new(&bin)
         .args([
             "genotype",
-            "cos",
             "-a",
             idx_prefix.to_str().unwrap(),
             "-p",
@@ -2495,10 +2405,10 @@ fn test_syng_genotype_cos_short_read_simulation_calls_heterozygote() {
             "0.8",
         ])
         .output()
-        .expect("failed to run impg genotype cos");
+        .expect("failed to run impg genotype");
     assert!(
         gt.status.success(),
-        "impg genotype cos failed: {}",
+        "impg genotype failed: {}",
         String::from_utf8_lossy(&gt.stderr)
     );
     let gt_stdout = String::from_utf8_lossy(&gt.stdout);
@@ -2507,15 +2417,10 @@ fn test_syng_genotype_cos_short_read_simulation_calls_heterozygote() {
         .find(|line| !line.starts_with('#') && !line.trim().is_empty())
         .expect("expected at least one cosine genotype result row");
     let fields: Vec<&str> = top.split('\t').collect();
-    assert!(
-        fields.len() >= 12,
-        "cos genotype row should have at least 12 fields: {}",
-        top
-    );
+    assert_eq!(fields.len(), 14, "genotype row: {top}");
     assert_eq!(fields[0], "1");
-    assert_eq!(fields[1], "cos");
-    assert_eq!(fields[2], "2");
-    let similarity = fields[3].parse::<f64>().unwrap();
+    assert_eq!(fields[5..7], ["cos", "2"]);
+    let similarity = fields[7].parse::<f64>().unwrap();
     assert!(
         similarity > 0.90,
         "expected strong short-read heterozygous cosine score, got {}\n{}",
@@ -2523,12 +2428,12 @@ fn test_syng_genotype_cos_short_read_simulation_calls_heterozygote() {
         gt_stdout
     );
     assert!(
-        fields[8].contains("sampleA#0#chr1") && fields[8].contains("sampleB#0#chr1"),
+        fields[9].contains("sampleA#0#chr1") && fields[9].contains("sampleB#0#chr1"),
         "top genotype should call the simulated A/B diploid, got:\n{}",
         gt_stdout
     );
     assert!(
-        !fields[8].contains("sampleC#0#chr1"),
+        !fields[9].contains("sampleC#0#chr1"),
         "top genotype should not include the unsampled decoy haplotype, got:\n{}",
         gt_stdout
     );
@@ -2638,7 +2543,7 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     let target_range = format!("sampleA#0#chr1:0-{}", hap_a.len());
     let infer_range = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -2655,14 +2560,14 @@ fn test_syng_infer_pack_partitions_and_discovery() {
             "0.8",
         ])
         .output()
-        .expect("failed to run impg infer -r");
+        .expect("failed to run impg genotype -r");
     assert!(
         infer_range.status.success(),
-        "impg infer -r failed: {}",
+        "impg genotype -r failed: {}",
         String::from_utf8_lossy(&infer_range.stderr)
     );
     let infer_stdout = String::from_utf8_lossy(&infer_range.stdout);
-    assert!(infer_stdout.contains("#impg infer"), "{}", infer_stdout);
+    assert!(infer_stdout.contains("#impg genotype"), "{}", infer_stdout);
     assert!(infer_stdout.contains("#score\tcos"), "{}", infer_stdout);
     let first = infer_stdout
         .lines()
@@ -2699,7 +2604,7 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     let infer_bed_zst = dir.join("infer.bed.tsv.zst");
     let infer_bed = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -2718,10 +2623,10 @@ fn test_syng_infer_pack_partitions_and_discovery() {
             infer_bed_zst.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer --target-bed");
+        .expect("failed to run impg genotype --target-bed");
     assert!(
         infer_bed.status.success(),
-        "impg infer --target-bed failed: {}",
+        "impg genotype --target-bed failed: {}",
         String::from_utf8_lossy(&infer_bed.stderr)
     );
     assert!(
@@ -2757,7 +2662,7 @@ fn test_syng_infer_pack_partitions_and_discovery() {
     }
     let infer_partitions = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -2784,10 +2689,10 @@ fn test_syng_infer_pack_partitions_and_discovery() {
             fasta_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer --partitions");
+        .expect("failed to run impg genotype --partitions");
     assert!(
         infer_partitions.status.success(),
-        "impg infer --partitions failed: {}",
+        "impg genotype --partitions failed: {}",
         String::from_utf8_lossy(&infer_partitions.stderr)
     );
     let partition_stdout = String::from_utf8_lossy(&infer_partitions.stdout);
@@ -2815,7 +2720,7 @@ fn test_syng_infer_pack_partitions_and_discovery() {
         partition_stdout
     );
     let mosaic_tsv = std::fs::read_to_string(dir.join("mosaic.tsv")).unwrap();
-    assert!(mosaic_tsv.contains("#impg infer mosaic"), "{}", mosaic_tsv);
+    assert!(mosaic_tsv.contains("#impg genotype mosaic"), "{}", mosaic_tsv);
     assert!(mosaic_tsv.contains("sampleA#0#chr1"), "{}", mosaic_tsv);
     let mosaic_fa = std::fs::read_to_string(dir.join("mosaic.fa")).unwrap();
     assert!(mosaic_fa.contains(">impg_phase_0"), "{}", mosaic_fa);
@@ -2827,7 +2732,7 @@ fn test_syng_infer_pack_partitions_and_discovery() {
 
     let no_d = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -2836,20 +2741,20 @@ fn test_syng_infer_pack_partitions_and_discovery() {
             proj_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer without target inputs");
+        .expect("failed to run impg genotype without target inputs");
     assert!(
         !no_d.status.success(),
         "infer discovery without -d should fail"
     );
     assert!(
-        String::from_utf8_lossy(&no_d.stderr).contains("requires -d/--merge-distance"),
+        String::from_utf8_lossy(&no_d.stderr).contains("-d/--merge-distance"),
         "unexpected stderr: {}",
         String::from_utf8_lossy(&no_d.stderr)
     );
 
     let infer_discovery = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -2872,15 +2777,15 @@ fn test_syng_infer_pack_partitions_and_discovery() {
             "0.7",
         ])
         .output()
-        .expect("failed to run impg infer discovery");
+        .expect("failed to run impg genotype discovery");
     assert!(
         infer_discovery.status.success(),
-        "impg infer discovery failed: {}",
+        "impg genotype discovery failed: {}",
         String::from_utf8_lossy(&infer_discovery.stderr)
     );
     let discovery_stdout = String::from_utf8_lossy(&infer_discovery.stdout);
     assert!(
-        discovery_stdout.contains("#impg infer"),
+        discovery_stdout.contains("#impg genotype"),
         "{}",
         discovery_stdout
     );
@@ -3007,7 +2912,7 @@ fn test_syng_infer_read_walk_links_phase_recombinant_mosaic() {
     let mosaic_path = dir.join("mosaic.tsv");
     let infer = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3030,10 +2935,10 @@ fn test_syng_infer_read_walk_links_phase_recombinant_mosaic() {
             mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer with read-link stitching");
+        .expect("failed to run impg genotype with read-link stitching");
     assert!(
         infer.status.success(),
-        "impg infer with read-link stitching failed: {}",
+        "impg genotype with read-link stitching failed: {}",
         String::from_utf8_lossy(&infer.stderr)
     );
 
@@ -3065,7 +2970,7 @@ fn test_syng_infer_read_walk_links_phase_recombinant_mosaic() {
     let zero_weight_mosaic_path = dir.join("mosaic.zero_read_weight.tsv");
     let infer_zero_weight = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3088,10 +2993,10 @@ fn test_syng_infer_read_walk_links_phase_recombinant_mosaic() {
             zero_weight_mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer with disabled read-link weight");
+        .expect("failed to run impg genotype with disabled read-link weight");
     assert!(
         infer_zero_weight.status.success(),
-        "impg infer with disabled read-link weight failed: {}",
+        "impg genotype with disabled read-link weight failed: {}",
         String::from_utf8_lossy(&infer_zero_weight.stderr)
     );
     let zero_weight_mosaic = std::fs::read_to_string(&zero_weight_mosaic_path).unwrap();
@@ -3130,7 +3035,7 @@ fn test_syng_infer_read_walk_links_phase_recombinant_mosaic() {
     let target_range = "sampleA#0#chr1:0-1900";
     let infer_blocks = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3155,10 +3060,10 @@ fn test_syng_infer_read_walk_links_phase_recombinant_mosaic() {
             block_mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer with phase-block stitching");
+        .expect("failed to run impg genotype with phase-block stitching");
     assert!(
         infer_blocks.status.success(),
-        "impg infer with phase-block stitching failed: {}",
+        "impg genotype with phase-block stitching failed: {}",
         String::from_utf8_lossy(&infer_blocks.stderr)
     );
     let block_mosaic = std::fs::read_to_string(&block_mosaic_path).unwrap();
@@ -3343,7 +3248,7 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
     let target_range = format!("sampleSingle#0#chr1:0-{}", hap_single.len());
     let infer = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -3362,10 +3267,10 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
             "0.45",
         ])
         .output()
-        .expect("failed to run impg infer on duplicated haplotype");
+        .expect("failed to run impg genotype on duplicated haplotype");
     assert!(
         infer.status.success(),
-        "impg infer on duplicated haplotype failed: {}",
+        "impg genotype on duplicated haplotype failed: {}",
         String::from_utf8_lossy(&infer.stderr)
     );
     let infer_stdout = String::from_utf8_lossy(&infer.stdout);
@@ -3388,7 +3293,7 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
     let mosaic_path = dir.join("cnv_phase_blocks.tsv");
     let infer_blocks = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -3417,7 +3322,7 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
             mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer phase blocks on duplicated haplotype");
+        .expect("failed to run impg genotype phase blocks on duplicated haplotype");
     assert!(
         infer_blocks.status.success(),
         "phase-block infer on duplicated haplotype failed: {}",
@@ -3586,7 +3491,7 @@ fn test_syng_infer_triplicated_syncmer_path_beats_lower_copy_decoys() {
     let target_range = format!("sampleSingle#0#chr1:0-{}", hap_single.len());
     let infer = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -3603,10 +3508,10 @@ fn test_syng_infer_triplicated_syncmer_path_beats_lower_copy_decoys() {
             "0.35",
         ])
         .output()
-        .expect("failed to run impg infer on triplicated haplotype");
+        .expect("failed to run impg genotype on triplicated haplotype");
     assert!(
         infer.status.success(),
-        "impg infer on triplicated haplotype failed: {}",
+        "impg genotype on triplicated haplotype failed: {}",
         String::from_utf8_lossy(&infer.stderr)
     );
     let stdout = String::from_utf8_lossy(&infer.stdout);
@@ -3751,7 +3656,7 @@ fn test_syng_infer_nested_sv_noisy_low_coverage_phase_blocks() {
     let mosaic_path = dir.join("nested_sv_mosaic.tsv");
     let infer = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -3784,10 +3689,10 @@ fn test_syng_infer_nested_sv_noisy_low_coverage_phase_blocks() {
             mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer on noisy nested-SV reads");
+        .expect("failed to run impg genotype on noisy nested-SV reads");
     assert!(
         infer.status.success(),
-        "impg infer on noisy nested-SV reads failed: {}",
+        "impg genotype on noisy nested-SV reads failed: {}",
         String::from_utf8_lossy(&infer.stderr)
     );
     let mosaic = std::fs::read_to_string(&mosaic_path).unwrap();
@@ -3952,7 +3857,7 @@ fn test_syng_infer_read_walk_emission_resolves_order_decoy() {
     let mosaic_path = dir.join("ordered_repeat_mosaic.tsv");
     let infer = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "--node-weight",
             "none",
             "-a",
@@ -3985,10 +3890,10 @@ fn test_syng_infer_read_walk_emission_resolves_order_decoy() {
             mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer on read-walk order decoy");
+        .expect("failed to run impg genotype on read-walk order decoy");
     assert!(
         infer.status.success(),
-        "impg infer on read-walk order decoy failed: {}\nstdout:\n{}",
+        "impg genotype on read-walk order decoy failed: {}\nstdout:\n{}",
         String::from_utf8_lossy(&infer.stderr),
         String::from_utf8_lossy(&infer.stdout)
     );
@@ -4139,7 +4044,7 @@ fn test_syng_infer_paralogous_swapped_copies_avoid_decoy_collapse() {
     let mosaic_path = dir.join("paralogy_mosaic.tsv");
     let infer = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "-a",
             idx_prefix.to_str().unwrap(),
             "--proj",
@@ -4166,10 +4071,10 @@ fn test_syng_infer_paralogous_swapped_copies_avoid_decoy_collapse() {
             mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer on swapped-paralog reads");
+        .expect("failed to run impg genotype on swapped-paralog reads");
     assert!(
         infer.status.success(),
-        "impg infer on swapped-paralog reads failed: {}",
+        "impg genotype on swapped-paralog reads failed: {}",
         String::from_utf8_lossy(&infer.stderr)
     );
     let mosaic = std::fs::read_to_string(&mosaic_path).unwrap();

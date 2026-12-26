@@ -11,12 +11,12 @@ and simple cases must not silently produce strange assignments.
 | Test | Fixture | Evidence path | What is proven |
 | --- | --- | --- | --- |
 | `test_pack_tsv_matches_independent_syncmer_vector_for_fasta_and_fastq` | Two-haplotype panel with allele-specific reads plus one read shorter than the syng syncmer length | `impg map -o pack-tsv` against FASTQ and FASTA query files | The CLI pack TSV exactly equals an independently accumulated vector from `SyngMatcher::matched_syncmers_in_sequence`; FASTA and FASTQ inputs produce identical vectors; short reads below syncmer length do not contribute phantom evidence. |
-| `test_genotype_truth_known_homozygote_heterozygote_and_decoy` | A/B haplotypes with a third unsampled decoy haplotype sharing the same flanks | `impg genotype cos` over independently written pack TSVs | An easy A/A sample ranks A/A first; an A/B sample ranks A/B first; the decoy is available as a candidate but not selected in the top call. |
+| `test_genotype_truth_known_homozygote_heterozygote_and_decoy` | A/B haplotypes with a third unsampled decoy haplotype sharing the same flanks | `impg genotype` over independently written pack TSVs | An easy A/A sample ranks A/A first; an A/B sample ranks A/B first; the decoy is available as a candidate but not selected in the top call. |
 | `test_repeated_node_pack_dedup_and_cnv_counting_counterfactual` | Single-copy and duplicated-copy CNV haplotypes, with one full duplicated read | `impg map -o pack-tsv` plus direct cosine scoring over a minimal CNV feature model | Current pack semantics are distinct syng nodes per retained read. Repeated syncmer-node occurrences are present in the read, but the emitted pack vector deduplicates them per read. A counterfactual per-occurrence sample vector flips a one-copy/two-copy ranking, making the semantic choice explicit. |
-| `test_projection_bundle_gaf_read_walk_evidence_rewards_recombinant_stitching` | Four haplotypes A/B plus recombinant C/D across two blocks | `impg map -o proj`, compressed GAF read walks, `impg infer --stitch beam` | Projection bundles contain oriented syng GAF read walks; read-link rewards are nonzero across the second partition; beam stitching selects the sampled recombinant haplotypes C and D. |
+| `test_projection_bundle_gaf_read_walk_evidence_rewards_recombinant_stitching` | Four haplotypes A/B plus recombinant C/D across two blocks | `impg map -o proj`, compressed GAF read walks, `impg genotype --stitch beam` | Projection bundles contain oriented syng GAF read walks; read-link rewards are nonzero across the second partition; beam stitching selects the sampled recombinant haplotypes C and D. |
 | `star_segments_use_ln_tags_for_candidate_intervals_and_weights` | GFA with `S` records using `*` sequence plus `LN:i` length tags | GFA graph candidate extraction with `length-normalized` contribution model | GFA path coordinates and candidate weights use segment lengths from `LN:i` when sequence is absent. |
 | `repeated_gfa_path_steps_are_counted_in_candidate_vectors` | GFA path that traverses one segment twice | GFA graph candidate extraction with raw contribution model | Repeated GFA path steps increase candidate raw counts and scoring weights. |
-| `genotype_cos_gfa_debug_report_exposes_lengths_repeats_and_scores` | Three-path GFA with unequal segment lengths and one repeated segment path | `impg genotype cos --graph --pack --debug-report` | The graph debug report exposes segment lengths, raw sample counts, repeated candidate segment counts, dot contributions, and the final assignment. |
+| `genotype_gfa_debug_report_exposes_lengths_repeats_and_scores` | Three-path GFA with unequal segment lengths and one repeated segment path | `impg genotype -a --pack --debug-report` | The graph debug report exposes segment lengths, raw sample counts, repeated candidate segment counts, dot contributions, and the final assignment. |
 
 The syng tests live in `tests/test_genotype_validation_suite.rs`. They build
 small syng indexes in-process and then exercise the real CLI for the user-facing
@@ -42,7 +42,7 @@ This is deliberate current behavior, not an accidental side effect:
   sample vector ranks the single-copy model first; under per-occurrence sample
   counting the duplicated model ranks first.
 
-The report emitted by `impg genotype cos --emit-report` already states this as
+The report emitted by `impg genotype --emit-report` already states this as
 `sample_pack_counting_semantics = distinct_nodes_per_read`.
 
 ## Node Length Assessment
@@ -106,7 +106,7 @@ Broader validation commands for this branch:
 cargo build
 cargo test -p impg --lib commands::genotype::tests::star_segments_use_ln_tags_for_candidate_intervals_and_weights
 cargo test -p impg --lib commands::genotype::tests::repeated_gfa_path_steps_are_counted_in_candidate_vectors
-cargo test --test test_genotype_gfa -- genotype_cos_gfa_debug_report_exposes_lengths_repeats_and_scores --nocapture
+cargo test --test test_genotype_gfa -- genotype_gfa_debug_report_exposes_lengths_repeats_and_scores --nocapture
 cargo test --test test_gfa_projection -- --nocapture
 cargo test --test test_genotype_validation_suite -- --test-threads=1
 cargo test --test test_syng_integration -- --test-threads=1

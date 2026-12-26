@@ -1,30 +1,30 @@
 # Genotype/Impute Debug Plan
 
-This note records the current state of `impg genotype`, `impg map`,
-`impg project`, and `impg infer` for locus-specific genotyping and syng-backed
+This note records the current state of `impg genotype`, `impg map`, and
+`impg project` for locus-specific genotyping and syng-backed
 imputation-style stitching. It is intentionally concrete: what works now, what
 does not, what evidence units are being scored, and which debug artifacts a
 human can inspect.
 
 ## Current Input Modes
 
-`impg genotype cos` has two implemented scoring backends.
+`impg genotype` has two implemented scoring backends.
 
-| User input | Directly accepted by `genotype cos` today? | Current path |
+| User input | Directly accepted by `genotype` today? | Current path |
 | --- | --- | --- |
 | Syng index prefix / sidecar | Yes | `-a/--index panel.syng -r PATH:start-end` builds syng syncmer-node candidate vectors and scores them against `--pack` or syng `--proj`. |
 | Syng-native render bundle | Yes | `--render-bundle` is routed to the syng backend when the manifest `feature_space` is `syng-syncmer-node`. |
-| Prebuilt GFA | Yes | `--graph local.gfa --pack sample.graph.pack.tsv` uses the GFA segment backend. `P` paths and `W` walks become candidate haplotypes. |
+| Prebuilt GFA | Yes | `-a local.gfa --pack sample.graph.pack.tsv` uses the GFA segment backend. `P` paths and `W` walks become candidate haplotypes. |
 | GFA-segment render bundle | Yes | `--render-bundle` is routed to the graph backend when the manifest `feature_space` is `gfa-segment` or `variation-graph-node`. |
 | Syng-derived local GFA built on demand | Yes, indirectly | Supplying `-a panel.syng -r PATH:start-end --sequence-files ... --gfa-engine ... --pack graph.pack.tsv` builds a temporary query GFA and then uses the graph backend. |
 | Binary/text pack | Yes | `--pack` is the aggregate coverage/support vector. TSV may be plain or compressed through niffler; binary uses the `IMPGPKB1` format. |
 | Projection bundle | Yes | `--proj` resolves to its `sample.pack` path. For GFA projection bundles the graph metadata is also checked. |
-| GAF | Not as a direct genotype evidence argument | For GFA graphs, first run `impg project --gfa local.gfa --gaf reads.gaf -O sample.gfa.proj` or `-o pack-tsv`; then genotype the resulting pack/projection. For syng, `impg map -o proj` includes `reads.gaf.zst`, but local `genotype cos` only uses the pack component. |
+| GAF | Next to the pack | `--gaf`, or the GAF of a `--proj` bundle, adds the adjacent node pairs of the reads (edges) to the cosine. For a GFA, `impg project --gfa local.gfa --gaf reads.gaf -O sample.gfa.proj` (or `-o pack-tsv`) also makes the pack from the GAF. |
 | FASTA / FASTQ reads | Not directly | Use `impg map -a panel.syng -q reads.fa/fq -o pack|pack-tsv|proj` first. |
 | BAM / CRAM | No | There is no BAM/CRAM reader in the genotype evidence path. Convert or align elsewhere, then project into a supported pack/projection format. |
-| Raw FASTA panel sequences | Not as sample evidence | FASTA/AGC panel sequence files can build syng indexes, query local graphs, and materialize graph output. They are not read-evidence inputs to `genotype cos`. |
+| Raw FASTA panel sequences | Not as sample evidence | FASTA/AGC panel sequence files can build syng indexes, query local graphs, and materialize graph output. They are not read-evidence inputs to `genotype`. |
 
-The practical boundary is that `genotype cos` scores a typed feature vector. It
+The practical boundary is that `genotype` scores a typed feature vector. It
 does not align reads itself. Read/query sequences become syng feature evidence
 through `impg map`; GAF graph walks become GFA-segment evidence through
 `impg project`.
@@ -39,7 +39,7 @@ syncmer node IDs.
 The GFA backend operates in `gfa-segment` or `variation-graph-node` feature
 space. It accepts:
 
-- `--graph <local.gfa>`;
+- `-a <local.gfa>`;
 - graph render bundles with graph-node feature space;
 - dynamic local GFAs constructed from a syng query when `--sequence-files` and
   a graph engine are supplied.
@@ -121,9 +121,9 @@ The following intermediate products can be emitted now:
 - `impg project -o pack-tsv`: typed GFA graph pack TSV with graph metadata.
 - `impg project -o proj`: GFA projection bundle containing `manifest.json`,
   `sample.pack.tsv`, a GAF copy, and `read-contributions.tsv`.
-- `impg genotype cos --emit-report <path>` or `--debug-report <path>`:
+- `impg genotype --emit-report <path>` or `--debug-report <path>`:
   sectioned TSV report for one genotype call.
-- `impg infer --emit-mosaic`, `--emit-fasta`, `--emit-gfa`: stitched local
+- `impg genotype --emit-mosaic`, `--emit-fasta`, `--emit-gfa`: stitched local
   call products when beam stitching is enabled or requested.
 
 The genotype debug report is the main human-readable locus artifact. For syng
@@ -148,12 +148,12 @@ Remaining debug gaps:
 
 There are three distinct concepts that should not be conflated:
 
-1. `genotype cos`: local genotype scoring over coverage vectors. This is a
+1. `genotype`: local genotype scoring over coverage vectors. This is a
    COSIGT/LikeGT-style cosine scorer. It is not a recombinant GBWT imputer.
 2. syng GBWT lookup: syng indexes are GBWT-backed and are used to find
    homologous path intervals, walk path ranges, and compute MEMs over signed
    syncmer walks.
-3. `infer --stitch beam`: a current imputation-like phase/mosaic layer over
+3. `genotype --stitch beam`: a current imputation-like phase/mosaic layer over
    local genotype calls. It can use syng GAF read walks and syng GBWT MEMs to
    reward read-supported transitions, then emit mosaic TSV/FASTA/GFA products.
 
@@ -176,7 +176,7 @@ The current focused coverage includes:
 - `project_cli_bundle_can_feed_graph_genotype_without_pack_feature_space_override`
 - `star_segments_use_ln_tags_for_candidate_intervals_and_weights`
 - `repeated_gfa_path_steps_are_counted_in_candidate_vectors`
-- `genotype_cos_gfa_debug_report_exposes_lengths_repeats_and_scores`
+- `genotype_gfa_debug_report_exposes_lengths_repeats_and_scores`
 
 These tests cover FASTA/FASTQ syng mapping, known homozygote/heterozygote
 calls, decoys, repeated syng nodes, recombinant read-link stitching, GFA GAF
@@ -190,7 +190,7 @@ Run the focused workstream checks with:
 ```bash
 cargo test -p impg --lib commands::genotype::tests::star_segments_use_ln_tags_for_candidate_intervals_and_weights
 cargo test -p impg --lib commands::genotype::tests::repeated_gfa_path_steps_are_counted_in_candidate_vectors
-cargo test --test test_genotype_gfa -- genotype_cos_gfa_debug_report_exposes_lengths_repeats_and_scores --nocapture
+cargo test --test test_genotype_gfa -- genotype_gfa_debug_report_exposes_lengths_repeats_and_scores --nocapture
 cargo test --test test_gfa_projection -- --nocapture
 cargo test --test test_genotype_validation_suite -- --test-threads=1
 ```

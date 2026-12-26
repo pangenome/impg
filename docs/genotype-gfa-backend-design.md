@@ -7,7 +7,7 @@ GFA backend is added behind typed feature-space checks.
 
 The current audit in
 [`genotype-evidence-audit.md`](genotype-evidence-audit.md) is the baseline:
-`impg genotype cos` consumes a syng index or syng-native render bundle plus a
+`impg genotype` consumes a syng index or syng-native render bundle plus a
 syng pack/projection, scores unsigned syncmer-node count vectors, and rejects
 local render bundles whose feature space is `gfa-segment`. The new path must
 extend the feature-vector model without making syng packs look like GFA packs.
@@ -35,20 +35,20 @@ extend the feature-vector model without making syng packs look like GFA packs.
   current syng score remains unchanged.
 - The minimal CLI should start with a projection boundary:
   `impg project --gfa/--render-bundle ... --gaf/--syng-pack/--bam ... -O
-  sample.proj`, then `impg genotype cos --render-bundle ... --proj sample.proj`.
+  sample.proj`, then `impg genotype --render-bundle ... --proj sample.proj`.
   `impg map --gfa` can become a convenience wrapper once graph-read mapping is
-  implemented. Direct `genotype cos --gfa graph.gfa --pack sample.pack` should
+  implemented. Direct `genotype --gfa graph.gfa --pack sample.pack` should
   wait until packs are typed enough to reject syng/GFA mismatches reliably.
 
 ## Implementation Status
 
-`impg genotype cos` now has an initial backend-neutral graph path for
+`impg genotype` now has an initial backend-neutral graph path for
 `gfa-segment` / `variation-graph-node` evidence while preserving the existing
 syng syncmer-node path.
 
 Implemented graph source modes:
 
-- `--graph <local.gfa>` loads a prebuilt local GFA directly.
+- `-a <local.gfa>` loads a prebuilt local GFA directly.
 - `--render-bundle <bundle>` loads render bundles whose manifest declares
   `feature_space = gfa-segment` or `variation-graph-node` and contains
   `graph_gfa`.
@@ -56,7 +56,7 @@ Implemented graph source modes:
   builds a dynamic GFA through the same `dispatch_gfa_engine` path used by
   `impg query -o gfa`, then genotypes that emitted graph.
 - A GFA produced by `impg query -o gfa...` can be handed back through
-  `--graph` with identical downstream semantics to an independently built GFA.
+  `-a` with identical downstream semantics to an independently built GFA.
 
 Implemented graph feature behavior:
 
@@ -64,7 +64,7 @@ Implemented graph feature behavior:
   or `LN:i:` when the sequence is `*`.
 - GFA `P` paths and `W` walks become candidate haplotypes. W-line names are
   imported as Pan-SN-like `sample#hap#seqid` names.
-- `--target-path PATH[:start-end]` names the target path. A spec that is a
+- `-r/--target-range PATH[:start-end]` names the target path. A spec that is a
   path name is that path, also when the name ends in `:start-end` as the
   P-lines of `impg query -o gfa` do. An interval labels the region and sets
   the span-fraction denominator. Each graph path is scored as a full-path
@@ -123,8 +123,8 @@ The syng backend has deliberately simple semantics:
 - Candidate vectors count syncmer-node occurrences in candidate path intervals.
 - Cosine uses raw counts with no node-length, read-length, mapping-quality, or
   orientation component.
-- Projection bundles may carry GAF read walks, but `genotype cos` consumes only
-  the pack path.
+- Projection bundles may carry GAF read walks, whose adjacent node pairs (edges)
+  also enter the cosine (`--no-edge-features` leaves them out).
 
 Those semantics are documented behavior. The GFA backend should use shared
 scoring machinery where possible, but it must be a separate feature-space
@@ -359,7 +359,7 @@ mapping quality, and optional base-quality/damage summaries for later scorers.
 
 ### FASTA/FASTQ To GFA Features
 
-FASTA/FASTQ require a graph-read mapper. Do not make `genotype cos` map reads
+FASTA/FASTQ require a graph-read mapper. Do not make `genotype` map reads
 internally. The intended flow is:
 
 ```text
@@ -367,7 +367,7 @@ reads.fa/fq
   -> graph mapper producing GAF/read walks
   -> impg project --gfa/--render-bundle --gaf reads.gaf
   -> sample.gfa.proj
-  -> impg genotype cos --proj sample.gfa.proj
+  -> impg genotype --proj sample.gfa.proj
 ```
 
 `impg map --gfa graph.gfa -q reads.fq -o proj -O sample.gfa.proj` can be added
@@ -510,7 +510,7 @@ impg project \
   -O sample.gfa.proj
 
 # Genotype a typed local graph bundle.
-impg genotype cos \
+impg genotype \
   --render-bundle locus.impg-gbz \
   --proj sample.gfa.proj \
   -r HG00000#0#chr6:31972057-32055418
@@ -519,15 +519,15 @@ impg genotype cos \
 For a pure external GFA with paths but no source translation:
 
 ```bash
-impg genotype cos \
-  --gfa graph.gfa \
+impg genotype \
+  -a graph.gfa \
   --proj sample.gfa.proj \
   -r graph_path:10000-20000
 ```
 
 The `--proj` path resolves the bundle's typed pack and relies on pack metadata
 for feature-space, graph ID, feature ID mode, and contribution-model checks.
-Direct `--gfa --pack` also works for typed pack TSVs, but `--proj` preserves the
+Direct `-a graph.gfa --pack` also works for typed pack TSVs, but `--proj` preserves the
 read-contribution table and manifest alongside the aggregate counts.
 
 ### Later Convenience
@@ -550,7 +550,7 @@ a convenience entry point, not a separate evidence model.
 Avoid this as the first interface:
 
 ```bash
-impg genotype cos --gfa graph.gfa --pack sample.pack
+impg genotype -a graph.gfa --pack sample.pack
 ```
 
 The existing `--pack` flag is strongly associated with syng packs, and current
@@ -639,7 +639,7 @@ Validation:
 - Syng projection boundary case: a syncmer spanning two graph nodes splits by
   overlap.
 
-### Stage 3: GFA Candidate Backend For `genotype cos`
+### Stage 3: GFA Candidate Backend For `genotype`
 
 - Factor the current syng-specific compute path so the scorer can consume
   backend-provided candidates and typed vectors.
@@ -651,7 +651,7 @@ Validation:
 Validation:
 
 - Existing syng genotype and infer tests continue to pass unchanged.
-- `genotype cos --render-bundle local-gfa --proj sample.gfa.proj` calls a known
+- `genotype --render-bundle local-gfa --proj sample.gfa.proj` calls a known
   synthetic genotype.
 - Mismatched projection/graph gives an explicit error before scoring.
 - `candidate-top-k`, ploidy, top-n, and combination budget behavior match the
@@ -662,8 +662,8 @@ Validation:
 - Add `impg project --gfa graph.gfa --gaf reads.gaf -O sample.gfa.proj`.
 - Add `impg project --render-bundle bundle --syng-pack sample.pack -O
   sample.gfa.proj`.
-- Add `genotype cos --render-bundle <gfa-segment bundle> --proj <typed proj>`.
-- Add `genotype cos --gfa <graph.gfa> --proj <typed proj>` only when graph path
+- Add `genotype --render-bundle <gfa-segment bundle> --proj <typed proj>`.
+- Add `genotype --gfa <graph.gfa> --proj <typed proj>` only when graph path
   coordinate candidate extraction is ready.
 - Keep direct `--gfa --pack` out of the first release unless the pack is typed.
 
@@ -679,7 +679,7 @@ Validation:
 - Add BAM/CRAM projection through render-bundle source/path translation.
 - Add `impg map --gfa` as a wrapper around a chosen graph alignment backend plus
   the same projection builder.
-- Add read-link support for GFA candidate walks in `infer`.
+- Add read-link support for GFA candidate walks in `genotype`.
 
 Validation:
 
@@ -783,7 +783,7 @@ reads/alignments/syng pack
   -> length-normalized typed coverage vector
 candidate graph paths
   -> length-normalized typed candidate vectors
-genotype cos
+genotype
   -> same combination scorer, guarded by feature-space compatibility
 ```
 

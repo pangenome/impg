@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::commands::{genotype, graph, partition};
-use crate::genotyping::{EvidenceBackend, FeatureSpace, ScoringMethod};
+use crate::genotyping::FeatureSpace;
 use crate::graph::reverse_complement;
 use crate::pack;
 use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
@@ -79,6 +79,8 @@ pub struct InferConfig<'a> {
     /// error removes); `None` = one syncmer length of the index
     pub read_resync_bp: Option<u64>,
     pub strict_stitch: bool,
+    /// Report of the scoring, for one region
+    pub emit_report: Option<&'a str>,
     pub emit_mosaic: Option<&'a str>,
     pub emit_fasta: Option<&'a str>,
     pub emit_gfa: Option<&'a str>,
@@ -181,7 +183,7 @@ struct MosaicPath {
 /// the first row's sequence), gaps at most `join_gap`, is a target.
 fn parse_bed_like(path: &str, join_gap: Option<u64>) -> io::Result<Vec<InferTarget>> {
     let group_partitions = join_gap.is_some();
-    let file = File::open(path)?;
+    let file = File::open(path).map_err(|e| io::Error::new(e.kind(), format!("'{path}': {e}")))?;
     let reader = BufReader::new(file);
     let mut targets = Vec::new();
     let mut rows_by_partition: BTreeMap<String, Vec<InferTarget>> = BTreeMap::new();
@@ -410,7 +412,7 @@ fn resolve_targets(config: &InferConfig<'_>) -> io::Result<Vec<InferTarget>> {
         let discovery = config.discovery.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "infer requires --target-range, --target-bed, --partitions, or discovery settings",
+                "impg genotype requires --target-range, --target-bed, --partitions, or discovery settings",
             )
         })?;
         discover_partitions(config.syng_prefix, discovery)?
@@ -466,7 +468,7 @@ fn compute_local_call_sets(
     targets: &[InferTarget],
     config: &InferConfig<'_>,
     sample_edges: Option<&FxHashMap<(i64, i64), f64>>,
-) -> Vec<LocalCallSet> {
+) -> io::Result<Vec<LocalCallSet>> {
     let mut call_sets = Vec::with_capacity(targets.len());
     for target in targets {
         let target_range = target_range_string(target);
@@ -491,28 +493,26 @@ fn compute_local_call_sets(
                 .as_ref()
                 .map_or(0, |d| d.merge_distance.max(0) as u64),
         };
-        match genotype::compute_syng_cosigt(syng_index, coverage, &query) {
-            Ok(output) if output.results.is_empty() => {
-                warn!("{}: sample {} has zero coverage over the candidate features, NO_CALL", output.region_name, config.pack_path);
-                call_sets.push(LocalCallSet {
-                    target: target.clone(),
-                    output: None,
-                    error: Some("sample pack has zero coverage over candidate graph features".into()),
-                })
+        let result = genotype::compute_syng_cosigt(syng_index, coverage, &query);
+        if let Some(path) = config.emit_report {
+            let mut report = BufWriter::new(File::create(path)?);
+            match &result {
+                Ok(output) => genotype::write_syng_cosigt_report(&mut report, config.syng_prefix, config.pack_path, &query, coverage, output)?,
+                Err(e) => writeln!(report, "#impg genotype report\n#format\tsectioned-tsv-v1\n#no_call\t{e}")?,
             }
-            Ok(output) => call_sets.push(LocalCallSet {
-                target: target.clone(),
-                output: Some(output),
-                error: None,
-            }),
-            Err(e) => call_sets.push(LocalCallSet {
-                target: target.clone(),
-                output: None,
-                error: Some(e.to_string().replace('\t', " ")),
-            }),
+            report.flush()?;
         }
+        let (output, error) = match result {
+            Ok(output) if output.results.is_empty() => (None, Some(genotype::ZERO_COVERAGE.to_string())),
+            Ok(output) => (Some(output), None),
+            Err(e) => (None, Some(e.to_string().replace('\t', " "))),
+        };
+        if let Some(reason) = &error {
+            warn!("{target_range}: NO_CALL for sample {}: {reason}", config.pack_path);
+        }
+        call_sets.push(LocalCallSet { target: target.clone(), output, error });
     }
-    call_sets
+    Ok(call_sets)
 }
 
 fn write_local_infer_output<W: Write>(
@@ -520,82 +520,44 @@ fn write_local_infer_output<W: Write>(
     call_sets: &[LocalCallSet],
     config: &InferConfig<'_>,
 ) -> io::Result<()> {
-    writeln!(out, "#impg infer")?;
-    writeln!(out, "#evidence_backend\t{}", EvidenceBackend::Pack.as_str())?;
+    let mut input = vec![("candidate_mode", format!("{:?}", config.candidate_mode))];
     if config.gaf_path.is_some() {
-        writeln!(out, "#read_walks\tgaf")?;
-        writeln!(
-            out,
-            "#read_link_model\tadjacent-candidate-walk-links;min_anchors={};weight={:.6};resync_bp={}",
-            config.min_read_link_anchors,
-            config.read_link_weight,
-            config
-                .read_resync_bp
-                .map_or_else(|| "syncmer".to_string(), |bp| bp.to_string())
-        )?;
+        input.push(("read_walks", "gaf".to_string()));
+        input.push((
+            "read_link_model",
+            format!(
+                "adjacent-candidate-walk-links;min_anchors={};weight={:.6};resync_bp={}",
+                config.min_read_link_anchors,
+                config.read_link_weight,
+                config
+                    .read_resync_bp
+                    .map_or_else(|| "syncmer".to_string(), |bp| bp.to_string())
+            ),
+        ));
     }
-    writeln!(out, "#score\t{}", ScoringMethod::Cos.as_str())?;
-    writeln!(
-        out,
-        "#feature_space\t{}",
-        FeatureSpace::SyngSyncmerNode.as_str()
-    )?;
-    writeln!(out, "#targets\t{}", call_sets.len())?;
     if config.phase_block_size > 0 {
-        writeln!(out, "#phase_block_size\t{}", config.phase_block_size)?;
+        input.push(("phase_block_size", config.phase_block_size.to_string()));
     }
-    writeln!(out, "#candidate_mode\t{:?}", config.candidate_mode)?;
-    writeln!(out, "#ploidy\t{}", config.ploidy)?;
-    writeln!(
+    genotype::write_call_header(
         out,
-        "#rank\tpartition\tchrom\tstart\tend\tmethod\tploidy\tsimilarity\tqv\thaplotypes\tregions\tcandidate_anchors\tcandidate_span_fractions\tstatus"
+        FeatureSpace::SyngSyncmerNode.as_str(),
+        call_sets.len(),
+        config.ploidy,
+        &input,
     )?;
-
     for call_set in call_sets {
-        let target = &call_set.target;
+        let t = &call_set.target;
+        let region = format!("{}\t{}\t{}\t{}", t.partition, t.chrom, t.start, t.end);
         match &call_set.output {
-            Some(result) => {
-                for (rank, genotype_result) in result.results.iter().enumerate() {
-                    let (haplotypes, regions, anchors, spans) =
-                        genotype::format_combination_columns(
-                            &result.candidates,
-                            &genotype_result.combination,
-                        );
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{:.3}\t{}\t{}\t{}\t{}\tPASS",
-                        rank + 1,
-                        target.partition,
-                        target.chrom,
-                        target.start,
-                        target.end,
-                        ScoringMethod::Cos.as_str(),
-                        result.ploidy,
-                        genotype_result.similarity,
-                        genotype_result.qv,
-                        haplotypes,
-                        regions,
-                        anchors,
-                        spans,
-                    )?;
-                }
-            }
-            None => {
-                writeln!(
-                    out,
-                    "1\t{}\t{}\t{}\t{}\t{}\t{}\t0.000000000\t0.000\t.\t.\t.\t.\tNO_CALL:{}",
-                    target.partition,
-                    target.chrom,
-                    target.start,
-                    target.end,
-                    ScoringMethod::Cos.as_str(),
-                    config.ploidy,
-                    call_set.error.as_deref().unwrap_or("unknown error")
-                )?;
-            }
+            Some(r) => genotype::write_call_rows(out, &region, r.ploidy, &r.candidates, &r.results)?,
+            None => genotype::write_no_call_row(
+                out,
+                &region,
+                config.ploidy,
+                call_set.error.as_deref().unwrap_or("unknown error"),
+            )?,
         }
     }
-
     Ok(())
 }
 
@@ -1438,7 +1400,7 @@ fn read_emission_for_phase(step: &MosaicStep, phase: usize) -> CandidateEmission
 
 fn write_mosaic_tsv(path: &str, mosaic: &MosaicPath, call_sets: &[LocalCallSet]) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
-    writeln!(out, "#impg infer mosaic")?;
+    writeln!(out, "#impg genotype mosaic")?;
     writeln!(out, "#score\t{:.6}", mosaic.score)?;
     writeln!(
         out,
@@ -1609,12 +1571,42 @@ fn write_mosaic_gfa(
 }
 
 pub fn run_syng_pack_infer<W: Write>(out: &mut W, config: &InferConfig<'_>) -> io::Result<()> {
+    genotype::check_scoring_options(
+        config.ploidy,
+        config.top_n,
+        config.min_span_fraction,
+        config.min_anchor_ratio,
+    )?;
     let targets = split_phase_blocks(resolve_targets(config)?, config.phase_block_size);
+    if config.emit_report.is_some() && targets.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--emit-report needs one region (or phase block), but there are {}", targets.len()),
+        ));
+    }
 
     info!("Loading syng index from prefix: {}", config.syng_prefix);
     let syng_index = syng::SyngIndex::load(config.syng_prefix, syng::SyncmerParams::default())?;
     info!("Loading sample pack coverage from {}", config.pack_path);
     let coverage = pack::read(config.pack_path)?;
+    let invalid = |message: String| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    if let Some(space) = genotype::read_graph_pack_metadata(config.pack_path)?.feature_space {
+        if space != FeatureSpace::SyngSyncmerNode.as_str() {
+            return invalid(format!("pack feature_space '{space}' does not fit a SYNG index"));
+        }
+    }
+    let nodes = syng_index.num_syncmer_nodes() as u64;
+    if let Some(n) = coverage.universe_nodes.filter(|&n| n != nodes) {
+        return invalid(format!("'{}' is the pack of another SYNG index: {n} nodes, this index has {nodes}", config.pack_path));
+    }
+    // As in `impg query` and with a GFA, a wrong name or end is an error, not a NO_CALL row
+    let names = &syng_index.name_map;
+    for t in &targets {
+        let length = names.name_to_path.get(&t.chrom).map_or(0, |&path| names.path_to_length[path as usize]);
+        if t.end as u64 > length {
+            return invalid(format!("region {}:{}-{} is not in the SYNG index", t.chrom, t.start, t.end));
+        }
+    }
     if let Some(gaf_path) = config.gaf_path {
         info!("Using read-walk projection from {}", gaf_path);
     }
@@ -1627,7 +1619,7 @@ pub fn run_syng_pack_infer<W: Write>(out: &mut W, config: &InferConfig<'_>) -> i
         }
         (true, Some(gaf)) => Some(genotype::read_gaf_edges(gaf, &|n: &str| n.parse::<i64>().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("GAF node '{n}': {e}"))), false)?),
     };
-    let call_sets = compute_local_call_sets(&syng_index, &coverage, &targets, config, sample_edges.as_ref());
+    let call_sets = compute_local_call_sets(&syng_index, &coverage, &targets, config, sample_edges.as_ref())?;
     write_local_infer_output(out, &call_sets, config)?;
 
     let wants_stitch = config.stitch == StitchMode::Beam
@@ -1840,6 +1832,7 @@ mod tests {
             stitch_gap: 1_000,
             stitch_beam: 0,
             strict_stitch: false,
+            emit_report: None,
             emit_mosaic: None,
             emit_fasta: None,
             emit_gfa: None,
