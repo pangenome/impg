@@ -16312,17 +16312,13 @@ mod tests {
 
     #[test]
     fn test_resolve_temp_dir_defaults_to_tmpdir() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = std::env::var_os("TMPDIR");
-        std::env::set_var("TMPDIR", dir.path());
-        let got = resolve_temp_dir(None);
-        match old {
-            Some(v) => std::env::set_var("TMPDIR", v),
-            None => std::env::remove_var("TMPDIR"),
-        }
+        // No set_var here: it would move the temporary files of the tests in other threads
+        let want = std::env::var_os("TMPDIR")
+            .filter(|d| !d.is_empty())
+            .map_or_else(|| std::env::current_dir().unwrap(), std::path::PathBuf::from);
         assert_eq!(
-            std::path::PathBuf::from(got.unwrap()),
-            dir.path().canonicalize().unwrap()
+            std::path::PathBuf::from(resolve_temp_dir(None).unwrap()),
+            want.canonicalize().unwrap()
         );
     }
 
