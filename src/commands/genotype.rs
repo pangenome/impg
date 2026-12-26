@@ -66,9 +66,9 @@ type PathHits = BTreeMap<(String, char), Vec<(u64, u64, Vec<syng::Anchor>)>>;
 
 /// Hits per path and strand, keeping only anchors whose node occurs at one
 /// position of the query window and at one position of each haplotype
-/// (PanSN `sample#haplotype`, or the whole path name without PanSN). A
-/// syncmer repeated in the window (a repeat element) matches every copy of it
-/// anywhere, so it must neither join copies nor stretch the query span. A
+/// (PanSN `sample#haplotype`, or the whole path name without a haplotype
+/// number). A syncmer repeated in the window (a repeat element) matches every copy
+/// of it anywhere, so it must neither join copies nor stretch the query span. A
 /// syncmer at two places of one haplotype (a transposon, a gene-family copy)
 /// cannot tell which place is the allele, so it anchors neither: a copy
 /// elsewhere that shares only such syncmers with the window loses every
@@ -78,7 +78,10 @@ fn unique_anchor_hits(hits: &[syng::HomologousIntervalWithAnchors]) -> PathHits 
     let haplotypes: Vec<String> = hits
         .iter()
         .map(|hit| {
+            // Unassigned contigs (`sample#U#contig`) can hold both haplotypes: each contig stands alone
+            let numbered = hit.genome.split('#').nth(1).is_some_and(|h| h.parse::<u32>().is_ok());
             sweepga::pansn::extract_pansn_key(&hit.genome, sweepga::pansn::PanSnLevel::Haplotype)
+                .filter(|_| numbered)
                 .unwrap_or_else(|| hit.genome.clone())
         })
         .collect();
@@ -3458,6 +3461,9 @@ mod tests {
                 100,
                 vec![anchor(0, 0, 7), anchor(800, 80, 9)],
             ),
+            // Unassigned contigs of C are two haplotypes, not two places of one
+            hit("C#U#ctg1", 0, 100, vec![anchor(800, 80, 9)]),
+            hit("C#U#ctg2", 0, 100, vec![anchor(800, 80, 9)]),
         ];
         let by_path = unique_anchor_hits(&hits);
         let kept: Vec<_> = by_path
@@ -3467,7 +3473,7 @@ mod tests {
                     .map(move |(start, _, anchors)| (genome.as_str(), *start, anchors.len()))
             })
             .collect();
-        assert_eq!(kept, [("A#1#chr1", 1_000, 1), ("B#1#chr1", 0, 1)]);
+        assert_eq!(kept, [("A#1#chr1", 1_000, 1), ("B#1#chr1", 0, 1), ("C#U#ctg1", 0, 1), ("C#U#ctg2", 0, 1)]);
     }
 
     #[test]
