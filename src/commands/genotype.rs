@@ -2232,15 +2232,19 @@ pub fn collect_graph_candidates(
         } else {
             parse_graph_path_spec(target_path)?
         };
-        let own_interval = |p: &GraphPath| p.name.strip_prefix(&name).is_some_and(|rest| rest.starts_with(':'));
+        // impg names the paths of its GFAs `sequence:start-end`, with the strand in a render bundle
+        let own_interval = |p: &GraphPath| {
+            let (path, own) = parse_graph_path_spec(p.name.trim_end_matches(&['(', ')', '+', '-'])).ok()?;
+            own.filter(|&(start, end)| path == name && interval.is_some_and(|(a, b)| a < end && b > start))
+        };
         let (target_start, target_end) = match graph.path_name_to_index.get(&name) {
             Some(&idx) => (graph.paths[idx].start, graph.paths[idx].start + graph.paths[idx].length),
-            // impg names the paths of its GFAs `sequence:start-end`: the region is only the label
-            None if interval.is_some() && graph.paths.iter().any(own_interval) => (0, u64::MAX),
+            // the region is only the label, so it has to overlap the path and not to lie inside it
+            None if graph.paths.iter().any(|p| own_interval(p).is_some()) => (0, u64::MAX),
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("target path '{}' is not present in graph", name),
+                    format!("target path '{target_path}' is not present in graph"),
                 ))
             }
         };
@@ -2492,6 +2496,15 @@ fn validate_graph_pack_compatibility(
                 ),
             ));
         }
+    } else if graph.build_command.is_some() {
+        // the node ids of an engine can change from one build to the next
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the pack does not name its graph, and the graph was built now (graph_id '{}'): give a pack of `impg project` or --pack-graph-id",
+                graph.graph_id
+            ),
+        ));
     }
     if let Some(mode) = metadata.feature_id_mode.as_deref() {
         if mode != graph.effective_feature_id_mode.as_str() {
@@ -3583,7 +3596,7 @@ P\th2\t1+,3+,4+\t*
             graph_source: GraphSource::Query {
                 gfa,
                 description: "unit-test",
-                build_command: Some("impg query -o gfa ..."),
+                build_command: None,
                 default_target_path: None,
             },
             pack_path,
@@ -3636,6 +3649,16 @@ P\talt\t1+,3+\t*
         assert_eq!(ref_candidate.features, vec![(1, 1), (2, 1), (3, 1)]);
         assert_eq!(ref_candidate.anchors, 3);
         assert!((ref_candidate.query_span_fraction - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn region_outside_the_graph_is_an_error() {
+        let gfa = "S\t1\tAAAA\nP\tref#1#chr:1000-1004\t1+\t*\n";
+        let mode = GraphFeatureIdMode::SegmentName;
+        let graph = parse_normalized_gfa(gfa, "test", None, None, FeatureSpace::GfaSegment.as_str(), mode).unwrap();
+        let region = |r| collect_graph_candidates(&graph, Some(r), GraphContributionModel::Raw);
+        assert!(region("ref#1#chr:990-1010").is_ok());
+        assert!(region("ref#1#chr:1004-1010").is_err());
     }
 
     #[test]

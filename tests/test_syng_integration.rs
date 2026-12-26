@@ -1956,7 +1956,12 @@ fn test_syng_genotype_cli_permutations() {
     };
     let refused = String::from_utf8_lossy(&run_gfa_pack(&[]).stderr).to_string();
     assert!(refused.contains("does not fit a SYNG index"), "{refused}");
-    let built = run_gfa_pack(&["--gfa-engine", "syng:blunt", "--node-mask", "none", "--sequence-files", fasta_path.to_str().unwrap()]);
+    let mut build = vec!["--gfa-engine", "syng:blunt", "--node-mask", "none", "-t", "1", "--sequence-files", fasta_path.to_str().unwrap()];
+    let refused = String::from_utf8_lossy(&run_gfa_pack(&build).stderr).to_string();
+    assert!(refused.contains("does not name its graph"), "{refused}");
+    let graph_id = refused.rsplit("graph_id '").next().unwrap().split('\'').next().unwrap();
+    build.extend(["--pack-graph-id", graph_id]);
+    let built = run_gfa_pack(&build);
     let built_stdout = String::from_utf8_lossy(&built.stdout);
     assert!(built_stdout.contains("\n1\t0\tsampleA#0#chr1\t0\t2100\t"), "{built:?}");
 

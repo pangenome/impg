@@ -473,8 +473,8 @@ cosine (`--no-edge-features` leaves them out). A region that cannot be typed get
 a `NO_CALL` row with the reason. Options that only one of the two inputs uses are
 listed apart in `impg genotype --help`, and are an error with the other input.
 With a SYNG index, `--gfa-engine` builds the GFA of the region from
-`--sequence-files` and genotypes on it. The options of the GFA engines are only
-for this case.
+`--sequence-files` and genotypes on it. The projection of the sample must come from
+the same graph. The options of the GFA engines are only for this case.
 
 With a SYNG index, omitting `-r`, `--target-bed` and `--partitions` finds the
 regions by partitioning the panel, which requires `-d/--merge-distance`. Add

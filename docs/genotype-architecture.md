@@ -146,8 +146,7 @@ impg genotype \
   -r REF:1000-2000 \
   --sequence-files panel.agc \
   --gfa-engine syng:crush \
-  --pack sample.graph.pack.tsv \
-  --pack-feature-space gfa-segment
+  --proj sample.gfa.proj
 ```
 
 See [`pangenome-genotyping-roadmap.md`](pangenome-genotyping-roadmap.md) for
