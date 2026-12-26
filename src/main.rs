@@ -5891,7 +5891,7 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(
             long,
             value_parser,
-            default_value = "0.05",
+            default_value = "0",
             conflicts_with = "depth_region"
         )]
         merge_tolerance: f64,

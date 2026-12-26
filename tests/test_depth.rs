@@ -60,7 +60,7 @@ fn every_base_is_reported_once_whatever_the_thread_count() {
         &[][..],
         &["--ref", "B"],
         &["-x"],
-        &["--merge-tolerance", "0"],
+        &["--merge-tolerance", "0.05"],
     ] {
         let one_thread = depth(dir.path(), &[&["-t", "1"], args].concat());
         for threads in ["2", "4"] {
