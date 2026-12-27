@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::commands::partition;
+use crate::commands::{partition, with_path};
 use crate::genotyping::{self, FeatureSpace, ScoringMethod};
 use crate::pack;
 use crate::syng;
@@ -30,11 +30,20 @@ pub struct HaplotypeCandidate {
     pub query_span_fraction: f64,
     pub features: Vec<(u32, u64)>,
     pub oriented_walk: Vec<syng::SyngWalkStep>,
+    haplotype: String,
+    /// The part of the region that the copy covers, if its contig ends inside the region
+    piece: Option<(u64, u64)>,
+    /// Smaller pieces of the same broken allele, on other contigs, scored with this one
+    rest: Vec<HaplotypeCandidate>,
     single_similarity: f64,
 }
 
-#[cfg(test)]
 impl HaplotypeCandidate {
+    fn parts(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.rest)
+    }
+
+    #[cfg(test)]
     pub(crate) fn new_for_test(path_name: &str, start: u64, end: u64, strand: char) -> Self {
         Self {
             path_name: path_name.to_string(),
@@ -45,6 +54,9 @@ impl HaplotypeCandidate {
             query_span_fraction: 1.0,
             features: Vec::new(),
             oriented_walk: Vec::new(),
+            haplotype: haplotype_of(path_name),
+            piece: None,
+            rest: Vec::new(),
             single_similarity: 1.0,
         }
     }
@@ -56,13 +68,28 @@ struct CandidateFeatures {
 }
 
 #[derive(Debug)]
-struct SyngCandidateGroup {
-    start: u64,
-    end: u64,
+pub(crate) struct SyngCandidateGroup {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
     anchors: Vec<syng::Anchor>,
 }
 
-type PathHits = BTreeMap<(String, char), Vec<(u64, u64, Vec<syng::Anchor>)>>;
+/// PanSN `sample#haplotype`, or the whole name without a haplotype number (`sample#U#contig`).
+fn haplotype_of(path: &str) -> String {
+    let numbered = path.split('#').nth(1).is_some_and(|h| h.parse::<u32>().is_ok());
+    sweepga::pansn::extract_pansn_key(path, sweepga::pansn::PanSnLevel::Haplotype)
+        .filter(|_| numbered)
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Start, end and unique anchors of a hit, and the query position where it begins along the path
+pub(crate) type PathHit = (u64, u64, Vec<syng::Anchor>, i64);
+pub(crate) type PathHits = BTreeMap<(String, char), Vec<PathHit>>;
+
+/// Query position of an anchor, growing along the path
+fn along(a: &syng::Anchor, strand: char) -> i64 {
+    if strand == '-' { -(a.query_pos as i64) } else { a.query_pos as i64 }
+}
 
 /// Hits per path and strand, keeping only anchors whose node occurs at one
 /// position of the query window and at one position of each haplotype
@@ -73,18 +100,9 @@ type PathHits = BTreeMap<(String, char), Vec<(u64, u64, Vec<syng::Anchor>)>>;
 /// cannot tell which place is the allele, so it anchors neither: a copy
 /// elsewhere that shares only such syncmers with the window loses every
 /// anchor, while the allele keeps those of its single-copy sequence. A hit
-/// left without anchors is dropped.
-fn unique_anchor_hits(hits: &[syng::HomologousIntervalWithAnchors]) -> PathHits {
-    let haplotypes: Vec<String> = hits
-        .iter()
-        .map(|hit| {
-            // Unassigned contigs (`sample#U#contig`) can hold both haplotypes: each contig stands alone
-            let numbered = hit.genome.split('#').nth(1).is_some_and(|h| h.parse::<u32>().is_ok());
-            sweepga::pansn::extract_pansn_key(&hit.genome, sweepga::pansn::PanSnLevel::Haplotype)
-                .filter(|_| numbered)
-                .unwrap_or_else(|| hit.genome.clone())
-        })
-        .collect();
+/// left without anchors stays, because it shows that the path has no hole there.
+pub(crate) fn unique_anchor_hits(hits: &[syng::HomologousIntervalWithAnchors]) -> PathHits {
+    let haplotypes: Vec<String> = hits.iter().map(|hit| haplotype_of(&hit.genome)).collect();
     let mut sites: FxHashMap<u32, (u64, bool)> = FxHashMap::default();
     let mut places: FxHashMap<(u32, &str), (u64, bool)> = FxHashMap::default();
     for (hit, haplotype) in hits.iter().zip(&haplotypes) {
@@ -107,11 +125,12 @@ fn unique_anchor_hits(hits: &[syng::HomologousIntervalWithAnchors]) -> PathHits 
             .filter(|a| sites[&a.node_id].1 && places[&(a.node_id, haplotype.as_str())].1)
             .copied()
             .collect();
-        if hit.end > hit.start && !unique.is_empty() {
+        let first = hit.anchors.iter().map(|a| along(a, hit.strand)).min();
+        if let Some(first) = first.filter(|_| hit.end > hit.start) {
             by_path
                 .entry((hit.genome.clone(), hit.strand))
                 .or_default()
-                .push((hit.start, hit.end, unique));
+                .push((hit.start, hit.end, unique, first));
         }
     }
     by_path
@@ -120,35 +139,46 @@ fn unique_anchor_hits(hits: &[syng::HomologousIntervalWithAnchors]) -> PathHits 
 /// Split the hits of one path and strand into copies by collinear chaining.
 /// Hit `j` precedes a later hit when the later one starts at most one syncmer
 /// (`syncmer_len` bp) after it (tandem copies, so a duplicated haplotype keeps
-/// its count), or at most `max_gap` bp after it as the continuation of the
-/// same alignment (one alignment split by an indel): its first anchor advances
-/// the query past `j`'s last anchor and stays within `max_gap` of its
-/// diagonal. Each hit takes the predecessor whose chain has the most anchors,
+/// its count), or continues the same alignment after an indel: its first anchor
+/// advances the query past `j`'s last anchor, and no hole between them is longer
+/// than `max_gap`. Hits without anchors close holes, so a tandem array of any
+/// length links its flanks. A shift of the diagonal above `max_gap` needs such an
+/// array: when a hit in between begins before the first anchor of the chain, the
+/// path starts the region again, and that is another copy.
+/// Each hit takes the predecessor whose chain has the most anchors,
 /// so a short repeat on the path (a few syncmers present twice) neither ends
 /// a copy nor captures its continuation. Copies are the chains with the most
 /// anchors, taken greedily; any other hit is a distinct copy (a paralog, a
 /// repeat elsewhere, even a nearby one). Each copy becomes its own candidate,
 /// and the stitch picks the one continuing the adjacent blocks.
-fn spanning_copies(
-    mut hits: Vec<(u64, u64, Vec<syng::Anchor>)>,
+pub(crate) fn spanning_copies(
+    mut hits: Vec<PathHit>,
     strand: char,
     max_gap: u64,
     syncmer_len: u64,
 ) -> Vec<SyngCandidateGroup> {
-    let diagonal = |a: &syng::Anchor| match strand {
-        '-' => a.target_pos as i64 + a.query_pos as i64,
-        _ => a.target_pos as i64 - a.query_pos as i64,
-    };
-    hits.sort_by_key(|&(start, end, _)| (start, end));
+    hits.sort_by_key(|&(start, end, ..)| (start, end));
+    // Per hit with anchors: its run (a longer hole starts a new one), and where the hits since the one before begin
+    let (mut run, mut run_end, mut low) = (0, 0, i64::MAX);
+    let (mut hits, runs): (Vec<_>, Vec<(usize, i64)>) = hits
+        .into_iter()
+        .filter_map(|hit| {
+            run += usize::from(hit.0 > run_end + max_gap.max(syncmer_len));
+            run_end = run_end.max(hit.1);
+            low = low.min(hit.3);
+            (!hit.2.is_empty()).then(|| (hit, (run, std::mem::replace(&mut low, i64::MAX))))
+        })
+        .unzip();
     let ends: Vec<_> = hits
         .iter()
-        .map(|(_, _, anchors)| {
+        .map(|(_, _, anchors, _)| {
             let first = anchors.iter().min_by_key(|a| (a.target_pos, a.query_pos));
             let last = anchors.iter().max_by_key(|a| (a.target_pos, a.query_pos));
             (first, last)
         })
         .collect();
-    let precedes = |j: usize, i: usize| {
+    let diagonal = |a: &syng::Anchor| a.target_pos as i64 - along(a, strand);
+    let precedes = |j: usize, i: usize, restarts: bool| {
         let (start, end) = (hits[i].0, hits[j].1);
         if start <= end.saturating_add(syncmer_len) {
             return true;
@@ -156,33 +186,25 @@ fn spanning_copies(
         let (Some(first), Some(last)) = (ends[i].0, ends[j].1) else {
             return false;
         };
-        let advances = match strand {
-            '-' => first.query_pos < last.query_pos,
-            _ => first.query_pos > last.query_pos,
-        };
-        start <= end.saturating_add(max_gap)
-            && advances
-            && diagonal(first).abs_diff(diagonal(last)) <= max_gap
+        along(first, strand) > along(last, strand)
+            && (!restarts || diagonal(first).abs_diff(diagonal(last)) <= max_gap)
     };
-    // A predecessor starts at most `reach` bp before the hit (hits are sorted by start)
-    let reach = hits
-        .iter()
-        .map(|(s, e, _)| e.saturating_sub(*s))
-        .max()
-        .unwrap_or(0)
-        + max_gap.max(syncmer_len);
+    let mut origin: Vec<i64> = ends.iter().map(|e| e.0.map_or(i64::MIN, |a| along(a, strand))).collect();
     let mut score = vec![0usize; hits.len()];
     let mut pred: Vec<Option<usize>> = vec![None; hits.len()];
     for i in 0..hits.len() {
+        let mut low = i64::MAX;
         for j in (0..i).rev() {
-            if hits[j].0.saturating_add(reach) < hits[i].0 {
+            if runs[j].0 != runs[i].0 {
                 break;
             }
-            if pred[i].is_none_or(|p| score[j] > score[p]) && precedes(j, i) {
+            low = low.min(runs[j + 1].1);
+            if pred[i].is_none_or(|p| score[j] > score[p]) && precedes(j, i, low < origin[j]) {
                 pred[i] = Some(j);
             }
         }
         score[i] = hits[i].2.len() + pred[i].map_or(0, |p| score[p]);
+        origin[i] = pred[i].map_or(origin[i], |p| origin[p]);
     }
     let mut order: Vec<usize> = (0..hits.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(score[i]), i));
@@ -224,15 +246,24 @@ fn spanning_copies(
     copies
 }
 
-/// One panel path fills ploidy slots with one copy: the same candidate twice
+/// Two contigs that end inside the region and share less than half of the shorter part.
+fn is_broken_allele(x: &HaplotypeCandidate, y: &HaplotypeCandidate) -> bool {
+    let (Some(a), Some(b)) = (x.piece, y.piece) else {
+        return false;
+    };
+    let shared = a.1.min(b.1).saturating_sub(a.0.max(b.0));
+    x.haplotype == y.haplotype && x.path_name != y.path_name && 2 * shared < (a.1 - a.0).min(b.1 - b.0)
+}
+
+/// One haplotype fills ploidy slots with one copy: the same candidate twice
 /// is a homozygous call, and a tandem duplication is one candidate whose
-/// features count both copies, but two different copies of one path would
-/// place that haplotype at two loci at once.
-fn uses_two_copies_of_one_path(candidates: &[HaplotypeCandidate], combination: &[usize]) -> bool {
+/// features count both copies, but two different copies of one haplotype would
+/// place it at two loci at once.
+fn uses_two_copies_of_one_haplotype(candidates: &[HaplotypeCandidate], combination: &[usize]) -> bool {
     combination.iter().enumerate().any(|(i, &a)| {
         combination[..i]
             .iter()
-            .any(|&b| b != a && candidates[b].path_name == candidates[a].path_name)
+            .any(|&b| b != a && candidates[b].haplotype == candidates[a].haplotype)
     })
 }
 
@@ -252,12 +283,11 @@ pub struct SyngCosigtQuery<'a> {
     /// Minimum anchors of a candidate as a fraction of the region's
     /// best-anchored candidate (0 = no minimum).
     pub min_anchor_ratio: f64,
-    /// Largest gap between hits of one candidate copy, at most the region
-    /// length; 0 = the region length.
-    pub max_copy_gap: u64,
     /// Keep in the cosine the nodes the panel also carries outside the
     /// candidates (by default they are left out).
     pub keep_shared_nodes: bool,
+    /// Keep the genotypes tied with the best one also beyond `top_n`: the stitch chooses among them.
+    pub keep_ties: bool,
     /// Syncmer node weight in the cosine (as `--node-weight` of the graph backend).
     pub node_weight: GraphNodeWeight,
     /// Edge counts of the read walks (adjacent syncmer pairs), added as features; None = syncmer nodes only.
@@ -276,7 +306,11 @@ pub struct SyngCosigtOutput {
     pub edges: Vec<(i64, i64)>,
     /// Sample counts of the nodes and edges, with edge features
     pub sample_counts: Option<FxHashMap<u32, u64>>,
+    /// Weight of each feature in the dot product (None = all 1)
+    pub feature_weights: Option<FxHashMap<u32, f64>>,
     pub results: Vec<CosigtResult>,
+    /// Reason of the NO_CALL row when `results` is empty
+    pub no_call_reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -303,7 +337,7 @@ impl GraphFeatureIdMode {
 pub enum GraphContributionModel {
     /// Score raw graph-node traversal counts.
     Raw,
-    /// Divide sample node counts by segment length and count candidate partial traversals by covered-bp / segment-length.
+    /// Divide the sample's aligned bases on each node (in a pack without them, its count) by the segment length and count candidate partial traversals by covered-bp / segment-length.
     LengthNormalized,
 }
 
@@ -379,7 +413,7 @@ fn feature_name(id: u32, edges: &[(i64, i64)], node: impl Fn(u32) -> String) -> 
 /// the same query name, start and end with `weight_queries` (as `impg project --weight-queries`).
 pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, weight_queries: bool) -> io::Result<FxHashMap<(i64, i64), f64>> {
     let open = || {
-        crate::fasta::open_reader(Path::new(path)).map_err(|e| io::Error::new(e.kind(), format!("GAF '{path}': {e}")))
+        crate::fasta::open_reads(Path::new(path)).map_err(|e| io::Error::new(e.kind(), format!("GAF '{path}': {e}")))
     };
     // Header lines of vg giraffe GAFs start with '@'
     let skip = |line: &str| line.trim().is_empty() || line.starts_with(['#', '@']);
@@ -394,7 +428,7 @@ pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, wei
             }
         }
     }
-    let (mut edges, mut records, mut steps) = (FxHashMap::default(), 0u64, Vec::new());
+    let (mut edges, mut records, mut unmapped, mut steps) = (FxHashMap::default(), 0u64, 0u64, Vec::new());
     for (no, line) in open()?.lines().enumerate() {
         let line = line?;
         if skip(&line) {
@@ -404,9 +438,13 @@ pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, wei
         if f.len() < 6 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path} line {}: fewer than 6 GAF columns", no + 1)));
         }
+        let p = f[5];
+        if p == "*" {
+            unmapped += 1;
+            continue;
+        }
         let w = if weight_queries { 1.0 / per_query[&key(&f)] as f64 } else { 1.0 };
         steps.clear();
-        let p = f[5];
         let mut i = 0;
         if !p.starts_with(['>', '<']) {
             // Comma-separated walk
@@ -427,7 +465,10 @@ pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, wei
         }
         records += 1;
     }
-    info!("Edge features from {path}: {records} GAF records, {} distinct edges (weight queries: {weight_queries})", edges.len());
+    if records == 0 {
+        warn!("GAF '{path}' has no mapped records: every edge of the haplotypes counts as one without reads");
+    }
+    info!("Edge features from {path}: {records} GAF records, {unmapped} unmapped records skipped, {} distinct edges (weight queries: {weight_queries})", edges.len());
     Ok(edges)
 }
 
@@ -533,6 +574,7 @@ pub struct GraphPackMetadata {
     pub graph_id: Option<String>,
     pub feature_id_mode: Option<String>,
     pub contribution_model: Option<String>,
+    pub weight_queries: Option<String>,
     pub source: Option<String>,
 }
 
@@ -549,6 +591,8 @@ pub struct GraphCosigtOutput {
     pub selected_features: Vec<u32>,
     pub sample_raw_counts: FxHashMap<u32, u64>,
     pub sample_weights: FxHashMap<u32, f64>,
+    /// Sample values times the square root of the node weight, as the score used them (None = `sample_weights`)
+    pub scored_weights: Option<FxHashMap<u32, f64>>,
     pub pack_metadata: GraphPackMetadata,
     pub pack_nonzero_nodes: u64,
     pub pack_universe_nodes: Option<u64>,
@@ -603,7 +647,7 @@ fn unique_anchor_extent(
     let positions = by_path
         .values()
         .flatten()
-        .flat_map(|(_, _, anchors)| anchors.iter().map(|a| a.query_pos));
+        .flat_map(|(_, _, anchors, _)| anchors.iter().map(|a| a.query_pos));
     let (lo, hi) = positions.fold((u64::MAX, 0), |(lo, hi), p| (lo.min(p), hi.max(p)));
     if lo == u64::MAX {
         return (region_start, region_end);
@@ -620,11 +664,67 @@ fn unique_anchor_extent(
 }
 
 /// Keep the candidates with at least `min_ratio` times the anchors of the
-/// best-anchored one: a copy that shares a small fraction of the best copy's
-/// anchors is a paralog or a repeat reaching across the region, not an allele.
-fn retain_anchor_ratio(candidates: &mut Vec<HaplotypeCandidate>, min_ratio: f64) {
-    let best = candidates.iter().map(|c| c.anchors).max().unwrap_or(0);
-    candidates.retain(|c| c.anchors as f64 >= min_ratio * best as f64);
+/// best-anchored one, and with `paralogs` = false also at least half of the
+/// anchors of the best copy of their haplotype: a copy that shares a small
+/// fraction of the best copy's anchors is a paralog or a repeat reaching
+/// across the region, not an allele. The pieces of a broken allele, also those
+/// that the other filters dropped (`cut`), become one candidate, the largest one,
+/// if together they cover `min_span` of the region. Else they stay in `cut`.
+fn retain_anchor_ratio(
+    candidates: &mut Vec<HaplotypeCandidate>,
+    cut: &mut Vec<HaplotypeCandidate>,
+    min_anchors: usize,
+    min_span: f64,
+    min_ratio: f64,
+    paralogs: bool,
+) {
+    let mut best: FxHashMap<String, usize> = FxHashMap::default();
+    for (i, c) in candidates.iter().enumerate() {
+        let own = best.entry(c.haplotype.clone()).or_insert(i);
+        if c.anchors > candidates[*own].anchors {
+            *own = i;
+        }
+    }
+    let top = candidates.iter().map(|c| c.anchors).max().unwrap_or(0);
+    let least = (min_ratio * top as f64).max(min_anchors as f64);
+    let mut keep = Vec::with_capacity(candidates.len());
+    for c in candidates.iter() {
+        let own = &candidates[best[&c.haplotype]];
+        let broken = is_broken_allele(c, own);
+        if broken {
+            cut.push(c.clone());
+        }
+        keep.push(!broken && c.anchors as f64 >= least && (paralogs || 2 * c.anchors >= own.anchors));
+    }
+    let own_best = keep.len();
+    cut.sort_by_key(|c| std::cmp::Reverse(c.anchors));
+    for c in cut.drain(..) {
+        match best.get(&c.haplotype) {
+            None => {
+                best.insert(c.haplotype.clone(), candidates.len());
+                candidates.push(c);
+            }
+            Some(&own) if is_broken_allele(&c, &candidates[own]) => {
+                let own = &mut candidates[own];
+                own.features.extend(&c.features);
+                own.features.sort_unstable();
+                own.features.dedup_by(|b, a| a.0 == b.0 && { a.1 += b.1; true });
+                own.rest.push(c);
+            }
+            _ => {}
+        }
+    }
+    keep.extend(candidates[own_best..].iter().map(|c| {
+        c.parts().map(|p| p.anchors).sum::<usize>() as f64 >= least
+            && c.parts().map(|p| p.query_span_fraction).sum::<f64>() >= min_span
+    }));
+    for (i, c) in std::mem::take(candidates).into_iter().enumerate() {
+        if keep[i] {
+            candidates.push(c);
+        } else if i >= own_best {
+            cut.push(c);
+        }
+    }
 }
 
 /// Candidate nodes that the panel also carries outside the candidates. A
@@ -634,13 +734,15 @@ fn retain_anchor_ratio(candidates: &mut Vec<HaplotypeCandidate>, min_ratio: f64)
 /// containing it explain reads from the whole genome. `gbwt_occurrences`
 /// gives a node's occurrences in the GBWT, which holds every panel path in
 /// both orientations, so twice its occurrences in the panel; the copies
-/// inside the candidates are counted once per path position.
+/// inside the candidates, and inside the pieces of broken alleles (`cut`), are
+/// counted once per path position.
 fn nodes_outside_candidates(
     candidates: &[HaplotypeCandidate],
+    cut: &[HaplotypeCandidate],
     gbwt_occurrences: impl Fn(u32) -> io::Result<u32>,
 ) -> io::Result<FxHashSet<u32>> {
     let mut inside: FxHashMap<u32, FxHashSet<(&str, u64)>> = FxHashMap::default();
-    for c in candidates {
+    for c in candidates.iter().chain(cut).flat_map(HaplotypeCandidate::parts) {
         for step in &c.oriented_walk {
             inside
                 .entry(step.signed_node.unsigned_abs())
@@ -706,8 +808,7 @@ fn collect_syng_candidates(
     min_anchors: usize,
     min_span_fraction: f64,
     min_anchor_ratio: f64,
-    max_copy_gap: u64,
-) -> io::Result<Vec<HaplotypeCandidate>> {
+) -> io::Result<(Vec<HaplotypeCandidate>, Vec<HaplotypeCandidate>)> {
     let syncmer_len = syng_index.syncmer_length_bp() as u64;
     let hits = syng_index.query_region_with_anchors_ext(
         target_name,
@@ -717,11 +818,15 @@ fn collect_syng_candidates(
         extension,
     )?;
     let mut candidates = Vec::new();
+    let mut cut = Vec::new();
+    let (mut copies, mut few_anchors, mut short_span) = (0, 0, 0);
 
     match mode {
         CandidateMode::Overlapping => {
             for hit in hits {
+                copies += 1;
                 if hit.anchors.len() < min_anchors || hit.end <= hit.start {
+                    few_anchors += 1;
                     continue;
                 }
                 let query_span_fraction =
@@ -732,6 +837,9 @@ fn collect_syng_candidates(
                     continue;
                 }
                 candidates.push(HaplotypeCandidate {
+                    haplotype: haplotype_of(&hit.genome),
+                    piece: None,
+                    rest: Vec::new(),
                     path_name: hit.genome,
                     start: hit.start,
                     end: hit.end,
@@ -748,18 +856,24 @@ fn collect_syng_candidates(
             let by_path = unique_anchor_hits(&hits);
             let (reach_start, reach_end) =
                 unique_anchor_extent(&by_path, region_start, region_end, syncmer_len);
-            let region_len = region_end.saturating_sub(region_start).max(1);
-            let max_gap = match max_copy_gap {
-                0 => region_len,
-                gap => gap.min(region_len),
-            };
+            let names = &syng_index.name_map;
 
             for ((path_name, strand), path_hits) in by_path {
-                for group in spanning_copies(path_hits, strand, max_gap, syncmer_len) {
+                let path_length = names.path_to_length[names.name_to_path[&path_name] as usize];
+                for group in spanning_copies(path_hits, strand, region_end - region_start, syncmer_len) {
+                    copies += 1;
                     let query_span_fraction =
                         anchor_span_fraction(&group.anchors, reach_start, reach_end, syncmer_len);
-                    if group.anchors.len() < min_anchors || query_span_fraction < min_span_fraction
-                    {
+                    // The contig ends inside the region when it has no room for the bases that the copy lacks
+                    let part = (group.anchors[0].query_pos, group.anchors[group.anchors.len() - 1].query_pos + syncmer_len);
+                    let (left, right) = (part.0.saturating_sub(region_start), region_end.saturating_sub(part.1));
+                    let (before, after) = if strand == '-' { (right, left) } else { (left, right) };
+                    let piece = (group.start < before || path_length.saturating_sub(group.end) < after).then_some(part);
+                    let few = group.anchors.len() < min_anchors;
+                    let short = !few && query_span_fraction < min_span_fraction;
+                    few_anchors += usize::from(few);
+                    short_span += usize::from(short);
+                    if (few || short) && piece.is_none() {
                         continue;
                     }
                     let features =
@@ -767,7 +881,10 @@ fn collect_syng_candidates(
                     if features.unoriented.is_empty() {
                         continue;
                     }
-                    candidates.push(HaplotypeCandidate {
+                    let copy = HaplotypeCandidate {
+                        haplotype: haplotype_of(&path_name),
+                        piece,
+                        rest: Vec::new(),
                         path_name: path_name.clone(),
                         start: group.start,
                         end: group.end,
@@ -777,13 +894,26 @@ fn collect_syng_candidates(
                         features: features.unoriented,
                         oriented_walk: features.oriented_walk,
                         single_similarity: 0.0,
-                    });
+                    };
+                    if few || short { cut.push(copy) } else { candidates.push(copy) }
                 }
             }
         }
     }
 
-    retain_anchor_ratio(&mut candidates, min_anchor_ratio);
+    let found = format!("{copies} copies with anchors, {few_anchors} below --min-anchors, {short_span} below --min-span-fraction");
+    if candidates.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("no syng genotype candidates were found for the requested range ({found})"),
+        ));
+    }
+    let before = candidates.len();
+    retain_anchor_ratio(&mut candidates, &mut cut, min_anchors, min_span_fraction, min_anchor_ratio, mode == CandidateMode::Overlapping);
+    info!(
+        "{target_name}:{region_start}-{region_end}: {found}, {before} pass, {} candidates after --min-anchor-ratio, half of the best copy of the haplotype, and pieces of broken alleles",
+        candidates.len()
+    );
 
     candidates.sort_by(|a, b| {
         a.path_name
@@ -792,7 +922,7 @@ fn collect_syng_candidates(
             .then(a.start.cmp(&b.start))
             .then(a.end.cmp(&b.end))
     });
-    Ok(candidates)
+    Ok((candidates, cut))
 }
 
 pub(crate) trait CosigtCandidate {
@@ -926,15 +1056,11 @@ fn rank_candidates_with<C: CosigtCandidate>(
 fn rank_cosigt(
     candidates: &mut Vec<HaplotypeCandidate>,
     sample_counts: &FxHashMap<u32, u64>,
-    ploidy: usize,
-    top_n: usize,
-    candidate_top_k: usize,
-    max_combinations: u64,
-    one_copy_per_path: bool,
+    query: &SyngCosigtQuery<'_>,
 ) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
-    let (mut results, selected_features) = rank_candidates_with(
+    rank_candidates_with(
         candidates,
-        candidate_top_k,
+        query.candidate_top_k,
         usize::MAX,
         |cands| genotyping::feature_universe(cands.iter().map(CosigtCandidate::scoring_features)),
         |features| genotyping::sample_norm_sq_for_features(sample_counts, features),
@@ -944,16 +1070,11 @@ fn rank_cosigt(
                 cand_features,
                 sample_counts,
                 norm_sq,
-                ploidy,
-                max_combinations,
+                query.ploidy,
+                query.max_combinations,
             )
         },
-    )?;
-    if one_copy_per_path {
-        results.retain(|result| !uses_two_copies_of_one_path(candidates, &result.combination));
-    }
-    results.truncate(top_n);
-    Ok((results, selected_features))
+    )
 }
 
 pub(crate) fn format_candidate_region_parts(
@@ -1042,7 +1163,15 @@ pub(crate) fn write_call_rows<W: Write, C: CosigtCandidate>(
     Ok(())
 }
 
-pub(crate) const ZERO_COVERAGE: &str = "sample pack has zero coverage over candidate graph features";
+const ZERO_COVERAGE: &str = "sample pack has zero coverage over candidate graph features";
+
+/// NO_CALL reason when no scored node has reads, `masked` nodes have reads but `mask` hides them.
+fn no_coverage_reason(masked: usize, mask: &str) -> String {
+    match masked {
+        0 => ZERO_COVERAGE.to_string(),
+        _ => format!("the sample has reads only on masked nodes, {masked} of them ({mask})"),
+    }
+}
 
 pub(crate) fn write_no_call_row<W: Write>(
     out: &mut W,
@@ -1131,6 +1260,7 @@ fn feature_count_stats(features: &[(u32, u64)]) -> (u64, usize, u64, u64) {
 fn candidate_sample_overlap(
     candidate: &HaplotypeCandidate,
     sample_counts: &FxHashMap<u32, u64>,
+    weight: impl Fn(u32) -> f64,
 ) -> (usize, u64, f64) {
     let mut overlap_unique_nodes = 0usize;
     let mut overlap_sample_count_mass = 0u64;
@@ -1140,7 +1270,7 @@ fn candidate_sample_overlap(
         if sample_count > 0 {
             overlap_unique_nodes += 1;
             overlap_sample_count_mass += sample_count;
-            dot += sample_count as f64 * candidate_count as f64;
+            dot += sample_count as f64 * candidate_count as f64 * weight(node_id);
         }
     }
     (overlap_unique_nodes, overlap_sample_count_mass, dot)
@@ -1169,6 +1299,8 @@ pub fn write_syng_cosigt_report<W: Write>(
     result: &SyngCosigtOutput,
 ) -> io::Result<()> {
     let counts = result.sample_counts.as_ref().unwrap_or(&coverage.counts);
+    let weight = |id: u32| result.feature_weights.as_ref().map_or(1.0, |w| w[&id]);
+    let results = &result.results[..result.results.len().min(config.top_n)];
     let name = |id: u32| feature_name(id, &result.edges, |node| node.to_string());
     writeln!(out, "#impg genotype report")?;
     writeln!(out, "#format\tsectioned-tsv-v1")?;
@@ -1242,8 +1374,11 @@ pub fn write_syng_cosigt_report<W: Write>(
         .iter()
         .filter(|node_id| counts.get(node_id).copied().unwrap_or(0) > 0)
         .count();
-    let sample_norm_sq =
-        genotyping::sample_norm_sq_for_features(counts, &result.selected_features);
+    let sample_norm_sq: f64 = result
+        .selected_features
+        .iter()
+        .map(|&id| weight(id) * (counts.get(&id).copied().unwrap_or(0) as f64).powi(2))
+        .sum();
     writeln!(out, "#section\tpack_evidence_summary")?;
     writeln!(out, "metric\tvalue")?;
     write_report_kv(out, "pack_nonzero_nodes", coverage.nonzero_nodes)?;
@@ -1303,7 +1438,7 @@ pub fn write_syng_cosigt_report<W: Write>(
         let (total_mass, repeated_nodes, repeated_extra_count, max_node_count) =
             feature_count_stats(&candidate.features);
         let (overlap_unique_nodes, overlap_sample_count_mass, overlap_dot) =
-            candidate_sample_overlap(candidate, counts);
+            candidate_sample_overlap(candidate, counts, weight);
         writeln!(
             out,
             "{}\t{}\t{}:{}-{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{}\t{}\t{:.3}",
@@ -1338,10 +1473,10 @@ pub fn write_syng_cosigt_report<W: Write>(
     for (idx, candidate) in result.candidates.iter().enumerate() {
         for &(node_id, candidate_count) in &candidate.features {
             let sample_count = counts.get(&node_id).copied().unwrap_or(0);
-            let dot_contribution = sample_count as f64 * candidate_count as f64;
+            let dot_contribution = sample_count as f64 * candidate_count as f64 * weight(node_id);
             writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}\t{:.3}",
+                "{}\t{}\t{}\t{}\t{}\t{:.9}",
                 idx, candidate.path_name, name(node_id), sample_count, candidate_count, dot_contribution,
             )?;
         }
@@ -1352,14 +1487,14 @@ pub fn write_syng_cosigt_report<W: Write>(
         out,
         "rank\tmethod\tploidy\tsimilarity\tqv\tdot\tsample_norm\tgenotype_norm\tcandidate_indices\thaplotypes\tregions\tcandidate_anchors\tcandidate_span_fractions"
     )?;
-    write_report_result_rows(out, result.ploidy, &result.candidates, &result.results, ZERO_COVERAGE)?;
+    write_report_result_rows(out, result.ploidy, &result.candidates, results, &result.no_call_reason)?;
 
     writeln!(out, "#section\tresult_features")?;
     writeln!(
         out,
         "rank\tnode_id\tsample_count\tcandidate_counts\tgenotype_count\tdot_contribution"
     )?;
-    for (rank, genotype_result) in result.results.iter().enumerate() {
+    for (rank, genotype_result) in results.iter().enumerate() {
         let mut genotype_counts = BTreeMap::new();
         for &candidate_idx in &genotype_result.combination {
             for &(node_id, count) in &result.candidates[candidate_idx].features {
@@ -1376,10 +1511,10 @@ pub fn write_syng_cosigt_report<W: Write>(
                         .to_string()
                 })
                 .collect();
-            let dot_contribution = sample_count as f64 * genotype_count as f64;
+            let dot_contribution = sample_count as f64 * genotype_count as f64 * weight(node_id);
             writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}\t{:.3}",
+                "{}\t{}\t{}\t{}\t{}\t{:.9}",
                 rank + 1,
                 name(node_id),
                 sample_count,
@@ -1416,6 +1551,17 @@ pub(crate) fn check_scoring_options(
     Ok(())
 }
 
+/// Candidates to combine: with --candidate-top-k 0 as many as --max-combinations allows.
+fn fit_top_k(top_k: usize, candidates: usize, ploidy: usize, max_combinations: u64, region: &str) -> usize {
+    let fits = |k: usize| (1..=ploidy).fold(1.0, |n, i| n * (k + ploidy - i) as f64 / i as f64) <= max_combinations as f64;
+    if top_k > 0 || fits(candidates) {
+        return top_k;
+    }
+    let k = (1..candidates).rev().find(|&k| fits(k)).unwrap_or(1);
+    warn!("{region}: {candidates} candidates make more than --max-combinations ({max_combinations}) genotypes, only the {k} most similar candidates are combined");
+    k
+}
+
 pub fn compute_syng_cosigt(
     syng_index: &syng::SyngIndex,
     coverage: &pack::Coverage,
@@ -1435,7 +1581,7 @@ pub fn compute_syng_cosigt(
     let region_start = range_start as u64;
     let region_end = range_end as u64;
 
-    let mut candidates = collect_syng_candidates(
+    let (mut candidates, cut) = collect_syng_candidates(
         syng_index,
         &target_name,
         region_start,
@@ -1446,16 +1592,13 @@ pub fn compute_syng_cosigt(
         query.min_anchors,
         query.min_span_fraction,
         query.min_anchor_ratio,
-        query.max_copy_gap,
     )?;
-    if candidates.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "no syng genotype candidates were found for the requested range",
-        ));
-    }
+    let query = &SyngCosigtQuery {
+        candidate_top_k: fit_top_k(query.candidate_top_k, candidates.len(), query.ploidy, query.max_combinations, &region_name),
+        ..*query
+    };
     let shared = if !query.keep_shared_nodes {
-        nodes_outside_candidates(&candidates, |node| {
+        nodes_outside_candidates(&candidates, &cut, |node| {
             syng_index.syncmer_node_occurrence_count(node)
         })?
     } else {
@@ -1482,7 +1625,15 @@ pub fn compute_syng_cosigt(
         }
         let cand_edges: Vec<_> = candidates
             .iter()
-            .map(|c| walk_edges(&c.oriented_walk.iter().map(|s| s.signed_node as i64).collect::<Vec<_>>(), &shared))
+            .map(|c| {
+                let mut edges = BTreeMap::new();
+                for part in c.parts() {
+                    for (k, n) in walk_edges(&part.oriented_walk.iter().map(|s| s.signed_node as i64).collect::<Vec<_>>(), &shared) {
+                        *edges.entry(k).or_insert(0) += n;
+                    }
+                }
+                edges
+            })
             .collect();
         let ids = edge_ids(&cand_edges);
         let mut local: FxHashMap<u32, u64> = FxHashMap::default();
@@ -1509,18 +1660,19 @@ pub fn compute_syng_cosigt(
         edges.extend(ids.into_keys());
     }
     let sample_counts = local_counts.as_ref().unwrap_or(&coverage.counts);
-    let (results, selected_features) = match query.node_weight {
-        GraphNodeWeight::None => rank_cosigt(
-            &mut candidates,
-            sample_counts,
-            query.ploidy,
-            query.top_n,
-            query.candidate_top_k,
-            query.max_combinations,
-            query.candidate_mode == CandidateMode::Spanning,
-        )?,
+    let (mut results, selected_features, feature_weights) = match query.node_weight {
+        GraphNodeWeight::None => {
+            let (results, selected) = rank_cosigt(&mut candidates, sample_counts, query)?;
+            (results, selected, None)
+        }
         GraphNodeWeight::SqrtIdf => rank_syng_sqrt_idf(&mut candidates, sample_counts, query, &region_name)?,
     };
+    if query.candidate_mode == CandidateMode::Spanning {
+        results.retain(|result| !uses_two_copies_of_one_haplotype(&candidates, &result.combination));
+    }
+    let tied = results.iter().take_while(|r| results[0].similarity - r.similarity < COSIGT_TIE_EPSILON).count();
+    results.truncate(if query.keep_ties { tied.max(query.top_n) } else { query.top_n });
+    let masked_with_reads = shared.iter().filter(|&n| coverage.counts.get(n).is_some_and(|&count| count > 0)).count();
 
     Ok(SyngCosigtOutput {
         region_name,
@@ -1530,7 +1682,9 @@ pub fn compute_syng_cosigt(
         shared_nodes_masked: shared.len(),
         edges,
         sample_counts: local_counts,
+        feature_weights,
         results,
+        no_call_reason: no_coverage_reason(masked_with_reads, "the panel also carries them elsewhere, --keep-shared-nodes scores them"),
     })
 }
 
@@ -1575,12 +1729,14 @@ impl CosigtCandidate for WeightedSyngCandidate {
 }
 
 /// rank_cosigt with each syncmer node weighted w = ln(H/n) in the dot product (values times sqrt(w)), as the graph backend.
+/// Returns also the weights, None when the ranking is unweighted.
+#[allow(clippy::type_complexity)]
 fn rank_syng_sqrt_idf(
     candidates: &mut Vec<HaplotypeCandidate>,
     sample_counts: &FxHashMap<u32, u64>,
     query: &SyngCosigtQuery<'_>,
     region: &str,
-) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
+) -> io::Result<(Vec<CosigtResult>, Vec<u32>, Option<FxHashMap<u32, f64>>)> {
     let mut paths_with: FxHashMap<u32, usize> = FxHashMap::default();
     for c in candidates.iter() {
         for &(node, _) in &c.features {
@@ -1594,7 +1750,8 @@ fn rank_syng_sqrt_idf(
     let sample: FxHashMap<u32, f64> = sample_counts.iter().filter_map(|(n, &v)| w.get(n).map(|x| (*n, v as f64 * x))).collect();
     if sample.values().all(|&v| v == 0.0) {
         warn!("{region}: no sample coverage on syncmers with weight > 0, ranking with the unweighted cosine");
-        return rank_cosigt(candidates, sample_counts, query.ploidy, query.top_n, query.candidate_top_k, query.max_combinations, query.candidate_mode == CandidateMode::Spanning);
+        let (results, selected) = rank_cosigt(candidates, sample_counts, query)?;
+        return Ok((results, selected, None));
     }
     let mut wc: Vec<WeightedSyngCandidate> = candidates
         .drain(..)
@@ -1603,7 +1760,7 @@ fn rank_syng_sqrt_idf(
             WeightedSyngCandidate { c, w: wf }
         })
         .collect();
-    let (mut results, selected) = rank_candidates_with(
+    let (results, selected) = rank_candidates_with(
         &mut wc,
         query.candidate_top_k,
         usize::MAX,
@@ -1615,11 +1772,7 @@ fn rank_syng_sqrt_idf(
         },
     )?;
     candidates.extend(wc.into_iter().map(|x| x.c));
-    if query.candidate_mode == CandidateMode::Spanning {
-        results.retain(|result| !uses_two_copies_of_one_path(candidates, &result.combination));
-    }
-    results.truncate(query.top_n);
-    Ok((results, selected))
+    Ok((results, selected, Some(w.into_iter().map(|(n, x)| (n, x * x)).collect())))
 }
 
 struct LoadedGraphSource {
@@ -2023,6 +2176,10 @@ pub fn parse_normalized_gfa(
 
     let mut paths = Vec::new();
     let mut path_name_to_index = FxHashMap::default();
+    let mut walks_per_contig: FxHashMap<Vec<&str>, usize> = FxHashMap::default();
+    for line in gfa_text.lines().filter(|line| line.starts_with("W\t")) {
+        *walks_per_contig.entry(line.split('\t').skip(1).take(3).collect()).or_insert(0) += 1;
+    }
     for (line_idx, line) in gfa_text.lines().enumerate() {
         let line_no = line_idx + 1;
         let is_p = line == "P" || line.starts_with("P\t");
@@ -2090,11 +2247,15 @@ pub fn parse_normalized_gfa(
                 let sample = fields[1];
                 let hap = fields[2];
                 let seqid = fields[3];
-                let name = if hap == "*" {
+                let mut name = if hap == "*" {
                     format!("{sample}#{seqid}")
                 } else {
                     format!("{sample}#{hap}#{seqid}")
                 };
+                // The walks of one contig differ in their intervals
+                if walks_per_contig[&fields[1..4]] > 1 {
+                    name += &format!(":{}-{}", fields[4], fields[5]);
+                }
                 let parsed_steps = parse_w_walk(fields[6], line_no)?;
                 let mut path = build_graph_path(
                     name,
@@ -2302,10 +2463,15 @@ fn sample_weights_for_graph(
     graph: &NormalizedGraph,
     coverage: &pack::Coverage,
     contribution_model: GraphContributionModel,
+    weight_queries: bool,
 ) -> io::Result<FxHashMap<u32, f64>> {
     let mut weights = FxHashMap::default();
-    if coverage.weighted_bp.is_some() {
-        info!("Sample weights from the pack's weighted_bp column (impg project --weight-queries)");
+    let bases = coverage
+        .weighted_bp
+        .as_ref()
+        .filter(|_| weight_queries || contribution_model == GraphContributionModel::LengthNormalized);
+    if bases.is_some() {
+        info!("Sample weights from the pack's weighted_bp column (weight queries: {weight_queries})");
     }
     for (&feature_id, &count) in &coverage.counts {
         let segment_idx = graph
@@ -2322,7 +2488,7 @@ fn sample_weights_for_graph(
                 )
             })?;
         let segment_len = graph.segments[segment_idx].length.max(1) as f64;
-        let value = match &coverage.weighted_bp {
+        let value = match bases {
             Some(weighted) => *weighted.get(&feature_id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2389,6 +2555,9 @@ fn merge_pack_metadata(target: &mut GraphPackMetadata, key: &str, value: &str, s
         }
         "contribution_model" | "graph_contribution_model" | "pack_contribution_model" => {
             target.contribution_model.get_or_insert(value);
+        }
+        "weight_queries" => {
+            target.weight_queries.get_or_insert(value);
         }
         _ => return,
     }
@@ -2551,7 +2720,7 @@ pub fn run_graph_cosigt<W: Write>(out: &mut W, config: &GraphCosigtConfig<'_>) -
     }
     write_graph_cosigt_output(out, &output)?;
     if let Some(path) = config.emit_report_path {
-        let mut report = BufWriter::new(File::create(path)?);
+        let mut report = BufWriter::new(File::create(path).map_err(with_path(path))?);
         write_graph_cosigt_report(&mut report, config, &output)?;
         report.flush()?;
     }
@@ -2600,7 +2769,9 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         config.pack_graph_id,
         config.contribution_model,
     )?;
-    let sample_weights = sample_weights_for_graph(&graph, &coverage, config.contribution_model)?;
+    // Without the line the pack is older than it, and had the bases only with --weight-queries
+    let weight_queries = coverage.weighted_bp.is_some() && pack_metadata.weight_queries.as_deref() != Some("false");
+    let sample_weights = sample_weights_for_graph(&graph, &coverage, config.contribution_model, weight_queries)?;
     let (mut candidates, region_name, resolved_target_path) =
         collect_graph_candidates(&graph, target_path.as_deref(), config.contribution_model)?;
     if candidates.is_empty() {
@@ -2632,7 +2803,7 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
             by_name.get(name).map(|&f| f as i64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("GAF segment '{name}' is not in the graph")))
         };
         // Records of one query share a count in the edges only if they do in the nodes
-        let sample_edges = read_gaf_edges(gaf, &resolve, coverage.weighted_bp.is_some())?;
+        let sample_edges = read_gaf_edges(gaf, &resolve, weight_queries)?;
         let cand_edges: Vec<_> = candidates
             .iter()
             .map(|c| {
@@ -2661,26 +2832,30 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
     } else {
         info!("{region_name}: node features only (no --gaf, or --no-edge-features)");
     }
-    let rank_weights = idf_weight_vectors(&mut candidates, &sample_weights, config.node_weight, &region_name);
+    let scored_weights = idf_weight_vectors(&mut candidates, &sample_weights, config.node_weight, &region_name);
+    let candidate_top_k = fit_top_k(config.candidate_top_k, candidates.len(), config.ploidy, config.max_combinations, &region_name);
     info!(
-        "{region_name}: ranking {} candidate paths (--candidate-top-k {}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
+        "{region_name}: ranking {} candidate paths (--candidate-top-k {candidate_top_k}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
         candidates.len(),
-        config.candidate_top_k,
         norm_features.len()
     );
     let ranked = mask_error.map_or(Ok(()), Err).and_then(|()| {
         rank_graph_cosigt(
             &mut candidates,
-            rank_weights.as_ref().unwrap_or(&sample_weights),
+            scored_weights.as_ref().unwrap_or(&sample_weights),
             config.ploidy,
             usize::MAX,
-            config.candidate_top_k,
+            candidate_top_k,
             config.max_combinations,
             Some(&norm_features),
         )
     });
     // As with a SYNG index, a region that cannot be scored is a NO_CALL row
-    let no_call_reason = ranked.as_ref().err().map_or(ZERO_COVERAGE.to_string(), |e| e.to_string());
+    let masked_with_reads = masked.iter().filter(|&n| sample_weights.contains_key(n)).count();
+    let no_call_reason = ranked.as_ref().err().map_or_else(
+        || no_coverage_reason(masked_with_reads, &format!("--node-mask {}", config.node_mask.as_str())),
+        |e| e.to_string(),
+    );
     let (mut results, selected_features) = ranked.unwrap_or_else(|_| {
         (Vec::new(), genotyping::feature_universe_f64(candidates.iter().map(CosigtCandidate::scoring_features)))
     });
@@ -2701,6 +2876,7 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         selected_features,
         sample_raw_counts: coverage.counts.clone(),
         sample_weights,
+        scored_weights,
         pack_metadata,
         pack_nonzero_nodes: coverage.nonzero_nodes,
         pack_universe_nodes: coverage.universe_nodes,
@@ -2798,7 +2974,7 @@ fn mask_repeat_nodes(
 }
 
 /// COSIGT ties cosines closer than this.
-const COSIGT_TIE_EPSILON: f64 = 1e-10;
+pub(crate) const COSIGT_TIE_EPSILON: f64 = 1e-10;
 
 /// R's quantile type 7 of sorted values.
 fn r_quantile7(sorted: &[f64], p: f64) -> f64 {
@@ -2993,6 +3169,8 @@ pub fn write_graph_cosigt_report<W: Write>(
         let length = if id < EDGE_ID_BASE || result.edges.is_empty() { segment(id)?.length } else { 0 };
         Ok((feature_name(id, &result.edges, |node| segment(node).map_or_else(|e| e.to_string(), |s| s.name.clone())), length))
     };
+    // The candidate values hold the square root of the node weight, the sample values need it too
+    let scored = result.scored_weights.as_ref().unwrap_or(&result.sample_weights);
     writeln!(out, "#impg genotype report")?;
     writeln!(out, "#format\tsectioned-tsv-v1")?;
 
@@ -3132,10 +3310,7 @@ pub fn write_graph_cosigt_report<W: Write>(
         .iter()
         .filter(|node_id| result.sample_weights.get(node_id).copied().unwrap_or(0.0) > 0.0)
         .count();
-    let sample_norm_sq = genotyping::sample_norm_sq_for_weight_features(
-        &result.sample_weights,
-        &result.selected_features,
-    );
+    let sample_norm_sq = genotyping::sample_norm_sq_for_weight_features(scored, &result.selected_features);
     write_report_kv(
         out,
         "locus_feature_overlap_nonzero_nodes",
@@ -3193,7 +3368,7 @@ pub fn write_graph_cosigt_report<W: Write>(
             if sample_weight > 0.0 {
                 overlap_unique_nodes += 1;
                 overlap_weight_mass += sample_weight;
-                overlap_dot += sample_weight * candidate_weight;
+                overlap_dot += scored[&feature_id] * candidate_weight;
             }
         }
         writeln!(
@@ -3230,11 +3405,7 @@ pub fn write_graph_cosigt_report<W: Write>(
     for (idx, candidate) in result.candidates.iter().enumerate() {
         for &(feature_id, candidate_weight) in &candidate.scoring_features {
             let (name, length) = feature(feature_id)?;
-            let sample_weight = result
-                .sample_weights
-                .get(&feature_id)
-                .copied()
-                .unwrap_or(0.0);
+            let sample_weight = scored.get(&feature_id).copied().unwrap_or(0.0);
             let candidate_count = candidate_count_for_feature(candidate, feature_id);
             writeln!(
                 out,
@@ -3273,11 +3444,7 @@ pub fn write_graph_cosigt_report<W: Write>(
         }
         for (feature_id, genotype_weight) in genotype_weights {
             let (name, length) = feature(feature_id)?;
-            let sample_weight = result
-                .sample_weights
-                .get(&feature_id)
-                .copied()
-                .unwrap_or(0.0);
+            let sample_weight = scored.get(&feature_id).copied().unwrap_or(0.0);
             let candidate_weights: Vec<String> = genotype_result
                 .combination
                 .iter()
@@ -3323,9 +3490,9 @@ mod tests {
         // A 10 kb region: hits at 1-6 kb and 7-11 kb repeat the same query
         // 1 kb apart, and a hit 489 kb further is a paralog: three copies
         let hits = vec![
-            (500_000, 501_000, vec![anchor(100, 500_000)]),
-            (1_000, 6_000, vec![anchor(0, 1_000), anchor(4_000, 5_000)]),
-            (7_000, 11_000, vec![anchor(0, 7_000), anchor(4_000, 10_000)]),
+            (500_000, 501_000, vec![anchor(100, 500_000)], 100),
+            (1_000, 6_000, vec![anchor(0, 1_000), anchor(4_000, 5_000)], 0),
+            (7_000, 11_000, vec![anchor(0, 7_000), anchor(4_000, 10_000)], 0),
         ];
         let copies: Vec<_> = spanning_copies(hits, '+', 10_000, 63)
             .into_iter()
@@ -3348,13 +3515,14 @@ mod tests {
         // (query continues, diagonal +300), then a second copy 400 bp later
         // repeats the query from its start
         let hits = vec![
-            (0, 1_000, vec![anchor(0, 0), anchor(900, 900)]),
+            (0, 1_000, vec![anchor(0, 0), anchor(900, 900)], 0),
             (
                 1_300,
                 2_300,
                 vec![anchor(1_000, 1_300), anchor(1_900, 2_200)],
+                1_000,
             ),
-            (2_700, 3_700, vec![anchor(0, 2_700), anchor(900, 3_600)]),
+            (2_700, 3_700, vec![anchor(0, 2_700), anchor(900, 3_600)], 0),
         ];
         let copies: Vec<_> = spanning_copies(hits, '+', 2_000, 63)
             .into_iter()
@@ -3383,12 +3551,14 @@ mod tests {
                     anchor(900, 900),
                     anchor(901, 901),
                 ],
+                0,
             ),
-            (1_116, 1_180, vec![anchor(900, 1_116), anchor(901, 1_117)]),
+            (1_116, 1_180, vec![anchor(900, 1_116), anchor(901, 1_117)], 900),
             (
                 1_400,
                 2_400,
                 vec![anchor(1_100, 1_400), anchor(1_900, 2_200)],
+                1_100,
             ),
         ];
         let copies: Vec<_> = spanning_copies(hits, '+', 2_000, 63)
@@ -3415,7 +3585,7 @@ mod tests {
         // Node 7 occurs twice in the window (query 0 and 9,000): its hits
         // 290 kb away carry nothing. Node 8 occurs once in the window but at
         // two places of haplotype A#1 (on two contigs): neither copy keeps it,
-        // and the copy that has no other anchor is dropped. Node 9 occurs once
+        // and the copy that has no other anchor is left empty. Node 9 occurs once
         // on A#1 and once on B#1, so both keep it
         let hits = vec![
             hit(
@@ -3450,10 +3620,42 @@ mod tests {
             .iter()
             .flat_map(|((genome, _), hits)| {
                 hits.iter()
-                    .map(move |(start, _, anchors)| (genome.as_str(), *start, anchors.len()))
+                    .map(move |(start, _, anchors, _)| (genome.as_str(), *start, anchors.len()))
             })
             .collect();
-        assert_eq!(kept, [("A#1#chr1", 1_000, 1), ("B#1#chr1", 0, 1), ("C#U#ctg1", 0, 1), ("C#U#ctg2", 0, 1)]);
+        assert_eq!(
+            kept,
+            [("A#1#chr1", 1_000, 1), ("A#1#chr1", 300_000, 0), ("A#1#chr2", 400_000, 0), ("B#1#chr1", 0, 1), ("C#U#ctg1", 0, 1), ("C#U#ctg2", 0, 1)]
+        );
+    }
+
+    #[test]
+    fn spanning_copies_cross_a_tandem_array_longer_than_the_region() {
+        let anchor = |q, t| syng::Anchor {
+            query_pos: q,
+            target_pos: t,
+            node_id: q as u32,
+        };
+        // A 5 kb region with one copy of a 3 kb unit, the path has three: the
+        // flanks are 9 kb apart, and only hits without anchors lie between them
+        let mut hits = vec![
+            (0, 1_000, vec![anchor(100, 100), anchor(900, 900)], 0),
+            (1_000, 4_000, Vec::new(), 1_000),
+            (4_000, 7_000, Vec::new(), 1_000),
+            (7_000, 10_000, Vec::new(), 1_000),
+            (10_000, 11_000, vec![anchor(4_000, 10_000), anchor(4_900, 10_900)], 4_000),
+        ];
+        let copies = |hits: &[_]| -> Vec<_> {
+            let copies = spanning_copies(hits.to_vec(), '+', 5_000, 63);
+            copies.iter().map(|copy| (copy.start, copy.end, copy.anchors.len())).collect()
+        };
+        assert_eq!(copies(&hits), [(0, 11_000, 4)]);
+        // A hit in between that begins before the first anchor starts the region again
+        hits[2].3 = 0;
+        assert_eq!(copies(&hits), [(0, 1_000, 2), (10_000, 11_000, 2)]);
+        // Without the array the hole of 9 kb separates two copies
+        hits.retain(|hit| !hit.2.is_empty());
+        assert_eq!(copies(&hits), [(0, 1_000, 2), (10_000, 11_000, 2)]);
     }
 
     #[test]
@@ -3468,7 +3670,7 @@ mod tests {
             copy("hapB", 316),
             copy("hapA_paralog", 48),
         ];
-        retain_anchor_ratio(&mut candidates, 0.05);
+        retain_anchor_ratio(&mut candidates, &mut Vec::new(), 2, 0.25, 0.05, false);
         let kept: Vec<_> = candidates.iter().map(|c| c.path_name.as_str()).collect();
         assert_eq!(kept, ["hapA", "hapB"]);
     }
@@ -3486,18 +3688,53 @@ mod tests {
         // GBWT counts: node 1 is in hapA and hapB only (2 x 2), node 2 is a
         // tandem pair in hapA only (2 x 2), node 3 has a third copy elsewhere
         let gbwt = |node: u32| Ok([0, 4, 4, 6][node as usize]);
-        let shared = nodes_outside_candidates(&[a, b], gbwt).unwrap();
+        let shared = nodes_outside_candidates(&[a, b], &[], gbwt).unwrap();
         assert_eq!(shared.into_iter().collect::<Vec<_>>(), [3]);
     }
 
     #[test]
-    fn combination_uses_one_copy_per_path() {
+    fn combination_uses_one_copy_per_haplotype() {
         let copy =
             |path: &str, start| HaplotypeCandidate::new_for_test(path, start, start + 760, '+');
         let candidates = [copy("hapA", 0), copy("hapA", 1_540), copy("hapB", 0)];
-        assert!(!uses_two_copies_of_one_path(&candidates, &[0, 0]));
-        assert!(!uses_two_copies_of_one_path(&candidates, &[0, 2]));
-        assert!(uses_two_copies_of_one_path(&candidates, &[0, 1]));
+        assert!(!uses_two_copies_of_one_haplotype(&candidates, &[0, 0]));
+        assert!(!uses_two_copies_of_one_haplotype(&candidates, &[0, 2]));
+        assert!(uses_two_copies_of_one_haplotype(&candidates, &[0, 1]));
+    }
+
+    #[test]
+    fn paralog_on_another_chromosome_is_not_a_second_allele() {
+        let copy = |path: &str, anchors, piece| {
+            let mut c = HaplotypeCandidate::new_for_test(path, 0, 1_000, '+');
+            (c.anchors, c.piece) = (anchors, piece);
+            c
+        };
+        // A paralog on another contig: with few anchors (A), with many (B), at the end of the contig (D)
+        // The allele of C is broken in three contigs
+        let mut candidates = vec![
+            copy("A#1#chr1", 100, None),
+            copy("A#1#chr2", 49, None),
+            copy("B#1#chr1", 100, None),
+            copy("B#1#chr2", 60, None),
+            copy("C#1#ctg1", 60, Some((0, 600))),
+            copy("C#1#ctg2", 20, Some((600, 800))),
+            copy("D#1#ctg1", 100, None),
+        ];
+        // Too small to be candidates. E and F have only such pieces, those of E are long enough together
+        let piece = |path, anchors, start| {
+            let mut c = copy(path, anchors, Some((start, start + 200)));
+            c.query_span_fraction = 0.2;
+            c
+        };
+        let mut cut = vec![piece("C#1#ctg3", 1, 800), piece("D#1#ctg2", 1, 800), piece("E#1#ctg1", 1, 0), piece("E#1#ctg2", 3, 800), piece("F#1#ctg1", 9, 0)];
+        retain_anchor_ratio(&mut candidates, &mut cut, 2, 0.25, 0.02, false);
+        assert_eq!(cut.iter().map(|c| c.path_name.as_str()).collect::<Vec<_>>(), ["F#1#ctg1"]);
+        let names = |copies: &[HaplotypeCandidate]| copies.iter().map(|c| c.path_name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&candidates), ["A#1#chr1", "B#1#chr1", "B#1#chr2", "C#1#ctg1", "D#1#ctg1", "E#1#ctg2"]);
+        assert_eq!(names(&candidates[3].rest), ["C#1#ctg2", "C#1#ctg3"]);
+        assert_eq!(names(&candidates[5].rest), ["E#1#ctg1"]);
+        assert!(uses_two_copies_of_one_haplotype(&candidates, &[1, 2]));
+        assert!(!uses_two_copies_of_one_haplotype(&candidates, &[0, 1]));
     }
 
     #[test]
@@ -3544,22 +3781,22 @@ mod tests {
             min_anchors: 0,
             min_span_fraction: 0.0,
             min_anchor_ratio: 0.0,
-            max_copy_gap: 0,
             keep_shared_nodes: false,
+            keep_ties: false,
             node_weight: GraphNodeWeight::SqrtIdf,
             sample_edges: None,
         };
         let best = |c: &[HaplotypeCandidate], r: &[CosigtResult]| c[r[0].combination[0]].path_name.clone();
         let mut c = mk();
-        let (r, _) = rank_cosigt(&mut c, &sample, 1, 1, 0, 1000, false).unwrap();
+        let (r, _) = rank_cosigt(&mut c, &sample, &query).unwrap();
         assert_eq!(best(&c, &r), "b");
         let mut c = mk();
-        let (r, _) = rank_syng_sqrt_idf(&mut c, &sample, &query, "t").unwrap();
+        let (r, ..) = rank_syng_sqrt_idf(&mut c, &sample, &query, "t").unwrap();
         assert_eq!(best(&c, &r), "a");
         // sample only on syncmer 1 (weight 0): unweighted cosine, not a no-call
         let mut c = mk();
-        let (r, _) = rank_syng_sqrt_idf(&mut c, &[(1, 10)].into_iter().collect(), &query, "t").unwrap();
-        assert_eq!(r.len(), 1);
+        let (r, ..) = rank_syng_sqrt_idf(&mut c, &[(1, 10)].into_iter().collect(), &query, "t").unwrap();
+        assert!(!r.is_empty());
     }
 
     const TWO_HAP_GFA: &str = "\

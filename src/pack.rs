@@ -20,8 +20,7 @@ pub struct Coverage {
     pub nonzero_nodes: u64,
     pub retained_records: Option<u64>,
     pub syncmer_anchors: Option<u64>,
-    /// Third pack TSV column of `impg project --weight-queries`: aligned bases per node, each GAF
-    /// record divided by the number of records with its query name, start and end
+    /// Third pack TSV column: aligned bases per node, with --weight-queries as gafpack weights them
     pub weighted_bp: Option<FxHashMap<u32, f64>>,
 }
 
@@ -247,7 +246,7 @@ fn read_tsv(path: &str) -> io::Result<Coverage> {
                         format!("invalid pack TSV weighted_bp on line {}: {}", line_no + 1, e),
                     )
                 })?;
-                weighted_bp.get_or_insert_with(FxHashMap::default).insert(node_id, value);
+                *weighted_bp.get_or_insert_with(FxHashMap::default).entry(node_id).or_insert(0.0) += value;
             }
             (None, _, None) => {}
             _ => {
@@ -261,7 +260,7 @@ fn read_tsv(path: &str) -> io::Result<Coverage> {
             }
         }
         if count > 0 {
-            counts.insert(node_id, count);
+            *counts.entry(node_id).or_insert(0) += count;
         }
     }
     Ok(Coverage {

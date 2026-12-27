@@ -150,8 +150,8 @@ Missing or weak for human debugging:
 - No per-read syng pack contribution table. `reads.gaf.zst` shows every
   syncmer walk, but the syng pack path deduplicates nodes per read before
   counting, so the GAF is not a direct explanation of pack counts.
-- No report of candidates removed by `--min-anchors`, `--min-span-fraction`, or
-  `--candidate-top-k`.
+- No list of the candidates that the filters removed, only their number in the
+  log.
 - No read-length or effective-depth diagnostics. The GFA report exposes segment
   lengths; syng feature lengths are uniform within an index and are not a
   weighting term.
@@ -228,11 +228,12 @@ merged and anchors are sorted/deduplicated (`src/syng.rs:5221`,
 
 Candidate modes:
 
-- `spanning` groups all hits by `(path_name, strand)`, expands to min start/max
-  end, sorts/deduplicates anchors, and requires both `--min-anchors` and
-  `--min-span-fraction` (`src/commands/genotype.rs:201`,
-  `src/commands/genotype.rs:220`, `src/commands/genotype.rs:226`,
-  `src/commands/genotype.rs:233`).
+- `spanning` chains the hits of each `(path_name, strand)` into copies, across
+  holes up to the length of the region, and requires `--min-anchors`,
+  `--min-span-fraction`, `--min-anchor-ratio` and half of the anchors of the best
+  copy of the haplotype (`spanning_copies` and `retain_anchor_ratio` in
+  `src/commands/genotype.rs`). A paralog that shares more anchors with the
+  reference than the allele does takes its place in the coordinates of the call.
 - `overlapping` scores each query-gathered hit independently and only applies
   `--min-anchors` plus non-empty interval checks; it computes span fraction but
   does not filter on `--min-span-fraction` in that branch
@@ -263,7 +264,8 @@ Ranking and combination scoring:
   `src/commands/genotype.rs:281`; `src/genotyping.rs:119`).
 - Sort candidate preselection by single similarity, then anchor count, path
   name, and start (`src/commands/genotype.rs:288`). `--candidate-top-k` then
-  truncates candidates when greater than zero (`src/commands/genotype.rs:295`).
+  truncates candidates when greater than zero (`src/commands/genotype.rs:295`),
+  and with zero only when `--max-combinations` needs it.
 - Recompute selected features from the retained candidates and reject zero
   sample norm over those features (`src/commands/genotype.rs:299`,
   `src/commands/genotype.rs:304`, `src/commands/genotype.rs:305`).
@@ -350,7 +352,8 @@ pairs (`src/commands/infer.rs:781`, `src/commands/infer.rs:793`).
 
 Rewards are simple log-scaled anchor weights:
 `read_link_weight * 10 * log10(1 + anchor_weight)` (`src/commands/infer.rs:1094`).
-Stitching adds local QV plus unique candidate read-emission rewards
+Stitching adds local QV, chooses among genotypes of equal similarity by the
+read-emission rewards of their copies
 (`src/commands/infer.rs:601`, `src/commands/infer.rs:615`,
 `src/commands/infer.rs:624`), subtracts same-path/recombine transition costs,
 and adds read-link rewards across adjacent local calls

@@ -108,13 +108,14 @@ decomposition. The `result_scores` section has the similarity, QV, haplotypes,
 regions, anchor counts, and span fractions of the primary genotype TSV, plus the
 dot product and the two norms. The `result_features` section
 shows `node_id`, `sample_count`, per-haplotype candidate counts,
-`genotype_count`, and each node's dot contribution, making repeated-node and
-ploidy dosage effects visible.
+`genotype_count`, and each node's dot contribution (the two counts times the node
+weight), making repeated-node and ploidy dosage effects visible.
 
 For GFA graphs, the same report flag records graph source, graph source path,
 dynamic graph build command when present, graph ID, feature space,
 feature-ID mode, contribution model, node lengths, sample raw counts and
-weights, candidate counts, and feature-level dot/norm contributions by segment.
+weights, candidate counts, and feature-level dot/norm contributions by segment,
+where the sample and candidate weights hold the square root of the node weight.
 The report needs a single region.
 
 Common GFA examples:

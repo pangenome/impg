@@ -89,7 +89,7 @@ P\th2\t1+,3+,4+\t*
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    let stdout = genotype(&["--max-combinations", "2"]);
+    let stdout = genotype(&["--max-combinations", "2", "--candidate-top-k", "2"]);
     assert!(
         stdout.contains("\tNO_CALL:genotype combination search exceeded --max-combinations (2), "),
         "{stdout}"

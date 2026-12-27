@@ -6,7 +6,7 @@ use crossbeam_channel as channel;
 use impg::alignment_record::{AlignmentFormat, AlignmentRecord};
 use impg::commands::{
     depth, ensure_parent_dir, genotype, graph, infer, lace, partition,
-    read_text_from_path_or_stdin, refine, render, similarity, untangle,
+    read_text_from_path_or_stdin, refine, render, similarity, untangle, with_path,
     write_text_to_path_or_stdout,
 };
 use impg::impg::{push_cigar_run, AdjustedInterval, CigarOp, Impg};
@@ -416,7 +416,7 @@ fn is_blank_line_bytes(line: &[u8]) -> bool {
 }
 
 fn read_query_sequences(path: &str) -> io::Result<Vec<(String, Vec<u8>)>> {
-    let mut reader = impg::fasta::open_reader_with_capacity(Path::new(path), 8 * 1024 * 1024)?;
+    let mut reader = impg::fasta::open_reads(Path::new(path)).map_err(with_path(path))?;
 
     let mut first_line = String::new();
     loop {
@@ -685,7 +685,7 @@ fn profile_duration(counter: &AtomicU64) -> Duration {
 }
 
 fn create_map_output_writer(path: &str) -> io::Result<Box<dyn Write + Send>> {
-    let file = File::create(path)?;
+    let file = File::create(path).map_err(with_path(path))?;
     let writer: Box<dyn Write + Send> = Box::new(BufWriter::with_capacity(1024 * 1024, file));
     if path.ends_with(".zst") || path.ends_with(".zstd") {
         niffler::send::get_writer(
@@ -700,7 +700,7 @@ fn create_map_output_writer(path: &str) -> io::Result<Box<dyn Write + Send>> {
 }
 
 fn create_plain_map_output_writer(path: &str) -> io::Result<Box<dyn Write + Send>> {
-    let file = File::create(path)?;
+    let file = File::create(path).map_err(with_path(path))?;
     Ok(Box::new(BufWriter::with_capacity(1024 * 1024, file)))
 }
 
@@ -968,7 +968,7 @@ fn stream_query_chunks_with<F>(path: &str, mut on_chunk: F) -> io::Result<()>
 where
     F: FnMut(usize, SyngGafQueryChunk) -> io::Result<()>,
 {
-    let mut reader = impg::fasta::open_reader_with_capacity(Path::new(path), 8 * 1024 * 1024)?;
+    let mut reader = impg::fasta::open_reads(Path::new(path)).map_err(with_path(path))?;
 
     let mut first_line = Vec::new();
     loop {
@@ -1437,7 +1437,7 @@ fn emit_syng_map_projection(
     block_size: usize,
 ) -> io::Result<()> {
     let root = PathBuf::from(output_dir);
-    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&root).map_err(with_path(&root))?;
     let pack_name = "sample.pack";
     let gaf_name = "reads.gaf.zst";
     let pack_path = root.join(pack_name);
@@ -4810,11 +4810,13 @@ struct GenotypeSyngOpts {
     #[clap(long, value_parser, default_value_t = 2)]
     min_anchors: usize,
 
-    /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors
+    /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors.
+    /// The pieces of an allele that its assembly broke count together
     #[clap(long, value_parser, default_value_t = 0.3)]
     min_span_fraction: f64,
 
-    /// Minimum shared syncmer anchors of a candidate as a fraction of the best-anchored candidate of the region (0 = no minimum)
+    /// Minimum shared syncmer anchors of a candidate as a fraction of the best-anchored candidate of the region (0 = no minimum).
+    /// In spanning mode a second copy of a haplotype also needs half of the anchors of its best copy, or it is a paralog
     #[clap(long, value_parser, default_value_t = 0.02)]
     min_anchor_ratio: f64,
 
@@ -5574,7 +5576,7 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, value_parser, default_value_t = 1)]
         top_n: usize,
 
-        /// Keep only the best N single-haplotype candidates before combination search (0 = keep all)
+        /// Keep only the best N single-haplotype candidates before combination search (0 = all, or as many as --max-combinations allows)
         #[clap(long, value_parser, default_value_t = 0)]
         candidate_top_k: usize,
 
@@ -5671,8 +5673,8 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
         graph_contribution_model: genotype::GraphContributionModel,
 
-        /// Also write each node's aligned bases with every GAF record divided by the number of records with its query
-        /// name, start and end (gafpack --weight-queries); genotyping then uses them. Needs --graph-contribution-model length-normalized
+        /// Divide the aligned bases of every GAF record by the number of records with its query name, start and end
+        /// (gafpack --weight-queries). Needs --graph-contribution-model length-normalized
         #[clap(long = "weight-queries", action)]
         weight_queries: bool,
 

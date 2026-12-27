@@ -2251,33 +2251,26 @@ fn test_syng_genotype_emit_report_exposes_counts() {
         result_feature_rows.first().copied(),
         Some("rank\tnode_id\tsample_count\tcandidate_counts\tgenotype_count\tdot_contribution")
     );
-    let mut saw_nonzero_dot = false;
+    let mut dot_sum = 0.0;
     for row in result_feature_rows.iter().skip(1) {
         let fields: Vec<&str> = row.split('\t').collect();
         assert_eq!(fields.len(), 6, "bad result feature row: {row}");
-        let sample_count = fields[2].parse::<u64>().unwrap();
         let candidate_sum = fields[3]
             .split(',')
             .map(|count| count.parse::<u64>().unwrap())
             .sum::<u64>();
         let genotype_count = fields[4].parse::<u64>().unwrap();
-        let dot = fields[5].parse::<f64>().unwrap();
         assert_eq!(
             candidate_sum, genotype_count,
             "genotype count should be the sum of candidate counts: {row}"
         );
-        assert_eq!(
-            dot,
-            (sample_count * genotype_count) as f64,
-            "dot contribution should decompose sample_count * genotype_count: {row}"
-        );
-        if dot > 0.0 {
-            saw_nonzero_dot = true;
+        if fields[0] == "1" {
+            dot_sum += fields[5].parse::<f64>().unwrap();
         }
     }
     assert!(
-        saw_nonzero_dot,
-        "result feature table should include nonzero dot contributions"
+        dot_sum > 0.0 && (dot_sum - value(5)).abs() < 1e-3,
+        "the dot contributions should add up to the dot of the score, got {dot_sum}:\n{report}"
     );
 
     std::fs::remove_dir_all(&dir).ok();
@@ -3346,8 +3339,7 @@ fn test_syng_infer_cnv_repeated_syncmer_path_calls_duplicated_haplotype() {
         .collect();
     assert!(
         block1.len() == 1
-            && block1[0]
-                .ends_with("NO_CALL:sample pack has zero coverage over candidate graph features"),
+            && block1[0].contains("NO_CALL:the sample has reads only on masked nodes, "),
         "a block inside the duplicated unit should have no call:\n{}",
         blocks_stdout
     );

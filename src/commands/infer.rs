@@ -4,10 +4,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::commands::{genotype, graph, partition};
+use crate::commands::{genotype, graph, partition, with_path};
 use crate::genotyping::FeatureSpace;
 use crate::graph::reverse_complement;
 use crate::pack;
@@ -87,6 +87,15 @@ pub struct InferConfig<'a> {
     pub sequence_index: Option<&'a UnifiedSequenceIndex>,
 }
 
+impl InferConfig<'_> {
+    fn stitches(&self) -> bool {
+        self.stitch == StitchMode::Beam
+            || self.emit_mosaic.is_some()
+            || self.emit_fasta.is_some()
+            || self.emit_gfa.is_some()
+    }
+}
+
 #[derive(Debug)]
 pub struct LocalCallSet {
     pub target: InferTarget,
@@ -99,7 +108,6 @@ struct OrderedState {
     result_idx: usize,
     candidates: Vec<usize>,
     emission: f64,
-    read_emissions: Vec<CandidateEmissionScore>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -485,17 +493,13 @@ fn compute_local_call_sets(
             min_span_fraction: config.min_span_fraction,
             min_anchor_ratio: config.min_anchor_ratio,
             keep_shared_nodes: config.keep_shared_nodes,
+            keep_ties: config.stitches(),
             node_weight: config.node_weight,
             sample_edges,
-            // -d: the largest gap or SV absorbed inside one interval
-            max_copy_gap: config
-                .discovery
-                .as_ref()
-                .map_or(0, |d| d.merge_distance.max(0) as u64),
         };
         let result = genotype::compute_syng_cosigt(syng_index, coverage, &query);
         if let Some(path) = config.emit_report {
-            let mut report = BufWriter::new(File::create(path)?);
+            let mut report = BufWriter::new(File::create(path).map_err(with_path(path))?);
             match &result {
                 Ok(output) => genotype::write_syng_cosigt_report(&mut report, config.syng_prefix, config.pack_path, &query, coverage, output)?,
                 Err(e) => writeln!(report, "#impg genotype report\n#format\tsectioned-tsv-v1\n#no_call\t{e}")?,
@@ -503,7 +507,7 @@ fn compute_local_call_sets(
             report.flush()?;
         }
         let (output, error) = match result {
-            Ok(output) if output.results.is_empty() => (None, Some(genotype::ZERO_COVERAGE.to_string())),
+            Ok(output) if output.results.is_empty() => (None, Some(output.no_call_reason)),
             Ok(output) => (Some(output), None),
             Err(e) => (None, Some(e.to_string().replace('\t', " "))),
         };
@@ -549,7 +553,7 @@ fn write_local_infer_output<W: Write>(
         let t = &call_set.target;
         let region = format!("{}\t{}\t{}\t{}", t.partition, t.chrom, t.start, t.end);
         match &call_set.output {
-            Some(r) => genotype::write_call_rows(out, &region, r.ploidy, &r.candidates, &r.results)?,
+            Some(r) => genotype::write_call_rows(out, &region, r.ploidy, &r.candidates, &r.results[..r.results.len().min(config.top_n)])?,
             None => genotype::write_no_call_row(
                 out,
                 &region,
@@ -569,13 +573,12 @@ fn unique_ordered_permutations(values: &[usize]) -> Vec<Vec<usize>> {
         out: &mut Vec<Vec<usize>>,
     ) {
         if current.len() == values.len() {
-            if !out.contains(current) {
-                out.push(current.clone());
-            }
+            out.push(current.clone());
             return;
         }
         for idx in 0..values.len() {
-            if used[idx] {
+            // Of equal values only the first free one is tried
+            if used[idx] || (idx > 0 && values[idx] == values[idx - 1] && !used[idx - 1]) {
                 continue;
             }
             used[idx] = true;
@@ -589,7 +592,9 @@ fn unique_ordered_permutations(values: &[usize]) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     let mut used = vec![false; values.len()];
     let mut current = Vec::with_capacity(values.len());
-    visit(values, &mut used, &mut current, &mut out);
+    let mut values = values.to_vec();
+    values.sort_unstable();
+    visit(&values, &mut used, &mut current, &mut out);
     out
 }
 
@@ -609,46 +614,30 @@ fn candidate_read_emission(
     }
 }
 
+/// Read walks decide only among tied genotypes: they support also haplotypes that resemble the right one.
 fn ordered_states(
     call_idx: usize,
-    call_set: &LocalCallSet,
+    output: &genotype::SyngCosigtOutput,
     config: &InferConfig<'_>,
     read_evidence: Option<&ReadWalkEvidence>,
 ) -> Vec<OrderedState> {
-    let Some(output) = &call_set.output else {
-        return Vec::new();
+    let reward = |result: &genotype::CosigtResult| -> f64 {
+        let keys = result.combination.iter().map(|&candidate_idx| CandidateKey { call_idx, candidate_idx });
+        keys.map(|key| candidate_read_emission(read_evidence, key, config.read_link_weight).reward).sum()
     };
-    let mut emission_cache: FxHashMap<usize, CandidateEmissionScore> = FxHashMap::default();
     let mut states = Vec::new();
-    for (result_idx, result) in output.results.iter().enumerate() {
-        for candidates in unique_ordered_permutations(&result.combination) {
-            let mut read_emissions = Vec::with_capacity(candidates.len());
-            let mut read_emission_reward = 0.0;
-            for (pos, &candidate_idx) in candidates.iter().enumerate() {
-                let emission = emission_cache
-                    .entry(candidate_idx)
-                    .or_insert_with(|| {
-                        candidate_read_emission(
-                            read_evidence,
-                            CandidateKey {
-                                call_idx,
-                                candidate_idx,
-                            },
-                            config.read_link_weight,
-                        )
-                    })
-                    .clone();
-                if !candidates[..pos].contains(&candidate_idx) {
-                    read_emission_reward += emission.reward;
-                }
-                read_emissions.push(emission);
+    let mut result_idx = 0;
+    for tied in output.results.chunk_by(|a, b| a.similarity - b.similarity < genotype::COSIGT_TIE_EPSILON) {
+        let best = tied.iter().map(reward).fold(0.0, f64::max);
+        for result in tied {
+            for candidates in unique_ordered_permutations(&result.combination) {
+                states.push(OrderedState {
+                    result_idx,
+                    candidates,
+                    emission: result.qv + reward(result) - best,
+                });
             }
-            states.push(OrderedState {
-                result_idx,
-                candidates,
-                emission: result.qv + read_emission_reward,
-                read_emissions,
-            });
+            result_idx += 1;
         }
     }
     states
@@ -1060,11 +1049,8 @@ fn build_read_walk_evidence(
         return Ok(ReadWalkEvidence::default());
     }
 
-    let file = File::open(gaf_path)?;
-    let (reader, _) = niffler::get_reader(Box::new(file)).map_err(|e| {
-        io::Error::other(format!("failed to open read-walk GAF '{}': {e}", gaf_path))
-    })?;
-    let mut reader = BufReader::with_capacity(8 * 1024 * 1024, reader);
+    let mut reader = crate::fasta::open_reads(Path::new(gaf_path))
+        .map_err(|e| io::Error::new(e.kind(), format!("read-walk GAF '{gaf_path}': {e}")))?;
     let mut evidence = ReadWalkEvidence::default();
     let mut raw_line = String::new();
     let mut line_no = 0usize;
@@ -1107,6 +1093,9 @@ fn build_read_walk_evidence(
                 io::ErrorKind::InvalidData,
                 format!("GAF line {} has fewer than 6 fields", line_no),
             ));
+        }
+        if &raw_line[field_bounds[5].0..field_bounds[5].1] == "*" {
+            continue;
         }
         parse_gaf_path_nodes(
             &raw_line[field_bounds[5].0..field_bounds[5].1],
@@ -1164,12 +1153,9 @@ fn phase_transition(
     stitch_gap: u64,
 ) -> (TransitionKind, f64) {
     if prev.path_name == curr.path_name && prev.strand == curr.strand {
-        let gap = if curr.start >= prev.end {
-            curr.start - prev.end
-        } else {
-            prev.start.saturating_sub(curr.end)
-        };
-        if gap <= stitch_gap {
+        // The haplotype goes on in the direction of its strand
+        let (left, right) = if curr.strand == '-' { (curr, prev) } else { (prev, curr) };
+        if left.start < right.end && right.start.saturating_sub(left.end) <= stitch_gap {
             return (TransitionKind::Continue, 0.0);
         }
         return (TransitionKind::Uncertain, switch_penalty * 0.5);
@@ -1178,62 +1164,35 @@ fn phase_transition(
 }
 
 fn transition_between(
-    prev_call: &LocalCallSet,
-    prev_call_idx: usize,
-    prev_state: &OrderedState,
-    curr_call: &LocalCallSet,
-    curr_call_idx: usize,
-    curr_state: &OrderedState,
+    call_sets: &[LocalCallSet],
+    prev: CandidateKey,
+    curr: CandidateKey,
     config: &InferConfig<'_>,
     read_evidence: Option<&ReadWalkEvidence>,
-) -> (Vec<PhaseTransitionScore>, f64, f64) {
-    let Some(prev_output) = &prev_call.output else {
-        return (Vec::new(), 0.0, 0.0);
-    };
-    let Some(curr_output) = &curr_call.output else {
-        return (Vec::new(), 0.0, 0.0);
-    };
-    let mut transitions = Vec::with_capacity(prev_state.candidates.len());
-    let mut total_cost = 0.0;
-    let mut total_reward = 0.0;
-    for (&prev_idx, &curr_idx) in prev_state
-        .candidates
-        .iter()
-        .zip(curr_state.candidates.iter())
-    {
-        let (kind, phase_cost) = phase_transition(
-            &prev_output.candidates[prev_idx],
-            &curr_output.candidates[curr_idx],
-            config.switch_penalty,
-            config.stitch_gap,
-        );
-        let link = read_evidence
-            .and_then(|evidence| {
-                evidence.links.get(&(
-                    CandidateKey {
-                        call_idx: prev_call_idx,
-                        candidate_idx: prev_idx,
-                    },
-                    CandidateKey {
-                        call_idx: curr_call_idx,
-                        candidate_idx: curr_idx,
-                    },
-                ))
-            })
-            .cloned()
-            .unwrap_or_default();
-        let reward = read_link_reward(link.anchor_weight, config.read_link_weight);
-        total_cost += phase_cost;
-        total_reward += reward;
-        transitions.push(PhaseTransitionScore {
-            kind,
-            cost: phase_cost,
-            read_link_reads: link.read_weight,
-            read_link_anchors: link.anchor_weight,
-            read_link_reward: reward,
-        });
+) -> PhaseTransitionScore {
+    if call_sets[prev.call_idx].target.chrom != call_sets[curr.call_idx].target.chrom {
+        return start_transition();
     }
-    (transitions, total_cost, total_reward)
+    let candidate = |key: CandidateKey| {
+        &call_sets[key.call_idx].output.as_ref().expect("mosaic step has output").candidates[key.candidate_idx]
+    };
+    let (kind, cost) = phase_transition(
+        candidate(prev),
+        candidate(curr),
+        config.switch_penalty,
+        config.stitch_gap,
+    );
+    let link = read_evidence
+        .and_then(|evidence| evidence.links.get(&(prev, curr)))
+        .cloned()
+        .unwrap_or_default();
+    PhaseTransitionScore {
+        kind,
+        cost,
+        read_link_reads: link.read_weight,
+        read_link_anchors: link.anchor_weight,
+        read_link_reward: read_link_reward(link.anchor_weight, config.read_link_weight),
+    }
 }
 
 fn stitch_mosaic(
@@ -1248,16 +1207,10 @@ fn stitch_mosaic(
         ));
     }
 
-    let mut indexed_states: Vec<(usize, Vec<OrderedState>)> = Vec::new();
-    for (idx, call_set) in call_sets.iter().enumerate() {
-        let states = ordered_states(idx, call_set, config, read_evidence);
-        if !states.is_empty() {
-            indexed_states.push((idx, states));
-        }
-    }
-    if indexed_states.is_empty() {
+    let mut calls = call_sets.iter().enumerate().filter_map(|(idx, call_set)| Some((idx, call_set.output.as_ref()?)));
+    let Some((first_idx, first_output)) = calls.next() else {
         return Ok(None);
-    }
+    };
 
     struct BeamArenaNode {
         parent: Option<usize>,
@@ -1267,10 +1220,9 @@ fn stitch_mosaic(
         score: f64,
         prev_arena_idx: usize,
         state_idx: usize,
-        transitions: Vec<PhaseTransitionScore>,
     }
 
-    let (first_idx, first_states) = &indexed_states[0];
+    let first_states = ordered_states(first_idx, first_output, config, read_evidence);
     let mut initial: Vec<(f64, usize)> = first_states
         .iter()
         .enumerate()
@@ -1282,7 +1234,7 @@ fn stitch_mosaic(
     // Capacity is a hint; cap it
     let beam_cap = config.stitch_beam.min(1 << 20);
     let mut arena: Vec<BeamArenaNode> =
-        Vec::with_capacity(indexed_states.len().saturating_mul(beam_cap).min(1 << 20));
+        Vec::with_capacity(call_sets.len().saturating_mul(beam_cap).min(1 << 20));
     let mut beam: Vec<(f64, usize)> = Vec::with_capacity(beam_cap);
     for (score, state_idx) in initial {
         let state = &first_states[state_idx];
@@ -1290,7 +1242,7 @@ fn stitch_mosaic(
         arena.push(BeamArenaNode {
             parent: None,
             step: MosaicStep {
-                call_idx: *first_idx,
+                call_idx: first_idx,
                 state: state.clone(),
                 transitions: vec![start_transition(); state.candidates.len()],
             },
@@ -1300,42 +1252,48 @@ fn stitch_mosaic(
 
     let mut next_candidates: Vec<BeamCandidate> = Vec::new();
     let mut next_beam: Vec<(f64, usize)> = Vec::with_capacity(beam_cap);
-    for (call_idx, states) in indexed_states.iter().skip(1) {
+    for (call_idx, output) in calls {
+        let states = ordered_states(call_idx, output, config, read_evidence);
+        // Transitions by previous and current candidate: tied genotypes share them
+        let mut transitions: FxHashMap<(usize, usize), PhaseTransitionScore> = FxHashMap::default();
+        let mut worst_kept = f64::NEG_INFINITY;
         next_candidates.clear();
         for &(prev_score, prev_arena_idx) in &beam {
             let prev_step = &arena[prev_arena_idx].step;
-            let prev_call = &call_sets[prev_step.call_idx];
             for (state_idx, state) in states.iter().enumerate() {
-                let (transitions, transition_cost, read_link_reward) = transition_between(
-                    prev_call,
-                    prev_step.call_idx,
-                    &prev_step.state,
-                    &call_sets[*call_idx],
-                    *call_idx,
-                    state,
-                    config,
-                    read_evidence,
-                );
-                next_candidates.push(BeamCandidate {
-                    score: prev_score + state.emission - transition_cost + read_link_reward,
-                    prev_arena_idx,
-                    state_idx,
-                    transitions,
-                });
+                let (mut transition_cost, mut read_link_reward) = (0.0, 0.0);
+                for (&prev, &curr) in prev_step.state.candidates.iter().zip(&state.candidates) {
+                    let transition = transitions.entry((prev, curr)).or_insert_with(|| {
+                        let prev = CandidateKey { call_idx: prev_step.call_idx, candidate_idx: prev };
+                        transition_between(call_sets, prev, CandidateKey { call_idx, candidate_idx: curr }, config, read_evidence)
+                    });
+                    transition_cost += transition.cost;
+                    read_link_reward += transition.read_link_reward;
+                }
+                let score = prev_score + state.emission - transition_cost + read_link_reward;
+                if score > worst_kept {
+                    next_candidates.push(BeamCandidate { score, prev_arena_idx, state_idx });
+                }
+            }
+            next_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+            next_candidates.truncate(config.stitch_beam);
+            if next_candidates.len() == config.stitch_beam {
+                worst_kept = next_candidates[config.stitch_beam - 1].score;
             }
         }
-        next_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-        next_candidates.truncate(config.stitch_beam);
 
         next_beam.clear();
         for cand in next_candidates.drain(..) {
             let arena_idx = arena.len();
+            let state = states[cand.state_idx].clone();
+            let phases = arena[cand.prev_arena_idx].step.state.candidates.iter().zip(&state.candidates);
+            let transitions = phases.map(|(&prev, &curr)| transitions[&(prev, curr)].clone()).collect();
             arena.push(BeamArenaNode {
                 parent: Some(cand.prev_arena_idx),
                 step: MosaicStep {
-                    call_idx: *call_idx,
-                    state: states[cand.state_idx].clone(),
-                    transitions: cand.transitions,
+                    call_idx,
+                    state,
+                    transitions,
                 },
             });
             next_beam.push((cand.score, arena_idx));
@@ -1343,12 +1301,12 @@ fn stitch_mosaic(
         std::mem::swap(&mut beam, &mut next_beam);
     }
 
-    let Some((best_score, mut cursor)) = beam.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))
-    else {
+    // The beam is sorted: of equal scores the first, the genotype with the best rank
+    let Some(&(best_score, mut cursor)) = beam.first() else {
         return Ok(None);
     };
 
-    let mut steps = Vec::with_capacity(indexed_states.len());
+    let mut steps = Vec::with_capacity(call_sets.len());
     loop {
         let node = &mut arena[cursor];
         let parent = node.parent;
@@ -1360,7 +1318,6 @@ fn stitch_mosaic(
                     result_idx: 0,
                     candidates: Vec::new(),
                     emission: 0.0,
-                    read_emissions: Vec::new(),
                 },
                 transitions: Vec::new(),
             },
@@ -1390,16 +1347,14 @@ fn transition_for_phase(step: &MosaicStep, phase: usize) -> PhaseTransitionScore
         })
 }
 
-fn read_emission_for_phase(step: &MosaicStep, phase: usize) -> CandidateEmissionScore {
-    step.state
-        .read_emissions
-        .get(phase)
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn write_mosaic_tsv(path: &str, mosaic: &MosaicPath, call_sets: &[LocalCallSet]) -> io::Result<()> {
-    let mut out = BufWriter::new(File::create(path)?);
+fn write_mosaic_tsv(
+    path: &str,
+    mosaic: &MosaicPath,
+    call_sets: &[LocalCallSet],
+    config: &InferConfig<'_>,
+    read_evidence: Option<&ReadWalkEvidence>,
+) -> io::Result<()> {
+    let mut out = BufWriter::new(File::create(path).map_err(with_path(path))?);
     writeln!(out, "#impg genotype mosaic")?;
     writeln!(out, "#score\t{:.6}", mosaic.score)?;
     writeln!(
@@ -1413,7 +1368,8 @@ fn write_mosaic_tsv(path: &str, mosaic: &MosaicPath, call_sets: &[LocalCallSet])
         for (phase, &candidate_idx) in step.state.candidates.iter().enumerate() {
             let candidate = &output.candidates[candidate_idx];
             let transition = transition_for_phase(step, phase);
-            let read_emission = read_emission_for_phase(step, phase);
+            let key = CandidateKey { call_idx: step.call_idx, candidate_idx };
+            let read_emission = candidate_read_emission(read_evidence, key, config.read_link_weight);
             writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
@@ -1446,12 +1402,10 @@ fn write_mosaic_tsv(path: &str, mosaic: &MosaicPath, call_sets: &[LocalCallSet])
 fn fetch_candidate_sequence(
     sequence_index: &UnifiedSequenceIndex,
     candidate: &genotype::HaplotypeCandidate,
+    start: u64,
+    end: u64,
 ) -> io::Result<Vec<u8>> {
-    let mut seq = sequence_index.fetch_sequence(
-        &candidate.path_name,
-        candidate.start as i32,
-        candidate.end as i32,
-    )?;
+    let mut seq = sequence_index.fetch_sequence(&candidate.path_name, start as i32, end as i32)?;
     if candidate.strand == '-' {
         seq = reverse_complement(&seq);
     }
@@ -1462,14 +1416,8 @@ fn write_wrapped_fasta<W: Write>(out: &mut W, name: &str, seq: &[u8]) -> io::Res
     crate::fasta::write_wrapped_fasta(out, name, seq)
 }
 
-fn check_strict_join(
-    strict: bool,
-    kind: TransitionKind,
-    has_prior: bool,
-    partition: &str,
-) -> io::Result<()> {
-    if strict && has_prior && matches!(kind, TransitionKind::Recombine | TransitionKind::Uncertain)
-    {
+fn check_strict_join(strict: bool, kind: TransitionKind, partition: &str) -> io::Result<()> {
+    if strict && matches!(kind, TransitionKind::Recombine | TransitionKind::Uncertain) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -1482,90 +1430,86 @@ fn check_strict_join(
     Ok(())
 }
 
-fn write_mosaic_fasta(
-    path: &str,
+/// One phase along one chromosome: its name, and per step the segment name, the join and the bases it adds.
+type StitchedRecord = (String, Vec<(String, TransitionKind, Vec<u8>)>);
+
+/// At a `continue` join a step adds only the bases after the last written one.
+fn stitched_records(
     mosaic: &MosaicPath,
     call_sets: &[LocalCallSet],
     sequence_index: &UnifiedSequenceIndex,
     strict: bool,
-) -> io::Result<()> {
-    let ploidy = mosaic
-        .steps
-        .first()
-        .map(|step| step.state.candidates.len())
-        .unwrap_or(0);
-    let mut phase_sequences = vec![Vec::<u8>::new(); ploidy];
-    for step in &mosaic.steps {
-        let call_set = &call_sets[step.call_idx];
-        let output = call_set.output.as_ref().expect("mosaic step has output");
-        for (phase, &candidate_idx) in step.state.candidates.iter().enumerate() {
+) -> io::Result<Vec<StitchedRecord>> {
+    let target = |step: &MosaicStep| &call_sets[step.call_idx].target;
+    let one_chrom = call_sets.windows(2).all(|w| w[0].target.chrom == w[1].target.chrom);
+    let ploidy = mosaic.steps.first().map_or(0, |step| step.state.candidates.len());
+    let mut records: Vec<StitchedRecord> = Vec::new();
+    for phase in 0..ploidy {
+        let mut written = (0, 0);
+        for (step_idx, step) in mosaic.steps.iter().enumerate() {
+            let output = call_sets[step.call_idx].output.as_ref().expect("mosaic step has output");
+            let candidate = &output.candidates[step.state.candidates[phase]];
             let kind = transition_for_phase(step, phase).kind;
-            if matches!(kind, TransitionKind::Recombine | TransitionKind::Uncertain)
-                && !phase_sequences[phase].is_empty()
-            {
-                check_strict_join(strict, kind, true, &call_set.target.partition)?;
-                phase_sequences[phase].extend_from_slice(b"NNNNNNNNNN");
+            check_strict_join(strict, kind, &target(step).partition)?;
+            if kind == TransitionKind::Start {
+                let chrom = if one_chrom { String::new() } else { format!("_{}", target(step).chrom) };
+                records.push((format!("impg_phase_{phase}{chrom}"), Vec::new()));
             }
-            let seq = fetch_candidate_sequence(sequence_index, &output.candidates[candidate_idx])?;
-            phase_sequences[phase].extend_from_slice(&seq);
+            let (start, end) = match (kind, candidate.strand) {
+                (TransitionKind::Continue, '-') => (candidate.start, written.0),
+                (TransitionKind::Continue, _) => (written.1, candidate.end),
+                _ => (candidate.start, candidate.end),
+            };
+            if start < end {
+                written = (start, end);
+                let seq = fetch_candidate_sequence(sequence_index, candidate, start, end)?;
+                let (_, segments) = records.last_mut().expect("a mosaic begins with a start");
+                segments.push((format!("phase{phase}_{step_idx}"), kind, seq));
+            }
         }
     }
-    let mut out = BufWriter::new(File::create(path)?);
-    for (phase, seq) in phase_sequences.iter().enumerate() {
-        write_wrapped_fasta(&mut out, &format!("impg_phase_{phase}"), seq)?;
+    Ok(records)
+}
+
+fn write_mosaic_fasta(path: &str, records: &[StitchedRecord]) -> io::Result<()> {
+    let mut out = BufWriter::new(File::create(path).map_err(with_path(path))?);
+    for (name, segments) in records {
+        let mut sequence = Vec::new();
+        for (_, kind, seq) in segments {
+            if matches!(kind, TransitionKind::Recombine | TransitionKind::Uncertain) {
+                sequence.extend_from_slice(b"NNNNNNNNNN");
+            }
+            sequence.extend_from_slice(seq);
+        }
+        write_wrapped_fasta(&mut out, name, &sequence)?;
     }
     out.flush()
 }
 
-fn write_mosaic_gfa(
-    path: &str,
-    mosaic: &MosaicPath,
-    call_sets: &[LocalCallSet],
-    sequence_index: &UnifiedSequenceIndex,
-    strict: bool,
-) -> io::Result<()> {
-    let ploidy = mosaic
-        .steps
-        .first()
-        .map(|step| step.state.candidates.len())
-        .unwrap_or(0);
-    let mut out = BufWriter::new(File::create(path)?);
+fn write_mosaic_gfa(path: &str, records: &[StitchedRecord]) -> io::Result<()> {
+    let mut out = BufWriter::new(File::create(path).map_err(with_path(path))?);
     writeln!(out, "H\tVN:Z:1.0")?;
-    let mut phase_segments: Vec<Vec<String>> = vec![Vec::new(); ploidy];
-    for (step_idx, step) in mosaic.steps.iter().enumerate() {
-        let call_set = &call_sets[step.call_idx];
-        let output = call_set.output.as_ref().expect("mosaic step has output");
-        for (phase, &candidate_idx) in step.state.candidates.iter().enumerate() {
-            let kind = transition_for_phase(step, phase).kind;
-            check_strict_join(
-                strict,
-                kind,
-                !phase_segments[phase].is_empty(),
-                &call_set.target.partition,
-            )?;
-            let candidate = &output.candidates[candidate_idx];
-            let segment = format!("phase{phase}_{step_idx}");
-            let seq = fetch_candidate_sequence(sequence_index, candidate)?;
-            writeln!(out, "S\t{}\t{}", segment, String::from_utf8_lossy(&seq))?;
-            if let Some(prev) = phase_segments[phase].last() {
+    for (_, segments) in records {
+        for (i, (segment, kind, seq)) in segments.iter().enumerate() {
+            writeln!(out, "S\t{}\t{}", segment, String::from_utf8_lossy(seq))?;
+            if i > 0 {
                 writeln!(
                     out,
                     "L\t{}\t+\t{}\t+\t0M\tTK:Z:{}",
-                    prev,
+                    segments[i - 1].0,
                     segment,
                     kind.as_str()
                 )?;
             }
-            phase_segments[phase].push(segment);
         }
     }
-    for (phase, segments) in phase_segments.iter().enumerate() {
+    for (name, segments) in records {
         let walk = segments
             .iter()
-            .map(|seg| format!("{seg}+"))
+            .map(|(segment, ..)| format!("{segment}+"))
             .collect::<Vec<_>>()
             .join(",");
-        writeln!(out, "P\timpg_phase_{phase}\t{}\t*", walk)?;
+        writeln!(out, "P\t{name}\t{}\t*", walk)?;
     }
     out.flush()
 }
@@ -1619,14 +1563,12 @@ pub fn run_syng_pack_infer<W: Write>(out: &mut W, config: &InferConfig<'_>) -> i
         }
         (true, Some(gaf)) => Some(genotype::read_gaf_edges(gaf, &|n: &str| n.parse::<i64>().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("GAF node '{n}': {e}"))), false)?),
     };
-    let call_sets = compute_local_call_sets(&syng_index, &coverage, &targets, config, sample_edges.as_ref())?;
+    let mut call_sets = compute_local_call_sets(&syng_index, &coverage, &targets, config, sample_edges.as_ref())?;
     write_local_infer_output(out, &call_sets, config)?;
 
-    let wants_stitch = config.stitch == StitchMode::Beam
-        || config.emit_mosaic.is_some()
-        || config.emit_fasta.is_some()
-        || config.emit_gfa.is_some();
-    if wants_stitch {
+    if config.stitches() {
+        // A phase goes along each chromosome, in any order of the regions
+        call_sets.sort_by(|a, b| (&a.target.chrom, a.target.start).cmp(&(&b.target.chrom, b.target.start)));
         let read_evidence = if let Some(gaf_path) = config.gaf_path {
             let evidence = build_read_walk_evidence(
                 &call_sets,
@@ -1655,37 +1597,22 @@ pub fn run_syng_pack_infer<W: Write>(out: &mut W, config: &InferConfig<'_>) -> i
             MosaicPath { score: 0.0, steps: Vec::new() }
         });
         if let Some(path) = config.emit_mosaic {
-            write_mosaic_tsv(path, &mosaic, &call_sets)?;
+            write_mosaic_tsv(path, &mosaic, &call_sets, config, read_evidence.as_ref())?;
         }
-        if let Some(path) = config.emit_fasta {
+        if config.emit_fasta.is_some() || config.emit_gfa.is_some() {
             let sequence_index = config.sequence_index.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "--emit-fasta requires --sequence-files or --sequence-list",
+                    "--emit-fasta and --emit-gfa require --sequence-files or --sequence-list",
                 )
             })?;
-            write_mosaic_fasta(
-                path,
-                &mosaic,
-                &call_sets,
-                sequence_index,
-                config.strict_stitch,
-            )?;
-        }
-        if let Some(path) = config.emit_gfa {
-            let sequence_index = config.sequence_index.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--emit-gfa requires --sequence-files or --sequence-list",
-                )
-            })?;
-            write_mosaic_gfa(
-                path,
-                &mosaic,
-                &call_sets,
-                sequence_index,
-                config.strict_stitch,
-            )?;
+            let records = stitched_records(&mosaic, &call_sets, sequence_index, config.strict_stitch)?;
+            if let Some(path) = config.emit_fasta {
+                write_mosaic_fasta(path, &records)?;
+            }
+            if let Some(path) = config.emit_gfa {
+                write_mosaic_gfa(path, &records)?;
+            }
         }
     }
 

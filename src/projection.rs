@@ -3,6 +3,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::commands::with_path;
+
 pub mod converter;
 
 pub const PROJECTION_FORMAT: &str = "impg-projection";
@@ -92,7 +94,7 @@ pub fn write_manifest(
     pack: &str,
     gaf: Option<&str>,
 ) -> io::Result<()> {
-    fs::create_dir_all(root)?;
+    fs::create_dir_all(root).map_err(with_path(root))?;
     let manifest = ProjectionManifest {
         format: PROJECTION_FORMAT.to_string(),
         version: PROJECTION_VERSION,
@@ -103,7 +105,7 @@ pub fn write_manifest(
         read_space: gaf.map(|_| "syng-gaf-walk".to_string()),
     };
     let manifest_path = root.join("manifest.json");
-    let file = fs::File::create(manifest_path)?;
+    let file = fs::File::create(&manifest_path).map_err(with_path(&manifest_path))?;
     serde_json::to_writer_pretty(file, &manifest).map_err(io::Error::other)?;
     Ok(())
 }

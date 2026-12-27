@@ -162,7 +162,13 @@ Current stitching is a beam-search haplotype-copying model over retained local
 calls. Each local genotype is expanded into ordered ploidy states. Same-path
 continuation is cheap, haplotype switches pay `--switch-penalty`, and read walks
 from a projection bundle add transition reward when the same read supports the
-specific previous-candidate -> current-candidate phase link.
+specific previous-candidate -> current-candidate phase link. All genotypes tied
+with the best one of a window enter the stitch, also those beyond `--top-n`, and
+the read walks inside the window choose only among genotypes of equal similarity.
+Tied genotypes cost time and memory, at ploidy 3 and above most of all. When the
+first window of a chromosome has no variant that separates the haplotypes, more
+genotypes can be tied than `--stitch-beam` (200) keeps, and the phase can break at
+the next window: a larger `--stitch-beam` avoids it.
 
 The read-link reward is intentionally simple and auditable:
 
@@ -211,9 +217,11 @@ impg genotype -a panel.syng --proj sample.proj --partitions parts/partitions.bed
   --emit-fasta sample.haps.fa --emit-gfa sample.diplotype.gfa
 ```
 
-The FASTA writer concatenates phase tracks and inserts `N`s at uncertain joins
-unless `--strict-stitch` is set. The GFA writer emits one segment per selected
-haplotype interval and path lines for the inferred phases.
+The FASTA writer writes each phase track along one chromosome (`impg_phase_0`, or
+`impg_phase_0_<chrom>` with several chromosomes). Where a haplotype continues into
+the next window its bases follow without gap or overlap, and uncertain joins get
+`N`s unless `--strict-stitch` is set. The GFA writer emits one segment per selected
+haplotype interval and path lines for the same tracks.
 
 ## Testing Strategy
 

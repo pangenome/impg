@@ -102,10 +102,11 @@ counted again, and the projection bundle writes `read-contributions.tsv` so a
 human can audit each read step.
 
 For graph scoring, `--graph-contribution-model raw` uses raw visit counts.
-`--graph-contribution-model length-normalized` divides sample counts by segment
-length and gives each candidate a partial-coverage weight of
-covered-bp / segment-length for target intervals. This makes unequal GFA node
-lengths explicit instead of hidden in a raw node-count vector.
+`--graph-contribution-model length-normalized` divides the aligned bases of the
+sample on each segment by segment length and gives each candidate a
+partial-coverage weight of covered-bp / segment-length for target intervals.
+This makes unequal GFA node lengths explicit instead of hidden in a raw
+node-count vector.
 
 ## Debug Artifacts Available Today
 

@@ -564,9 +564,14 @@ For a SYNG backend:
 1. Load the SYNG index and sample pack.
 2. Take each region (`-r`, `--target-bed`, `--partitions`, or discovered partitions).
 3. Discover haplotype candidates with `query_region_with_anchors_ext`.
-4. In `spanning` mode, group all hits by `(path, strand)`, merge to the
-   candidate hull, deduplicate anchors, then require `--min-anchors` and
-   `--min-span-fraction`.
+4. In `spanning` mode, chain the hits of each `(path, strand)` into copies,
+   across holes up to the length of the region, then require `--min-anchors`,
+   `--min-span-fraction`, `--min-anchor-ratio` and half of the anchors of the
+   best copy of the haplotype. Two contigs that end inside the region are pieces
+   of one broken allele, scored as one candidate at the place of the largest piece
+   when one of them, or all together, reach the minimum span. A haplotype
+   (`sample#number`) fills several ploidy slots only with the same copy, so two
+   alleles need two haplotype numbers.
 5. In `overlapping` mode, score each gathered hit independently and require
    nonempty interval plus `--min-anchors`; span fraction is reported but not
    used as a filter in that branch.
