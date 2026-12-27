@@ -236,15 +236,19 @@ fn refine_single_range(
     };
     let max_extension_bp = max_extension_bp.max(0);
 
+    // Every candidate lies in this interval
+    let max_start = orig_start.saturating_sub(max_extension_bp).max(0);
+    let max_end = orig_end.saturating_add(max_extension_bp).min(seq_len);
+
     // Compute max possible entities once for pansn-mode
     let max_entities = if matches!(
         config.support_level,
         PanSnLevel::Sample | PanSnLevel::Haplotype
     ) {
-        let max = compute_max_entities(impg, target_id, config.support_level, config.subset_filter);
+        let max = compute_max_entities(impg, target_id, (max_start, max_end), config)?;
         debug!(
-            "Maximum possible {:?} for target {}: {}",
-            config.support_level, chrom, max
+            "Maximum possible {:?} for {}:{}-{}: {}",
+            config.support_level, chrom, max_start, max_end, max
         );
         Some(max)
     } else {
@@ -255,8 +259,6 @@ fn refine_single_range(
     // Approximate mode never reads a CIGAR, so the cache stays empty.
     let mut cigar_cache: FxHashMap<(u32, u64), Vec<crate::impg::CigarOp>> = FxHashMap::default();
     if !config.use_transitive_bfs && !config.use_transitive_dfs && !config.approximate_mode {
-        let max_start = orig_start.saturating_sub(max_extension_bp).max(0);
-        let max_end = orig_end.saturating_add(max_extension_bp).min(seq_len);
         debug!(
             "Pre-loading CIGARs for max interval {}:{}-{} to cache",
             chrom, max_start, max_end
@@ -300,7 +302,6 @@ fn refine_single_range(
             right,
             config,
             sequence_index,
-            max_entities,
             &cigar_cache,
         )
     };
@@ -421,7 +422,6 @@ fn evaluate_candidate(
     right_flank: i32,
     config: &RefineConfig<'_>,
     sequence_index: Option<&UnifiedSequenceIndex>,
-    max_entities: Option<usize>,
     cigar_cache: &FxHashMap<(u32, u64), Vec<crate::impg::CigarOp>>,
 ) -> io::Result<Option<CandidateResult>> {
     let tentative_start = orig_start.saturating_sub(left_flank);
@@ -460,7 +460,6 @@ fn evaluate_candidate(
         end,
         config.span_bp,
         config.merge_distance,
-        max_entities,
         config.blacklist,
     );
 
@@ -617,54 +616,43 @@ struct SupportStats {
     survivors: Vec<SupportEntity>,
 }
 
-/// Compute the maximum number of unique entities (samples/haplotypes) that align to the target.
+/// Upper limit of the unique entities (samples/haplotypes) that a candidate inside `range` can count.
 /// This counts all entities without applying the blacklist filter, but respects the subset filter.
 fn compute_max_entities(
     impg: &impl ImpgIndex,
     target_id: u32,
-    level: PanSnLevel,
-    subset_filter: Option<&SubsetFilter>,
-) -> usize {
+    range: (i32, i32),
+    config: &RefineConfig<'_>,
+) -> io::Result<usize> {
     let mut unique_entities = FxHashSet::default();
 
-    // Get the target's entity key to exclude it from the list
-    let target_key = impg
-        .seq_index()
-        .get_name(target_id)
-        .and_then(|name| sweepga::pansn::extract_pansn_key(name, level));
-
     let mut add = |id: u32| {
+        // The target does not count, another sequence of its entity does
+        if id == target_id {
+            return;
+        }
         if let Some(name) = impg.seq_index().get_name(id) {
             // Apply subset filter if provided
-            if subset_filter.is_some_and(|filter| !filter.matches(name)) {
+            if config.subset_filter.is_some_and(|filter| !filter.matches(name)) {
                 return;
             }
-            if let Some(key) = sweepga::pansn::extract_pansn_key(name, level) {
-                // Exclude the target's entity key
-                if Some(&key) != target_key.as_ref() {
-                    unique_entities.insert(key);
-                }
+            if let Some(key) = sweepga::pansn::extract_pansn_key(name, config.support_level) {
+                unique_entities.insert(key);
             }
         }
     };
-    if impg.syng_index_ref().is_some() {
-        // A SYNG index has no per-target alignments: every sequence in it
-        // can hold a homolog.
-        for id in impg.target_ids() {
+    if impg.syng_index_ref().is_some() || config.use_transitive_bfs || config.use_transitive_dfs {
+        // Every sequence of the index can hold a homolog
+        for id in 0..impg.seq_index().len() as u32 {
             add(id);
         }
-    } else if let Some(tree) = impg.get_or_load_tree(target_id) {
-        // Get or load the interval tree for this target (handles lazy loading)
-        // and iterate through all intervals that align to this target
-        for interval in tree.iter() {
-            let query_id = interval.metadata.query_id();
-            if query_id != target_id {
-                add(query_id); // Skip self-alignments
-            }
+    } else {
+        for alignment in impg.raw_alignments(target_id, Some(range))? {
+            add(alignment.query_id);
         }
     }
 
-    unique_entities.len()
+    Ok(unique_entities.len())
 }
 
 fn compute_supporting_stats(
@@ -676,7 +664,6 @@ fn compute_supporting_stats(
     region_end: i32,
     span_bp: i32,
     merge_distance: i32,
-    max_entities: Option<usize>,
     blacklist: Option<&Blacklist>,
 ) -> SupportStats {
     let (aggregated, survivors) = compute_support_sets(
@@ -688,7 +675,6 @@ fn compute_supporting_stats(
         region_end,
         span_bp,
         merge_distance,
-        max_entities,
         blacklist,
     );
 
@@ -707,7 +693,6 @@ fn compute_support_sets(
     region_end: i32,
     span_bp: i32,
     merge_distance: i32,
-    max_possible: Option<usize>,
     blacklist: Option<&Blacklist>,
 ) -> (FxHashSet<String>, Vec<SupportEntity>) {
     let mut aggregated = FxHashSet::default();
@@ -783,12 +768,6 @@ fn compute_support_sets(
             entry.1 = entry.1.max(q_end);
             if let Some(key) = sweepga::pansn::extract_pansn_key(name, level) {
                 aggregated.insert(key);
-                // Early termination: if we've reached the maximum possible entities, stop
-                if let Some(max) = max_possible {
-                    if aggregated.len() >= max {
-                        break;
-                    }
-                }
             }
         }
     }
