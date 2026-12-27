@@ -332,7 +332,7 @@ CNV-aware states with variable copy count
 population prior from GBWT/haplotype panel
 ```
 
-The current `infer --stitch beam` is an early version of this. It already has
+The current `genotype --stitch beam` is an early version of this. It already has
 local emissions, switch penalties, and read-walk link rewards. The next step is
 to make the state space and transition model backend-neutral and explicit.
 
@@ -384,7 +384,7 @@ and tiled whole-genome rendering.
 - Move syng-specific candidate discovery behind `SyngBackend`.
 - Define generic candidate subwalk, feature vector, and read-link evidence
   structs.
-- Keep existing `impg genotype cos` and `impg infer` as wrappers over the
+- Keep existing `impg genotype` as a wrapper over the
   generic pipeline.
 
 ### Phase 3: Local Variation Graph Backend

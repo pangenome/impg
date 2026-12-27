@@ -1,7 +1,6 @@
 # IMPG Genome Inference Design
 
-`impg infer` is the genome-scale layer above `partition`, `map`, `pack`, and
-`genotype`. Its job is to turn sample evidence into allele calls over genomic
+The genome-scale layer of `impg genotype` sits above `partition`, `map` and `pack`. Its job is to turn sample evidence into allele calls over genomic
 ranges, and eventually into a coherent inferred diploid or polyploid genome.
 
 The key design rule is that every evidence backend produces a pack-like vector
@@ -43,7 +42,7 @@ vector with enough metadata to say how it was made.
 
 ## Inputs Drive Operation
 
-`infer` should choose its work pattern from the inputs:
+`genotype` should choose its work pattern from the inputs:
 
 1. `--target-range`: type exactly one coordinate range.
 2. `--target-bed`: type each coordinate range from a BED-like file.
@@ -66,13 +65,13 @@ The first implementation reuses `impg partition` semantics:
 
 ```bash
 impg partition -a panel.syng -w 1000000 -d 10000 -o bed --output-folder parts
-impg infer -a panel.syng --proj sample.proj --partitions parts/partitions.bed
+impg genotype -a panel.syng --proj sample.proj --partitions parts/partitions.bed
 ```
 
-`infer` may also run the partition step internally:
+`genotype` may also run the partition step internally:
 
 ```bash
-impg infer -a panel.syng -p sample.pack --window-size 1000000 -d 10000
+impg genotype -a panel.syng -p sample.pack --window-size 1000000 -d 10000
 ```
 
 Internal partition discovery writes temporary partitions, parses them back, then
@@ -128,8 +127,7 @@ accepting `--pack` for large cohort-scale aggregate workflows.
 
 ## Scoring
 
-The first scoring method is `cos`, the same cosine scorer used by
-`impg genotype cos`.
+The first scoring method is `cos`, a cosine scorer.
 
 For a local typing range:
 
@@ -183,7 +181,7 @@ shared sequence does not create artificial certainty. The mosaic TSV reports
 This is now a real read-link imputer across the current partition lattice. The
 same state/transition machinery can also be run within a large target by adding
 `--phase-block-size N`, which splits each target/partition into fixed-width
-internal phase blocks before local genotyping and stitching. This lets `infer`
+internal phase blocks before local genotyping and stitching. This lets `genotype`
 discover copied IBD segments inside a broad partition and then carry phase
 between adjacent partitions with the same model. The fixed grid is an initial
 lattice; future work can choose block boundaries from read density, graph
@@ -194,11 +192,11 @@ breakpoints, or local ambiguity instead of a constant width.
 The first output is a TSV of allele calls over ranges:
 
 ```text
-#impg infer
+#impg genotype
 #evidence_backend pack
 #score cos
 #feature_space syng-syncmer-node
-#rank  partition  chrom  start  end  method  ploidy  similarity  qv  haplotypes  regions  candidate_anchors  candidate_span_fractions
+#rank  partition  chrom  start  end  method  ploidy  similarity  qv  haplotypes  regions  candidate_anchors  candidate_span_fractions  status
 ```
 
 Each row is a local genotype state. Adjacent rows with compatible inferred
@@ -207,7 +205,7 @@ haplotypes can later be merged into longer genome segments.
 With `--stitch beam`, side outputs can be requested:
 
 ```bash
-impg infer -a panel.syng --proj sample.proj --partitions parts/partitions.bed \
+impg genotype -a panel.syng --proj sample.proj --partitions parts/partitions.bed \
   --stitch beam --emit-mosaic sample.mosaic.tsv \
   --sequence-files panel.agc \
   --emit-fasta sample.haps.fa --emit-gfa sample.diplotype.gfa

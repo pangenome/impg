@@ -139,11 +139,13 @@ fn project_cli_bundle_can_feed_graph_genotype_without_pack_feature_space_overrid
     std::fs::write(
         &gaf,
         "\
+@HD\tVN:Z:1.0
 read_h1\t3\t0\t3\t+\t>1>2>4\t3\t0\t3\t3\t3\t60
-read_h2\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60
+read_h2\t3\t0\t3\t+\t1+,3+,4+\t3\t0\t3\t3\t3\t60
 ",
     )
     .unwrap();
+    let report = dir.path().join("report.tsv");
 
     let project_output = Command::new(&bin)
         .args([
@@ -168,8 +170,7 @@ read_h2\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60
     let genotype_output = Command::new(&bin)
         .args([
             "genotype",
-            "cos",
-            "--graph",
+            "-a",
             graph.to_str().unwrap(),
             "--proj",
             projection.to_str().unwrap(),
@@ -182,12 +183,14 @@ read_h2\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60
             // COSIGT's mask needs a path over 100 bp
             "--node-mask",
             "none",
+            "--emit-report",
+            report.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg genotype cos --graph --proj");
+        .expect("failed to run impg genotype -a GFA --proj");
     assert!(
         genotype_output.status.success(),
-        "impg genotype cos --graph --proj failed: {}",
+        "impg genotype -a GFA --proj failed: {}",
         String::from_utf8_lossy(&genotype_output.stderr)
     );
     let stdout = String::from_utf8_lossy(&genotype_output.stdout);
@@ -195,9 +198,11 @@ read_h2\t3\t0\t3\t+\t>1>3>4\t3\t0\t3\t3\t3\t60
     assert!(
         stdout
             .lines()
-            .any(|line| line.starts_with("1\tcos\t2\t") && line.contains("\th1,h2\t")),
+            .any(|line| line.starts_with("1\t0\t.\t.\t.\tcos\t2\t") && line.contains("\th1,h2\t")),
         "{stdout}"
     );
+    let report = std::fs::read_to_string(report).unwrap();
+    assert!(report.contains("\t>3>4\t0\t1.000000000\n"), "{report}");
 }
 
 /// The rows are written as they are made: a failed run must not leave a

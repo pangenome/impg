@@ -1,19 +1,19 @@
 # Genotype Evidence Pipeline Audit
 
-This document audits the current `impg genotype cos` evidence path and the
-related `impg genotype-infer` path as implemented in this tree. It is written for
+This document audits the evidence path of `impg genotype`, from the reads to the
+stitched calls, as implemented in this tree. It is written for
 debugging simple cases where an apparently obvious assignment scores oddly.
 
 Code references use current source line numbers.
 
 ## Short Answer
 
-`impg genotype cos` is a cosine scorer over typed graph-feature vectors. Today
+`impg genotype` is a cosine scorer over typed graph-feature vectors. Today
 it has two concrete backends:
 
 - A syng syncmer-node backend fed by a syng index prefix or syng-native render
   bundle plus `--pack` or syng `--proj`.
-- A graph-node backend fed by `--graph <local.gfa>`, a graph render bundle, or
+- A graph-node backend fed by `-a <local.gfa>`, a graph render bundle, or
   a syng-derived dynamic query GFA plus a typed graph pack or GFA projection
   bundle.
 
@@ -21,13 +21,13 @@ Both backends accept pack files in plain TSV, zstd-compressed TSV, or current
 binary pack format, because `pack::read` dispatches on binary magic and
 otherwise opens a niffler reader for TSV.
 
-`impg genotype cos` does not directly consume FASTA, FASTQ, BAM, or CRAM as
+`impg genotype` does not directly consume FASTA, FASTQ, BAM, or CRAM as
 sample evidence. FASTA/FASTQ reads must first go through `impg map` to produce
-a syng pack/projection. Raw GAF read walks are not a direct genotype evidence
-argument either; for GFA graphs they must first go through
+a syng pack/projection. Raw GAF read walks are evidence only next to a pack
+(`--gaf` with `--pack`); for GFA graphs they must first go through
 `impg project --gfa local.gfa --gaf reads.gaf`, and for syng projections the
-GAF component is used by `genotype-infer` read-link stitching rather than local
-`genotype cos` scoring.
+GAF component also gives the node pairs (edges) of the local cosine and the
+read links of the stitching.
 
 `impg map` currently builds this evidence from a syng index plus a query FASTA
 or FASTQ file. It can emit `gaf`, `paf`, binary `pack`, text `pack-tsv`, or
@@ -42,29 +42,27 @@ read-walk format here, not an input format for building pack coverage.
 Representative commands that work today:
 
 ```bash
-impg genotype cos -a panel.syng -p sample.pack -r sampleA#0#chr1:100000-102000
-impg genotype cos -a panel.syng -p sample.pack.tsv.zst -r sampleA#0#chr1:100000-102000
-impg genotype cos -a panel.syng --proj sample.proj -r sampleA#0#chr1:100000-102000
-impg genotype cos --render-bundle locus.impg-gbz --pack local.sample.pack --ploidy 2
-impg genotype cos --graph local.gfa --pack sample.graph.pack.tsv --pack-feature-space gfa-segment
-impg genotype cos --graph local.gfa --proj sample.gfa.proj --target-path REF:0-10000
-impg gt cosigt -a panel.syng -p sample.pack -r sampleA#0#chr1:100000-102000
+impg genotype -a panel.syng -p sample.pack -r sampleA#0#chr1:100000-102000
+impg genotype -a panel.syng -p sample.pack.tsv.zst -r sampleA#0#chr1:100000-102000
+impg genotype -a panel.syng --proj sample.proj -r sampleA#0#chr1:100000-102000
+impg genotype --render-bundle locus.impg-gbz --pack local.sample.pack --ploidy 2
+impg genotype -a local.gfa --pack sample.graph.pack.tsv --pack-feature-space gfa-segment
+impg genotype -a local.gfa --proj sample.gfa.proj -r REF:0-10000
+impg gt -a panel.syng -p sample.pack -r sampleA#0#chr1:100000-102000
 ```
 
-The `genotype` command has the alias `gt`, and `cos` has the hidden alias
-`cosigt` (`src/main.rs:4275`, `src/main.rs:4277`, `src/main.rs:4929`). The
-implementation still emits `#alias\tcosigt` in output metadata
-(`src/commands/genotype.rs:438`, `src/commands/genotype.rs:442`).
+The `genotype` command has the aliases `gt` and `genotype-infer`.
 
-The graph source is `--index/-a`, `--graph`, `--render-bundle`, or a dynamic
-query graph built from `--index`, `--target-range`, and `--sequence-files`.
+The graph source is `-a/--index` (a SYNG index or a GFA), `--render-bundle`, or a
+dynamic query graph built from `--index`, `--target-range`, `--sequence-files`,
+and `--gfa-engine`.
 Render bundles whose manifest feature space is `syng-syncmer-node` route to
 the syng backend; bundles whose feature space is `gfa-segment` or
 `variation-graph-node` route to the graph backend.
 
 The required sample evidence is `--pack/-p` or `--proj`. In local genotype
-scoring, `--proj` resolves to a pack path. Syng projection GAF paths are not
-used by `genotype cos`; GFA projection bundles are used as typed graph evidence
+scoring, `--proj` resolves to a pack path and a GAF path, whose adjacent node
+pairs enter the cosine as edges. GFA projection bundles are used as typed graph evidence
 because their manifest records the graph pack, graph ID, feature-ID mode,
 contribution model, source GAF copy, and read-contribution table.
 
@@ -112,7 +110,7 @@ For graph GAF evidence, use `impg project` rather than `impg map`:
 
 ```bash
 impg project --gfa local.gfa --gaf reads.gaf -O sample.gfa.proj
-impg genotype cos --graph local.gfa --proj sample.gfa.proj
+impg genotype -a local.gfa --proj sample.gfa.proj
 ```
 
 ## Intermediate Products
@@ -135,18 +133,14 @@ Existing products:
 - GFA projection bundle: directory with `manifest.json`, typed
   `sample.pack.tsv`, a source GAF copy, and `read-contributions.tsv`, produced
   by `impg project --gfa ... --gaf ...`.
-- Genotype result TSV: top cosine genotype combinations with similarity, QV,
-  dot, sample norm, genotype norm, haplotypes, regions, candidate anchors, and
-  candidate span fractions (`src/commands/genotype.rs:462`,
-  `src/commands/genotype.rs:487`).
-- Genotype debug report: `impg genotype cos --emit-report <path>` or
+- Genotype result TSV, one or more rows per region: rank, partition, chrom, start,
+  end, method, ploidy, similarity, QV, haplotypes, regions, candidate anchors,
+  candidate span fractions, and `PASS`/`NO_CALL` status.
+- Genotype debug report: `impg genotype --emit-report <path>` or
   `--debug-report <path>` writes a sectioned TSV with input metadata, coverage
   summaries, selected sample features, candidate features, top result scores,
   and per-feature score decomposition. The graph backend also reports segment
   lengths, raw counts, normalized weights, graph ID, and contribution model.
-- Infer local call TSV: one or more target ranges with local genotype-style
-  calls and `PASS`/`NO_CALL` status (`src/commands/infer.rs:448`,
-  `src/commands/infer.rs:475`).
 - Infer mosaic TSV, and optional FASTA/GFA, when stitching or emit options are
   requested (`src/commands/infer.rs:1267`, `src/commands/infer.rs:1336`,
   `src/commands/infer.rs:1380`).
@@ -292,16 +286,16 @@ There is no node length weighting, read length normalization, per-read
 likelihood, mapping quality, or orientation-aware cosine component in the
 current genotype score.
 
-## Infer Versus Genotype
+## Local Calls Versus Stitching
 
-`genotype-infer` reuses genotype's local cosine scorer. `compute_local_call_sets` creates
+Every region goes through the same local cosine scorer. `compute_local_call_sets` creates
 a `SyngCosigtQuery` for each target and calls `genotype::compute_syng_cosigt`
 (`src/commands/infer.rs:411`, `src/commands/infer.rs:420`,
-`src/commands/infer.rs:432`). Therefore local infer calls have the same pack
+`src/commands/infer.rs:432`). Therefore all regions have the same pack
 coverage, candidate collection, candidate top-k, combination search, cosine, and
-QV behavior as `genotype cos`.
+QV behavior.
 
-What infer adds:
+What stitching and many regions add:
 
 - Multiple targets from one range, BED, partition BED, or internal partition
   discovery (`src/main.rs:4963`, `src/main.rs:4967`, `src/main.rs:4971`,
@@ -320,12 +314,11 @@ What infer adds:
 If `--proj` is used, infer automatically resolves both `sample.pack` and
 `reads.gaf.zst` when the manifest contains GAF (`src/main.rs:7972`,
 `src/main.rs:7982`; `src/projection.rs:102`). If `--pack` is used, `--gaf` can
-be supplied separately. Local call scoring still uses pack coverage; GAF read
-walks are only built into evidence when stitching or an emit option requests a
-mosaic/sequence path (`src/commands/infer.rs:1454`,
-`src/commands/infer.rs:1459`). The local infer header advertises read walks
-when a GAF path is present (`src/commands/infer.rs:455`), but the GAF does not
-change the local cosine rows unless the stitched mosaic path is active.
+be supplied separately. Local call scoring uses pack coverage and the adjacent
+node pairs of the GAF (edges); GAF read walks are only built into evidence when
+stitching or an emit option requests a mosaic/sequence path
+(`src/commands/infer.rs:1454`, `src/commands/infer.rs:1459`). The header
+advertises read walks when a GAF path is present (`src/commands/infer.rs:455`).
 
 Read-walk evidence has two modes:
 
@@ -416,11 +409,11 @@ and adds read-link rewards across adjacent local calls
    (`src/commands/genotype.rs:178`, `src/commands/genotype.rs:233`). A debug run
    should compare both modes before concluding the evidence itself is wrong.
 
-7. Syng projection can make GAF look relevant to local genotype when it is not.
+7. The GAF adds adjacent node pairs to the local cosine, not the order of a whole read.
 
-   `sample.proj` carries both `sample.pack` and `reads.gaf.zst`, but genotype
-   only consumes the pack path for syng local cosine scoring. GAF read-walk
-   order affects infer stitching, not local `genotype cos` rows.
+   `sample.proj` carries both `sample.pack` and `reads.gaf.zst`. The local cosine
+   uses the pack and the adjacent node pairs of the GAF (edges). The order of a
+   whole read walk affects the stitching, not the local rows.
 
 8. Graph and syng projection bundles have different semantics.
 
@@ -449,7 +442,7 @@ surface:
 - The map pack test specifically asserts one output row per distinct GAF node
   and count `1` for a single read (`tests/test_syng_integration.rs:1062`,
   `tests/test_syng_integration.rs:1083`).
-- Genotype CLI permutations across `genotype`/`gt`, `cos`/`cosigt`,
+- Genotype CLI permutations across `genotype`/`gt`,
   pack-tsv, compressed pack-tsv, binary pack, spanning/overlapping modes,
   `--proj`, ploidy/top-n options, output compression, and expected errors
   (`tests/test_syng_integration.rs:1463`, `tests/test_syng_integration.rs:1647`,
@@ -516,7 +509,7 @@ For a small weird assignment today:
 3. Run genotype with no candidate prefilter and relaxed span filter.
 
    ```bash
-   impg genotype cos -a panel.syng -p sample.pack.tsv \
+   impg genotype -a panel.syng -p sample.pack.tsv \
      -r sampleA#0#chr1:100000-102000 \
      --candidate-top-k 0 --top-n 20 --min-span-fraction 0 \
      --emit-report genotype.report.tsv
@@ -525,18 +518,18 @@ For a small weird assignment today:
 4. Compare `spanning` and `overlapping`.
 
    ```bash
-   impg genotype cos -a panel.syng -p sample.pack.tsv \
+   impg genotype -a panel.syng -p sample.pack.tsv \
      -r sampleA#0#chr1:100000-102000 --candidate-mode overlapping \
      --candidate-top-k 0 --top-n 20 --min-anchors 1 \
      --emit-report genotype.overlap.report.tsv
    ```
 
-5. If read order or phase should matter, use infer with a projection or explicit
+5. If read order or phase should matter, use genotype with a projection or explicit
    GAF and inspect the mosaic read-link/read-emission columns.
 
    ```bash
    impg map -a panel.syng -q reads.fq -o proj -O sample.proj
-   impg genotype-infer -a panel.syng --proj sample.proj \
+   impg genotype -a panel.syng --proj sample.proj \
      --partitions partitions.bed --stitch beam --emit-mosaic mosaic.tsv \
      --candidate-top-k 0 --top-n 20 --read-link-weight 5
    ```

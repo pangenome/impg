@@ -108,7 +108,7 @@ SK1#1#chrI           52740   102721
 
 ## Commands
 
-Commands marked `(experimental)` in `impg --help` (`similarity`, `genotype`, `project`, `infer`, `genotype-infer`, `crush`, `render`, `map`, `read-index`, `syng2gfa`) may change their flags and output between releases without notice; do not build a pipeline on them yet.
+Commands marked `(experimental)` in `impg --help` (`infer`, `crush`, `render`, `read-index`, `syng2gfa`) may change their flags and output between releases without notice; do not build a pipeline on them yet.
 
 Alignment-backed commands accept `-a` (alignment files, mixed PAF/1ALN/TPA)
 or `--alignment-list` (text file, one per line). Other commands have their own
@@ -449,48 +449,43 @@ Use `pack` when aggregate graph support is enough or when storing many
 samples. Use `proj` when inference should also have read-walk linkage evidence
 available.
 
-`impg genotype` (`impg gt`) is the namespace for graph-based genotyping
-methods. The first listed method is `cos`: cosine genotyping over graph-feature
-coverage, following the COSIGT/LikeGT scoring model:
+`impg genotype` (`impg gt`) finds the haplotypes of the panel that best explain
+the reads of a sample. The command and its output table are the same for a SYNG
+index and for a GFA whose paths are the haplotypes of one region:
 
 ```bash
-impg genotype cos -a c4.syng -p sample.pack \
-  -r 'grch38#chr6:31972046-32055647:0-10000' \
-  --ploidy 2 --top-n 20
+# SYNG index: every region of a BED file (or one region with -r, or --partitions)
+impg map -a hprc.syng -q reads.fq.gz -o proj -O sample.proj
+impg genotype -a hprc.syng --proj sample.proj --target-bed regions.bed -O sample.tsv
+
+# GFA of one region, with the reads aligned to it
+impg project --gfa region.gfa --gaf reads.gaf -O sample.gfa.proj
+impg genotype -a region.gfa --proj sample.gfa.proj -O sample.tsv
 ```
 
-`cosigt` is accepted as an alias for `cos` to make the paper/tool lineage
-clear. `cos` extracts haplotype candidates from the requested reference path
-range, builds traversal-count vectors over the candidate syncmer nodes, and ranks
-ploidy-sized haplotype combinations against the sample `pack`
-coverage vector by cosine similarity. The default candidate mode is
-`spanning`: candidates must have shared anchors spanning the requested
-reference interval. Use `--candidate-mode overlapping` to score each gathered
-candidate interval independently. See `docs/genotype-architecture.md` for the
-graph-feature evidence model this is built around.
+Each haplotype is a vector of traversal counts over the graph nodes (syncmers or
+GFA segments), and each group of `--ploidy` haplotypes is ranked by the cosine
+between its summed vectors and the read counts of the sample. Nodes that few
+haplotypes carry count more (`--node-weight none` gives every node weight 1, as
+COSIGT). `-p/--pack` gives the read counts alone. `--proj`, or `--gaf` next to `--pack`,
+adds the walks of the reads, whose adjacent node pairs (edges) also enter the
+cosine (`--no-edge-features` leaves them out). A region that cannot be typed gets
+a `NO_CALL` row with the reason. Options that only one of the two inputs uses are
+listed apart in `impg genotype --help`, and are an error with the other input.
+With a SYNG index, `--gfa-engine` builds the GFA of the region from
+`--sequence-files` and genotypes on it. The projection of the sample must come from
+the same graph. The options of the GFA engines are only for this case.
 
-`impg genotype-infer` lifts the same pack/cos scoring path over ranges or partitions and
-emits allele calls over genomic intervals:
-
-```bash
-impg genotype-infer -a hprc.syng --proj sample.proj \
-  --partitions partitions.bed --top-n 1 -O sample.infer.tsv.zst
-```
-
-Inputs choose the operation mode: `-r/--target-range` types one range,
-`--target-bed` types a BED-like range list, `--partitions` consumes ready
-`impg partition` BED output, and omitting all three runs internal syng partition
-discovery, which requires `-d/--merge-distance`. `genotype-infer` can consume `--pack`
-for aggregate graph support or `--proj` for a bundle that also carries read
-walks. Add `--stitch beam --emit-mosaic out.tsv --emit-fasta haps.fa
---emit-gfa diplotype.gfa --sequence-files panel.fa-or.agc` to stitch local
-calls into phased mosaic paths and materialize sequence. When `--proj` or
-`--gaf` read walks are available, stitched inference rewards phase transitions
-supported by the same reads (`--read-link-weight`,
-`--min-read-link-anchors`) while `--switch-penalty` keeps unnecessary panel
-crossovers expensive. Add `--phase-block-size N` to split broad targets into
-internal phase blocks before stitching, which lets the same model infer copied
-segments inside a partition. See `docs/infer-design.md`.
+With a SYNG index, omitting `-r`, `--target-bed` and `--partitions` finds the
+regions by partitioning the panel, which requires `-d/--merge-distance`. Add
+`--stitch beam --emit-mosaic out.tsv --emit-fasta haps.fa --emit-gfa diplotype.gfa
+--sequence-files panel.fa-or.agc` to stitch the calls of adjacent regions into
+phased mosaic paths and write their sequence. Read walks reward phase transitions
+that the same reads support (`--read-link-weight`, `--min-read-link-anchors`),
+while `--switch-penalty` keeps unnecessary panel crossovers expensive. Add
+`--phase-block-size N` to split broad regions into phase blocks before stitching,
+which lets the same model infer copied segments inside a partition. See
+`docs/genotype-architecture.md` and `docs/infer-design.md`.
 
 `-r` splits on the **last** `:`. Path names from `odgi paths -f`
 already contain coordinates (`grch38#chr6:31972046-32055647`), so a

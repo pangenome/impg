@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser};
 use coitrees::{Interval, IntervalTree};
 use crossbeam_channel as channel;
 use impg::alignment_record::{AlignmentFormat, AlignmentRecord};
@@ -1926,6 +1926,34 @@ fn write_all_to_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn silence_stdout_for_process() -> io::Result<()> {
+    Ok(())
+}
+
+/// Writes what `run` writes to the file `output`, or to stdout without what the libraries print there.
+fn write_with_silenced_stdout(
+    output: Option<&str>,
+    run: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    let saved_stdout = silence_stdout_for_process()?;
+    #[cfg(not(unix))]
+    silence_stdout_for_process()?;
+    if let Some(path) = output {
+        let mut out = create_map_output_writer(path)?;
+        run(&mut out)?;
+        out.flush()?;
+    } else {
+        let mut out = Vec::new();
+        run(&mut out)?;
+        #[cfg(unix)]
+        write_all_to_fd(saved_stdout, &out)?;
+        #[cfg(not(unix))]
+        io::stdout().write_all(&out)?;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::close(saved_stdout);
+    }
     Ok(())
 }
 
@@ -4713,138 +4741,159 @@ impl UntangleOpts {
     }
 }
 
-#[derive(Subcommand, Debug)]
-enum GenotypeCommand {
-    /// Genotype a locus by cosine similarity over graph-feature coverage
-    #[command(alias = "cosigt")]
-    Cos {
-        /// Syng index prefix or .1khash/.1gbwt/.spos/.pstep/.names/.meta path
-        #[clap(short = 'a', long, value_parser)]
-        index: Option<String>,
+/// `impg genotype` options that only a SYNG index uses.
+#[derive(Parser, Debug)]
+#[command(next_help_heading = "SYNG index only")]
+struct GenotypeSyngOpts {
+    /// BED-like target ranges to type independently
+    #[clap(long, alias = "regions", value_parser, conflicts_with_all = ["target_range", "partitions"])]
+    target_bed: Option<String>,
 
-        /// Prebuilt local GFA graph to genotype with gfa-segment features
-        #[clap(
-            long = "graph",
-            alias = "gfa",
-            value_parser,
-            conflicts_with = "render_bundle"
-        )]
-        graph: Option<String>,
+    /// BED-like partitions from `impg partition`; each partition is typed on all rows of its first row's haplotype (PanSN sample#haplotype), rows within -d merged per sequence
+    #[clap(long, value_parser, conflicts_with_all = ["target_range", "target_bed"])]
+    partitions: Option<String>,
 
-        /// Render bundle directory produced by `impg render --engine syng-native`
-        #[clap(long = "render-bundle", value_parser, conflicts_with = "graph")]
-        render_bundle: Option<String>,
+    /// Window size for internal partition discovery when no target input is provided
+    #[clap(short = 'w', long, value_parser, default_value_t = 1_000_000)]
+    window_size: usize,
 
-        /// Sample support vector produced by `impg map -o pack`
-        #[clap(short = 'p', long, value_parser)]
-        pack: Option<String>,
+    /// Required for internal partition discovery. Merge query-gathered ranges separated by at most this many bp
+    /// (accepts k/m/g suffixes, e.g. 50k or 1m)
+    #[clap(short = 'd', long, value_parser = parse_merge_distance)]
+    merge_distance: Option<i32>,
 
-        /// Sample projection bundle produced by `impg map -o proj`
-        #[clap(long, value_parser, conflicts_with = "pack")]
-        proj: Option<String>,
+    /// Path to sequence names used to seed internal partition discovery
+    #[clap(long, value_parser)]
+    starting_sequences_file: Option<String>,
 
-        /// Reference path range to genotype, in the format `seq_name:start-end`
-        #[clap(short = 'r', long, value_parser)]
-        target_range: Option<String>,
+    /// Selection mode for internal partition discovery
+    #[clap(long, value_parser, default_value = "longest")]
+    selection_mode: String,
 
-        /// Target graph path, `PATH[:start-end]`: a P-line name (also one ending in `:start-end`), or a path with an interval that labels the region; every candidate is scored on its whole path
-        #[clap(long = "target-path", value_parser)]
-        target_path: Option<String>,
+    /// Minimum region size for missing regions during internal partition discovery
+    #[clap(long, value_parser, default_value_t = 3000)]
+    min_missing_size: i32,
 
-        /// Declare the feature space of an untyped graph pack (gfa-segment or variation-graph-node)
-        #[clap(long = "pack-feature-space", value_parser)]
-        pack_feature_space: Option<String>,
+    /// Minimum distance from sequence start/end during internal partition discovery
+    #[clap(long, value_parser, default_value_t = 3000)]
+    min_boundary_distance: i32,
 
-        /// Optional graph ID assertion for graph packs
-        #[clap(long = "pack-graph-id", value_parser)]
-        pack_graph_id: Option<String>,
+    /// Boundary padding in bp for syng queries during internal partition discovery
+    #[clap(long, value_parser, default_value_t = 120)]
+    partition_syng_padding: u64,
 
-        /// How GFA S-line names map to integer pack feature IDs
-        #[clap(long = "graph-feature-id-mode", value_enum, default_value_t = genotype::GraphFeatureIdMode::Auto)]
-        graph_feature_id_mode: genotype::GraphFeatureIdMode,
+    /// Minimum anchor count for syng chains during internal partition discovery
+    #[clap(long, value_parser, default_value_t = 0)]
+    partition_syng_min_chain_anchors: usize,
 
-        /// Contribution model for graph-node evidence
-        #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
-        graph_contribution_model: genotype::GraphContributionModel,
+    /// Minimum query-span fraction for syng chains during internal partition discovery
+    #[clap(long, value_parser, default_value_t = 0.0)]
+    partition_syng_min_chain_fraction: f64,
 
-        /// Graph nodes left out of the cosine (graph backend)
-        #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Cosigt)]
-        node_mask: genotype::GraphNodeMask,
+    /// Disable post-partition singleton sliver rehoming during internal partition discovery
+    #[clap(long, action)]
+    no_rehome_singletons: bool,
 
-        /// Node weight in the cosine: sqrt-idf favours nodes that few candidate paths carry
-        #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
-        node_weight: genotype::GraphNodeWeight,
+    /// Candidate extraction mode
+    #[clap(long, value_enum, default_value_t = genotype::CandidateMode::Spanning)]
+    candidate_mode: genotype::CandidateMode,
 
-        /// GAF of the reads on the graph: adds adjacent node pairs (edges) to the cosine features (graph backend)
-        #[clap(long, value_parser)]
-        gaf: Option<String>,
+    /// Target-side padding in bp for syng candidate discovery during local typing
+    #[clap(long, value_parser, default_value_t = 0)]
+    syng_padding: u64,
 
-        /// Score nodes only, without the edge features of --gaf
-        #[clap(long, action)]
-        no_edge_features: bool,
+    /// Source-side extension in bp for syng candidate discovery during local typing
+    #[clap(long, value_parser, default_value_t = 0)]
+    syng_extension: u64,
 
-        /// Candidate extraction mode
-        #[clap(long, value_enum, default_value_t = genotype::CandidateMode::Spanning)]
-        candidate_mode: genotype::CandidateMode,
+    /// Minimum shared syncmer anchors required for a candidate
+    #[clap(long, value_parser, default_value_t = 2)]
+    min_anchors: usize,
 
-        /// Ploidy for genotype combinations
-        #[clap(long, value_parser, default_value_t = 2)]
-        ploidy: usize,
+    /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors
+    #[clap(long, value_parser, default_value_t = 0.3)]
+    min_span_fraction: f64,
 
-        /// Number of genotype combinations to emit
-        #[clap(long, value_parser, default_value_t = 20)]
-        top_n: usize,
+    /// Minimum shared syncmer anchors of a candidate as a fraction of the best-anchored candidate of the region (0 = no minimum)
+    #[clap(long, value_parser, default_value_t = 0.02)]
+    min_anchor_ratio: f64,
 
-        /// Keep only the best N single-haplotype candidates (0 = all) [default: 0 with a graph, 200 with syng]
-        #[clap(long, value_parser)]
-        candidate_top_k: Option<usize>,
+    /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
+    #[clap(long, action)]
+    keep_shared_nodes: bool,
 
-        /// Maximum haplotype combinations to score
-        #[clap(long, value_parser, default_value_t = 1_000_000)]
-        max_combinations: u64,
+    /// Stitch local calls into phased mosaic paths
+    #[clap(long, value_enum, default_value_t = infer::StitchMode::None)]
+    stitch: infer::StitchMode,
 
-        /// Target-side padding in bp for syng candidate discovery
-        #[clap(long, value_parser, default_value_t = 0)]
-        syng_padding: u64,
+    /// Split each target into fixed-size phase blocks before stitching (0 disables)
+    #[clap(long, value_parser, default_value_t = 0)]
+    phase_block_size: usize,
 
-        /// Source-side extension in bp for syng candidate discovery
-        #[clap(long, value_parser, default_value_t = 0)]
-        syng_extension: u64,
+    /// Number of partial mosaics retained during beam stitching
+    #[clap(long, value_parser, default_value_t = 200)]
+    stitch_beam: usize,
 
-        /// Minimum shared syncmer anchors required for a candidate
-        #[clap(long, value_parser, default_value_t = 2)]
-        min_anchors: usize,
+    /// Cost of switching panel haplotypes in the stitched mosaic
+    #[clap(long, value_parser, default_value_t = 20.0)]
+    switch_penalty: f64,
 
-        /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors
-        #[clap(long, value_parser, default_value_t = 0.3)]
-        min_span_fraction: f64,
+    /// Maximum same-path adjacency gap before marking a stitch uncertain
+    #[clap(long, value_parser, default_value_t = 1000)]
+    stitch_gap: u64,
 
-        /// Minimum shared syncmer anchors of a candidate as a fraction of the best-anchored candidate of the region (0 = no minimum)
-        #[clap(long, value_parser, default_value_t = 0.02)]
-        min_anchor_ratio: f64,
+    /// Weight for read-walk evidence when scoring stitched phase transitions
+    #[clap(long, value_parser, default_value_t = 1.0)]
+    read_link_weight: f64,
 
-        /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
-        #[clap(long, action)]
-        keep_shared_nodes: bool,
+    /// Minimum read syncmer anchors a candidate must share before it contributes read-link evidence
+    #[clap(long, value_parser, default_value_t = 2)]
+    min_read_link_anchors: usize,
 
-        /// Optional human-readable evidence report path for debugging candidate vectors and score decomposition
-        #[clap(long = "emit-report", alias = "debug-report", value_parser)]
-        emit_report: Option<String>,
+    /// After a mismatch between a read walk and a candidate walk, the skipped syncmer nodes on each walk must start within this many bp (what one sequencing error removes) before the two line up again; a read that diverges further inside the overlap comes from another copy and is no evidence for that candidate [default: one syncmer length of the index, 63 bp for k=8, w=55]
+    #[clap(long, value_parser)]
+    read_resync_bp: Option<u64>,
 
-        #[clap(flatten)]
-        sequence: SequenceOpts,
+    /// Reject uncertain FASTA/GFA sequence joins instead of labeling or padding them
+    #[clap(long, action)]
+    strict_stitch: bool,
 
-        #[clap(flatten)]
-        engine_cli: EngineCliOpts,
+    /// Write stitched mosaic segments as TSV
+    #[clap(long, value_parser)]
+    emit_mosaic: Option<String>,
 
-        /// Output file path (default: stdout; .zst/.zstd enables zstd compression)
-        #[clap(short = 'O', long, value_parser)]
-        output: Option<String>,
+    /// Write inferred haplotype sequences as FASTA; requires --sequence-files or --sequence-list
+    #[clap(long, value_parser)]
+    emit_fasta: Option<String>,
 
-        // --- General ---
-        #[clap(flatten)]
-        common: CommonOpts,
-    },
+    /// Write inferred haplotype paths as GFA; requires --sequence-files or --sequence-list
+    #[clap(long, value_parser)]
+    emit_gfa: Option<String>,
+}
+
+/// `impg genotype` options that only a GFA uses.
+#[derive(Parser, Debug)]
+#[command(next_help_heading = "GFA only")]
+struct GenotypeGfaOpts {
+    /// Declare the feature space of an untyped graph pack (gfa-segment or variation-graph-node)
+    #[clap(long = "pack-feature-space", value_parser)]
+    pack_feature_space: Option<String>,
+
+    /// Optional graph ID assertion for graph packs
+    #[clap(long = "pack-graph-id", value_parser)]
+    pack_graph_id: Option<String>,
+
+    /// How GFA S-line names map to integer pack feature IDs
+    #[clap(long = "graph-feature-id-mode", value_enum, default_value_t = genotype::GraphFeatureIdMode::Auto)]
+    graph_feature_id_mode: genotype::GraphFeatureIdMode,
+
+    /// Contribution model for graph-node evidence
+    #[clap(long = "graph-contribution-model", value_enum, default_value_t = genotype::GraphContributionModel::Raw)]
+    graph_contribution_model: genotype::GraphContributionModel,
+
+    /// Graph nodes left out of the cosine (graph backend)
+    #[clap(long = "node-mask", value_enum, default_value_t = genotype::GraphNodeMask::Cosigt)]
+    node_mask: genotype::GraphNodeMask,
 }
 
 /// Parse sequence name to extract subsequence coordinates and original sequence name
@@ -5363,7 +5412,7 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(flatten)]
         common: CommonOpts,
     },
-    /// (experimental) Compute pairwise similarity between sequences in a region
+    /// Compute pairwise similarity between sequences in a region
     Similarity {
         // --- Input ---
         #[clap(flatten)]
@@ -5460,15 +5509,103 @@ start and rank, and does not depend on the number of threads.")]
         common: CommonOpts,
     },
 
-    /// (experimental) Genotype a locus from graph-derived sample evidence
-    #[command(alias = "gt")]
+    /// Genotype a sample: the haplotypes of the pangenome that best explain its reads
+    ///
+    /// With a SYNG index, --gfa-engine builds the GFA of the region from --sequence-files and genotypes on it. The options of the GFA engines are only for this case.
+    #[command(aliases = ["gt", "genotype-infer"])]
+    #[command(group(clap::ArgGroup::new("input").required(true).args(["index", "render_bundle"])))]
+    #[command(group(clap::ArgGroup::new("evidence").required(true).args(["pack", "proj"])))]
+    #[command(mut_arg("engine_raw", |a| a.hide_default_value(true).help(
+        "With a SYNG index: build the GFA of the region (-r, --sequence-files) with this engine and genotype on it: pggb, seqwish, poa, syng or syng-local"
+    )))]
     Genotype {
-        #[command(subcommand)]
-        command: GenotypeCommand,
+        /// Pangenome: a SYNG index (prefix or .1khash/.1gbwt/.spos/.pstep/.names/.meta path), or a GFA whose paths are the haplotypes of one region
+        #[clap(
+            short = 'a',
+            long,
+            aliases = ["graph", "gfa"],
+            value_parser
+        )]
+        index: Option<String>,
+
+        /// Render bundle directory produced by `impg render`, instead of --index
+        #[clap(long = "render-bundle", value_parser)]
+        render_bundle: Option<String>,
+
+        /// Read counts of the sample on the graph nodes: `impg map -o pack` (SYNG index) or `impg project -o pack-tsv` (GFA)
+        #[clap(short = 'p', long, value_parser)]
+        pack: Option<String>,
+
+        /// Projection bundle of the sample, which holds the pack and the GAF: `impg map -o proj` (SYNG index) or `impg project` (GFA)
+        #[clap(long, value_parser)]
+        proj: Option<String>,
+
+        /// GAF of the sample reads: adds adjacent node pairs (edges) to the cosine features
+        #[clap(long, value_parser)]
+        gaf: Option<String>,
+
+        /// Region to genotype, in the format `seq_name:start-end`; with a GFA, the path that names the region, `PATH[:start-end]` (optional, and only a label: every candidate is scored on its whole path)
+        #[clap(
+            short = 'r',
+            long,
+            alias = "target-path",
+            value_parser,
+            conflicts_with_all = ["target_bed", "partitions"]
+        )]
+        target_range: Option<String>,
+
+        /// Scoring method
+        #[clap(long, value_parser = ["cos"], default_value = "cos")]
+        score: String,
+
+        /// Node weight in the cosine: sqrt-idf favours nodes that few haplotypes carry
+        #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
+        node_weight: genotype::GraphNodeWeight,
+
+        /// Score nodes only, without the edges of the GAF
+        #[clap(long, action)]
+        no_edge_features: bool,
+
+        /// Ploidy for genotype combinations
+        #[clap(long, value_parser, default_value_t = 2)]
+        ploidy: usize,
+
+        /// Number of genotype combinations to emit per region
+        #[clap(long, value_parser, default_value_t = 1)]
+        top_n: usize,
+
+        /// Keep only the best N single-haplotype candidates before combination search (0 = keep all)
+        #[clap(long, value_parser, default_value_t = 0)]
+        candidate_top_k: usize,
+
+        /// Maximum haplotype combinations to score per region
+        #[clap(long, value_parser, default_value_t = 1_000_000)]
+        max_combinations: u64,
+
+        /// Evidence report of one region, with the candidate vectors and the parts of each score
+        #[clap(long = "emit-report", alias = "debug-report", value_parser)]
+        emit_report: Option<String>,
+
+        /// Output file path (default: stdout; .zst/.zstd enables zstd compression)
+        #[clap(short = 'O', long, value_parser)]
+        output: Option<String>,
+
+        #[clap(flatten)]
+        sequence: SequenceOpts,
+
+        #[clap(flatten)]
+        syng: GenotypeSyngOpts,
+
+        #[clap(flatten)]
+        gfa: GenotypeGfaOpts,
+
+        #[clap(flatten)]
+        engine_cli: EngineCliOpts,
+
+        #[clap(flatten)]
+        common: CommonOpts,
     },
 
-    /// (experimental) Project graph alignments into typed GFA genotype evidence
-    #[command(alias = "projection")]
     /// Recruit reads of each region as COSIGT: aligned to it, or unmapped with a k-mer of its sequences absent from the reference
     Recruit {
         /// Read alignments (BAM or CRAM, indexed)
@@ -5502,6 +5639,9 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(flatten)]
         common: CommonOpts,
     },
+
+    /// Project graph alignments into typed GFA genotype evidence
+    #[command(alias = "projection")]
     Project {
         /// GFA graph whose S-line segment names appear in the GAF path walks
         #[clap(long = "gfa", alias = "graph", value_parser)]
@@ -5552,203 +5692,6 @@ start and rank, and does not depend on the number of threads.")]
     GenomeInfer {
         #[command(subcommand)]
         command: impg::commands::genome_infer::Command,
-    },
-
-    /// (experimental) Infer allele calls across ranges or partitions from graph-derived evidence
-    /// (the graph-evidence path; the syncmer-panel pipeline is `impg infer`)
-    #[command(name = "genotype-infer")]
-    Infer {
-        /// Syng index prefix or .1khash/.1gbwt/.spos/.pstep/.names/.meta path
-        #[clap(
-            short = 'a',
-            long,
-            value_parser,
-            required_unless_present = "render_bundle"
-        )]
-        index: Option<String>,
-
-        /// Render bundle directory produced by `impg render --engine syng-native`
-        #[clap(long = "render-bundle", value_parser, conflicts_with = "index")]
-        render_bundle: Option<String>,
-
-        /// Sample support vector produced by `impg map -o pack`
-        #[clap(short = 'p', long, value_parser)]
-        pack: Option<String>,
-
-        /// Sample projection bundle produced by `impg map -o proj`
-        #[clap(long, value_parser, conflicts_with = "pack")]
-        proj: Option<String>,
-
-        /// Per-read GAF syncmer walks produced by `impg map -o gaf`
-        #[clap(long, value_parser)]
-        gaf: Option<String>,
-
-        /// Type exactly one target range, in the format `seq_name:start-end`
-        #[clap(short = 'r', long, value_parser, conflicts_with_all = ["target_bed", "partitions"])]
-        target_range: Option<String>,
-
-        /// BED-like target ranges to type independently
-        #[clap(long, alias = "regions", value_parser, conflicts_with_all = ["target_range", "partitions"])]
-        target_bed: Option<String>,
-
-        /// BED-like partitions from `impg partition`; each partition is typed on all rows of its first row's haplotype (PanSN sample#haplotype), rows within -d merged per sequence
-        #[clap(long, value_parser, conflicts_with_all = ["target_range", "target_bed"])]
-        partitions: Option<String>,
-
-        /// Window size for internal partition discovery when no target input is provided
-        #[clap(short = 'w', long, value_parser, default_value_t = 1_000_000)]
-        window_size: usize,
-
-        /// Required for internal partition discovery. Merge query-gathered ranges separated by at most this many bp
-        /// (accepts k/m/g suffixes, e.g. 50k or 1m)
-        #[clap(short = 'd', long, value_parser = parse_merge_distance)]
-        merge_distance: Option<i32>,
-
-        /// Path to sequence names used to seed internal partition discovery
-        #[clap(long, value_parser)]
-        starting_sequences_file: Option<String>,
-
-        /// Selection mode for internal partition discovery
-        #[clap(long, value_parser, default_value = "longest")]
-        selection_mode: String,
-
-        /// Minimum region size for missing regions during internal partition discovery
-        #[clap(long, value_parser, default_value_t = 3000)]
-        min_missing_size: i32,
-
-        /// Minimum distance from sequence start/end during internal partition discovery
-        #[clap(long, value_parser, default_value_t = 3000)]
-        min_boundary_distance: i32,
-
-        /// Boundary padding in bp for syng queries during internal partition discovery
-        #[clap(long, value_parser, default_value_t = 120)]
-        partition_syng_padding: u64,
-
-        /// Minimum anchor count for syng chains during internal partition discovery
-        #[clap(long, value_parser, default_value_t = 0)]
-        partition_syng_min_chain_anchors: usize,
-
-        /// Minimum query-span fraction for syng chains during internal partition discovery
-        #[clap(long, value_parser, default_value_t = 0.0)]
-        partition_syng_min_chain_fraction: f64,
-
-        /// Disable post-partition singleton sliver rehoming during internal partition discovery
-        #[clap(long, action)]
-        no_rehome_singletons: bool,
-
-        /// Scoring method
-        #[clap(long, value_parser, default_value = "cos")]
-        score: String,
-
-        /// Candidate extraction mode
-        #[clap(long, value_enum, default_value_t = genotype::CandidateMode::Spanning)]
-        candidate_mode: genotype::CandidateMode,
-
-        /// Ploidy for genotype combinations
-        #[clap(long, value_parser, default_value_t = 2)]
-        ploidy: usize,
-
-        /// Number of genotype combinations to emit per target
-        #[clap(long, value_parser, default_value_t = 1)]
-        top_n: usize,
-
-        /// Keep only the best N single-haplotype candidates before combination search (0 = keep all)
-        #[clap(long, value_parser, default_value_t = 200)]
-        candidate_top_k: usize,
-
-        /// Maximum haplotype combinations to score per target
-        #[clap(long, value_parser, default_value_t = 1_000_000)]
-        max_combinations: u64,
-
-        /// Target-side padding in bp for syng candidate discovery during local typing
-        #[clap(long, value_parser, default_value_t = 0)]
-        syng_padding: u64,
-
-        /// Source-side extension in bp for syng candidate discovery during local typing
-        #[clap(long, value_parser, default_value_t = 0)]
-        syng_extension: u64,
-
-        /// Minimum shared syncmer anchors required for a candidate
-        #[clap(long, value_parser, default_value_t = 2)]
-        min_anchors: usize,
-
-        /// For spanning mode, minimum fraction of the requested reference range covered by shared anchors
-        #[clap(long, value_parser, default_value_t = 0.3)]
-        min_span_fraction: f64,
-
-        /// Minimum shared syncmer anchors of a candidate as a fraction of the best-anchored candidate of the region (0 = no minimum)
-        #[clap(long, value_parser, default_value_t = 0.02)]
-        min_anchor_ratio: f64,
-
-        /// Keep in the cosine the candidate nodes that the panel also carries outside the candidates (default: left out, as their reads come from every copy in the genome)
-        #[clap(long, action)]
-        keep_shared_nodes: bool,
-
-        /// Syncmer node weight in the cosine: sqrt-idf favours syncmers that few candidates carry
-        #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
-        node_weight: genotype::GraphNodeWeight,
-
-        /// Score syncmer nodes only, without adjacent syncmer pairs (edges) of the --gaf read walks
-        #[clap(long, action)]
-        no_edge_features: bool,
-
-        /// Output file path (default: stdout; .zst/.zstd enables zstd compression)
-        #[clap(short = 'O', long, value_parser)]
-        output: Option<String>,
-
-        /// Stitch local calls into phased mosaic paths
-        #[clap(long, value_enum, default_value_t = infer::StitchMode::None)]
-        stitch: infer::StitchMode,
-
-        /// Split each target into fixed-size phase blocks before stitching (0 disables)
-        #[clap(long, value_parser, default_value_t = 0)]
-        phase_block_size: usize,
-
-        /// Number of partial mosaics retained during beam stitching
-        #[clap(long, value_parser, default_value_t = 200)]
-        stitch_beam: usize,
-
-        /// Cost of switching panel haplotypes in the stitched mosaic
-        #[clap(long, value_parser, default_value_t = 20.0)]
-        switch_penalty: f64,
-
-        /// Maximum same-path adjacency gap before marking a stitch uncertain
-        #[clap(long, value_parser, default_value_t = 1000)]
-        stitch_gap: u64,
-
-        /// Weight for read-walk evidence when scoring stitched phase transitions
-        #[clap(long, value_parser, default_value_t = 1.0)]
-        read_link_weight: f64,
-
-        /// Minimum read syncmer anchors a candidate must share before it contributes read-link evidence
-        #[clap(long, value_parser, default_value_t = 2)]
-        min_read_link_anchors: usize,
-
-        /// After a mismatch between a read walk and a candidate walk, the skipped syncmer nodes on each walk must start within this many bp (what one sequencing error removes) before the two line up again; a read that diverges further inside the overlap comes from another copy and is no evidence for that candidate [default: one syncmer length of the index, 63 bp for k=8, w=55]
-        #[clap(long, value_parser)]
-        read_resync_bp: Option<u64>,
-
-        /// Reject uncertain FASTA/GFA sequence joins instead of labeling or padding them
-        #[clap(long, action)]
-        strict_stitch: bool,
-
-        /// Write stitched mosaic segments as TSV
-        #[clap(long, value_parser)]
-        emit_mosaic: Option<String>,
-
-        /// Write inferred haplotype sequences as FASTA; requires --sequence-files or --sequence-list
-        #[clap(long, value_parser)]
-        emit_fasta: Option<String>,
-
-        /// Write inferred haplotype paths as GFA; requires --sequence-files or --sequence-list
-        #[clap(long, value_parser)]
-        emit_gfa: Option<String>,
-
-        #[clap(flatten)]
-        sequence: SequenceOpts,
-
-        #[clap(flatten)]
-        common: CommonOpts,
     },
 
     /// Print alignment statistics
@@ -6467,7 +6410,7 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(flatten)]
         common: CommonOpts,
     },
-    /// (experimental) Map sequences to a syng index using exact shared syncmers
+    /// Map sequences to a syng index using exact shared syncmers
     Map {
         /// Syng index prefix or .1khash/.1gbwt/.spos/.pstep/.names/.meta path
         #[clap(short = 'a', long, value_parser)]
@@ -6745,10 +6688,8 @@ impl Args {
             Args::Partition { engine_cli, .. }
             | Args::Query { engine_cli, .. }
             | Args::Similarity { engine_cli, .. }
-            | Args::Graph { engine_cli, .. } => Some(&mut engine_cli.aln),
-            Args::Genotype {
-                command: GenotypeCommand::Cos { engine_cli, .. },
-            } => Some(&mut engine_cli.aln),
+            | Args::Graph { engine_cli, .. }
+            | Args::Genotype { engine_cli, .. } => Some(&mut engine_cli.aln),
             Args::Align { aln, .. } => Some(aln),
             _ => None,
         }
@@ -6821,6 +6762,18 @@ fn reject_unused_sweepga_args(cmd: &mut clap::Command, matches: &clap::ArgMatche
             reject_unused_sweepga_args(sub_cmd, sub);
         }
     }
+}
+
+/// Flags of the option group `T` given on the command line.
+fn given_flags<T: CommandFactory>(matches: &clap::ArgMatches) -> Vec<String> {
+    T::command()
+        .get_arguments()
+        .map(|a| (a.get_id().as_str(), a.get_long()))
+        .filter(|(id, _)| {
+            matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+        })
+        .map(|(id, long)| format!("--{}", long.unwrap_or(id)))
+        .collect()
 }
 
 /// Alignment options that every command ignores on a SYNG index.
@@ -8808,282 +8761,293 @@ fn run() -> io::Result<()> {
                 )?;
             }
         }
-        Args::Genotype { command } => match command {
-            GenotypeCommand::Cos {
-                index,
-                graph,
-                render_bundle,
-                pack,
-                proj,
-                target_range,
-                target_path,
-                pack_feature_space,
-                pack_graph_id,
-                graph_feature_id_mode,
-                graph_contribution_model,
-                node_mask,
-                node_weight,
-                gaf,
-                no_edge_features,
-                candidate_mode,
+        Args::Genotype {
+            index,
+            render_bundle,
+            pack,
+            proj,
+            gaf,
+            target_range,
+            score: _,
+            node_weight,
+            no_edge_features,
+            ploidy,
+            top_n,
+            candidate_top_k,
+            max_combinations,
+            emit_report,
+            output,
+            sequence,
+            syng,
+            gfa,
+            engine_cli,
+            common,
+        } => {
+            initialize_threads_and_log(&common);
+            let bundle = render_bundle
+                .as_deref()
+                .map(impg::render_bundle::load_bundle)
+                .transpose()?;
+            let syng_prefix = match (&bundle, index.as_deref()) {
+                (Some(b), _) if b.manifest.feature_space != "syng-syncmer-node" => None,
+                (Some(b), _) => Some(b.syng_prefix_path()?.to_string_lossy().to_string()),
+                (None, Some(index)) => {
+                    let prefix = detect_syng_prefix(index);
+                    if prefix.is_none() && !Path::new(index).exists() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("'{index}' is neither a SYNG index (no '{index}.1khash') nor a GFA file"),
+                        ));
+                    }
+                    prefix
+                }
+                (None, None) => unreachable!("clap requires --index or --render-bundle"),
+            };
+
+            // --gfa-engine with a SYNG index: build the GFA of the region now
+            let given = matches.subcommand().expect("parsed subcommand").1;
+            let engine = given_flags::<EngineCliOpts>(given);
+            let build_gfa = syng_prefix.is_some()
+                && bundle.is_none()
+                && engine.iter().any(|flag| flag == "--gfa-engine");
+            let (input, unused) = match &syng_prefix {
+                Some(_) if build_gfa => (
+                    "a GFA built from a SYNG index",
+                    given_flags::<GenotypeSyngOpts>(given)
+                        .into_iter()
+                        .filter(|flag| !flag.starts_with("--syng-"))
+                        .collect(),
+                ),
+                Some(_) => {
+                    let mut unused = [given_flags::<GenotypeGfaOpts>(given), engine].concat();
+                    if syng.emit_fasta.is_none() && syng.emit_gfa.is_none() {
+                        unused.extend(given_flags::<SequenceOpts>(given));
+                    }
+                    ("a SYNG index", unused)
+                }
+                None => (
+                    "a GFA",
+                    [
+                        given_flags::<GenotypeSyngOpts>(given),
+                        given_flags::<SequenceOpts>(given),
+                        engine,
+                    ]
+                    .concat(),
+                ),
+            };
+            if !unused.is_empty() {
+                cmd.find_subcommand_mut("genotype")
+                    .expect("parsed subcommand")
+                    .error(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("not used when the input is {input}: {}", unused.join(", ")),
+                    )
+                    .exit();
+            }
+
+            // The pack and the GAF, given or from the projection bundle
+            let (pack_path, gaf) = match proj {
+                None => (pack.expect("clap requires --pack or --proj"), gaf),
+                Some(path) if syng_prefix.is_none() || build_gfa => {
+                    let projection = impg::projection::converter::load_gfa_projection_bundle(&path)?;
+                    let model = gfa.graph_contribution_model.as_str();
+                    if projection.contribution_model != model {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "projection contribution_model '{}' does not match requested --graph-contribution-model '{model}'",
+                                projection.contribution_model
+                            ),
+                        ));
+                    }
+                    (
+                        projection.pack_path.to_string_lossy().to_string(),
+                        gaf.or(Some(projection.gaf_path.to_string_lossy().to_string())),
+                    )
+                }
+                Some(path) => {
+                    let projection = impg::projection::load(&path)?;
+                    if syng_prefix.as_ref() != Some(&projection.syng_prefix) {
+                        warn!(
+                            "Projection was built against syng prefix '{}', current index is '{}'",
+                            projection.syng_prefix,
+                            syng_prefix.as_deref().expect("a SYNG index was given")
+                        );
+                    }
+                    (
+                        projection.pack_path.to_string_lossy().to_string(),
+                        gaf.or(projection.gaf_path.map(|p| p.to_string_lossy().to_string())),
+                    )
+                }
+            };
+
+            let (Some(syng_prefix), false) = (syng_prefix, build_gfa) else {
+                let built;
+                let graph_source = if let Some(path) = render_bundle.as_deref() {
+                    genotype::GraphSource::RenderBundle { path }
+                } else if build_gfa {
+                    let target = target_range.as_deref().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--gfa-engine requires -r/--target-range",
+                        )
+                    })?;
+                    built = build_genotype_query_gfa(
+                        index.as_deref().expect("a SYNG index was given"),
+                        target,
+                        &sequence,
+                        &engine_cli,
+                        common.threads.get(),
+                        syng.syng_padding,
+                        syng.syng_extension,
+                    )?;
+                    genotype::GraphSource::Query {
+                        gfa: &built.0,
+                        description: "syng",
+                        build_command: Some(&built.1),
+                        default_target_path: Some(target),
+                    }
+                } else {
+                    genotype::GraphSource::Gfa {
+                        path: index.as_deref().expect("a GFA was given"),
+                    }
+                };
+                let config = genotype::GraphCosigtConfig {
+                    graph_source,
+                    pack_path: &pack_path,
+                    target_path: target_range.as_deref(),
+                    pack_feature_space: gfa.pack_feature_space.as_deref(),
+                    pack_graph_id: gfa.pack_graph_id.as_deref(),
+                    feature_id_mode: gfa.graph_feature_id_mode,
+                    contribution_model: gfa.graph_contribution_model,
+                    node_mask: gfa.node_mask,
+                    node_weight,
+                    edge_gaf: gaf.as_deref().filter(|_| !no_edge_features),
+                    emit_report_path: emit_report.as_deref(),
+                    ploidy,
+                    top_n,
+                    candidate_top_k,
+                    max_combinations,
+                };
+                return write_with_silenced_stdout(output.as_deref(), |mut out| {
+                    genotype::run_graph_cosigt(&mut out, &config)
+                });
+            };
+
+            let invalid = |message: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            if syng.window_size == 0 {
+                return invalid("--window-size must be greater than 0");
+            }
+            if syng.stitch_beam == 0 {
+                return invalid("--stitch-beam must be greater than 0");
+            }
+            if syng.phase_block_size > i32::MAX as usize {
+                return invalid("--phase-block-size must fit in signed 32-bit coordinates");
+            }
+            if syng.switch_penalty < 0.0 {
+                return invalid("--switch-penalty must be >= 0");
+            }
+            if syng.read_link_weight < 0.0 {
+                return invalid("--read-link-weight must be >= 0");
+            }
+            if syng.min_read_link_anchors == 0 {
+                return invalid("--min-read-link-anchors must be greater than 0");
+            }
+            let targets = if let Some(bundle) = &bundle {
+                if syng.target_bed.is_some() || syng.partitions.is_some() {
+                    return invalid("--render-bundle holds one region: give it with -r, or omit -r to use the region of the bundle");
+                }
+                if syng.emit_fasta.is_some() || syng.emit_gfa.is_some() {
+                    return invalid("--render-bundle does not yet support --emit-fasta/--emit-gfa");
+                }
+                let local_range = bundle.rendered_target_range(target_range.as_deref())?;
+                vec![infer::parse_target_range(&local_range)?]
+            } else if let Some(range) = target_range {
+                vec![infer::parse_target_range(&range)?]
+            } else if let Some(path) = &syng.target_bed {
+                infer::parse_target_bed(path)?
+            } else if let Some(path) = &syng.partitions {
+                infer::parse_partitions(path, syng.merge_distance.unwrap_or(0).max(0) as u64)?
+            } else {
+                Vec::new()
+            };
+            if let (true, Some(path)) = (targets.is_empty(), syng.target_bed.as_ref().or(syng.partitions.as_ref())) {
+                return invalid(&format!("'{path}' holds no region"));
+            }
+            let discovery = if targets.is_empty() {
+                if emit_report.is_some() {
+                    return invalid("--emit-report needs one region: give it with -r");
+                }
+                let Some(merge_distance) = syng.merge_distance else {
+                    return invalid("no region: give --target-range, --target-bed or --partitions, or -d/--merge-distance to find the regions by partitioning the panel");
+                };
+                if merge_distance < 0 {
+                    return invalid("--merge-distance must be >= 0");
+                }
+                validate_selection_mode(&syng.selection_mode)?;
+                Some(infer::PartitionDiscoveryConfig {
+                    window_size: syng.window_size,
+                    merge_distance,
+                    starting_sequences_file: syng.starting_sequences_file.as_deref(),
+                    selection_mode: &syng.selection_mode,
+                    min_missing_size: syng.min_missing_size,
+                    min_boundary_distance: syng.min_boundary_distance,
+                    syng_padding: syng.partition_syng_padding,
+                    syng_min_chain_anchors: syng.partition_syng_min_chain_anchors,
+                    syng_min_chain_fraction: syng.partition_syng_min_chain_fraction,
+                    rehome_singletons: !syng.no_rehome_singletons,
+                })
+            } else {
+                None
+            };
+            let sequence_index = if syng.emit_fasta.is_some() || syng.emit_gfa.is_some() {
+                Some(sequence.build_sequence_index()?.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--emit-fasta/--emit-gfa require --sequence-files or --sequence-list",
+                    )
+                })?)
+            } else {
+                None
+            };
+            let config = infer::InferConfig {
+                syng_prefix: &syng_prefix,
+                pack_path: &pack_path,
+                targets,
+                discovery,
+                candidate_mode: syng.candidate_mode,
                 ploidy,
                 top_n,
                 candidate_top_k,
                 max_combinations,
-                syng_padding,
-                syng_extension,
-                min_anchors,
-                min_span_fraction,
-                min_anchor_ratio,
-                keep_shared_nodes,
-                emit_report,
-                sequence,
-                engine_cli,
-                output,
-                common,
-            } => {
-                initialize_threads_and_log(&common);
-                let loaded_render_bundle = render_bundle
-                    .as_deref()
-                    .map(impg::render_bundle::load_bundle)
-                    .transpose()?;
-                let sequence_files_supplied = !sequence.resolve_sequence_files()?.is_empty();
-                let render_feature_space = loaded_render_bundle
-                    .as_ref()
-                    .map(|bundle| bundle.manifest.feature_space.as_str());
-                let render_is_graph = render_feature_space
-                    .is_some_and(|space| matches!(space, "gfa-segment" | "variation-graph-node"));
-                let dynamic_query_graph =
-                    graph.is_none() && render_bundle.is_none() && sequence_files_supplied;
-                let use_graph_backend = graph.is_some() || render_is_graph || dynamic_query_graph;
-
-                enum CosBackend<'a> {
-                    Syng(genotype::SyngCosigtConfig<'a>),
-                    Graph(genotype::GraphCosigtConfig<'a>),
-                }
-
-                let query_gfa_storage: String;
-                let query_build_command_storage: String;
-                let syng_prefix_storage: String;
-                let syng_target_range_storage: String;
-
-                let pack_path: String;
-                let backend = if use_graph_backend {
-                    let graph_projection = if let Some(path) = proj.as_deref() {
-                        Some(impg::projection::converter::load_gfa_projection_bundle(
-                            path,
-                        )?)
-                    } else {
-                        None
-                    };
-                    if let Some(projection) = &graph_projection {
-                        if !matches!(
-                            projection.feature_space.as_str(),
-                            "gfa-segment" | "variation-graph-node"
-                        ) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!(
-                                    "projection feature_space '{}' is not a graph genotype feature space",
-                                    projection.feature_space
-                                ),
-                            ));
-                        }
-                        if projection.contribution_model != graph_contribution_model.as_str() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!(
-                                    "projection contribution_model '{}' does not match requested --graph-contribution-model '{}'",
-                                    projection.contribution_model,
-                                    graph_contribution_model.as_str()
-                                ),
-                            ));
-                        }
-                    }
-                    pack_path = if let Some(pack) = pack {
-                        pack
-                    } else if let Some(projection) = &graph_projection {
-                        projection.pack_path.to_string_lossy().to_string()
-                    } else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "GFA graph genotype requires --pack or --proj",
-                        ));
-                    };
-
-                    let graph_source = if let Some(graph_path) = graph.as_deref() {
-                        genotype::GraphSource::Gfa { path: graph_path }
-                    } else if let Some(render_path) = render_bundle.as_deref() {
-                        genotype::GraphSource::RenderBundle { path: render_path }
-                    } else {
-                        let index_path = index.as_deref().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "dynamic graph genotype requires --index",
-                            )
-                        })?;
-                        let target = target_range.as_deref().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "dynamic graph genotype requires --target-range",
-                            )
-                        })?;
-                        let (gfa, build_command) = build_genotype_query_gfa(
-                            index_path,
-                            target,
-                            &sequence,
-                            &engine_cli,
-                            common.threads.get(),
-                            syng_padding,
-                            syng_extension,
-                        )?;
-                        query_gfa_storage = gfa;
-                        query_build_command_storage = build_command;
-                        genotype::GraphSource::Query {
-                            gfa: query_gfa_storage.as_str(),
-                            description: "syng",
-                            build_command: Some(query_build_command_storage.as_str()),
-                            default_target_path: Some(target),
-                        }
-                    };
-                    let effective_target_path = target_path.as_deref().or(target_range.as_deref());
-                    CosBackend::Graph(genotype::GraphCosigtConfig {
-                        graph_source,
-                        pack_path: &pack_path,
-                        target_path: effective_target_path,
-                        pack_feature_space: pack_feature_space.as_deref(),
-                        pack_graph_id: pack_graph_id.as_deref(),
-                        feature_id_mode: graph_feature_id_mode,
-                        contribution_model: graph_contribution_model,
-                        node_mask,
-                        node_weight,
-                        edge_gaf: if no_edge_features { None } else { gaf.as_deref() },
-                        emit_report_path: emit_report.as_deref(),
-                        ploidy,
-                        top_n,
-                        candidate_top_k: candidate_top_k.unwrap_or(0),
-                        max_combinations,
-                    })
-                } else {
-                    if gaf.is_some() {
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--gaf needs the graph backend (--graph)"));
-                    }
-                    let (syng_prefix, resolved_target_range) = if let Some(bundle) =
-                        &loaded_render_bundle
-                    {
-                        if bundle.manifest.feature_space != "syng-syncmer-node" {
-                            return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    format!(
-                                        "impg genotype cos can consume syng-native render bundles and gfa-segment render bundles; bundle feature_space is '{}'",
-                                        bundle.manifest.feature_space
-                                    ),
-                                ));
-                        }
-                        (
-                            bundle.syng_prefix_path()?.to_string_lossy().to_string(),
-                            bundle.rendered_target_range(target_range.as_deref())?,
-                        )
-                    } else {
-                        let index = index.ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "impg genotype cos requires --index, --graph, --render-bundle, or --sequence-files for dynamic graph construction",
-                                )
-                            })?;
-                        let target_range = target_range.ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "impg genotype cos requires --target-range, --target-path, or --render-bundle",
-                                )
-                            })?;
-                        (detect_syng_prefix(&index).unwrap_or(index), target_range)
-                    };
-                    syng_prefix_storage = syng_prefix;
-                    syng_target_range_storage = resolved_target_range;
-                    let syng_prefix = syng_prefix_storage.as_str();
-                    let resolved_target_range = syng_target_range_storage.as_str();
-                    let projection = if let Some(path) = proj.as_deref() {
-                        Some(impg::projection::load(path)?)
-                    } else {
-                        None
-                    };
-                    if let Some(projection) = &projection {
-                        if projection.syng_prefix != syng_prefix {
-                            warn!(
-                                "Projection was built against syng prefix '{}', current index is '{}'",
-                                projection.syng_prefix, syng_prefix
-                            );
-                        }
-                    }
-                    pack_path = if let Some(pack) = pack.as_deref() {
-                        pack.to_string()
-                    } else if let Some(projection) = &projection {
-                        projection.pack_path.to_string_lossy().to_string()
-                    } else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "impg genotype cos requires --pack or --proj",
-                        ));
-                    };
-                    CosBackend::Syng(genotype::SyngCosigtConfig {
-                        syng_prefix,
-                        pack_path: &pack_path,
-                        target_range: resolved_target_range,
-                        emit_report_path: emit_report.as_deref(),
-                        candidate_mode,
-                        ploidy,
-                        top_n,
-                        candidate_top_k: candidate_top_k.unwrap_or(200),
-                        max_combinations,
-                        syng_padding,
-                        syng_extension,
-                        min_anchors,
-                        min_span_fraction,
-                        min_anchor_ratio,
-                        keep_shared_nodes,
-                        node_weight,
-                    })
-                };
-
-                #[cfg(unix)]
-                let saved_stdout = silence_stdout_for_process()?;
-                #[cfg(not(unix))]
-                silence_stdout_for_process()?;
-
-                if let Some(path) = output {
-                    let mut out = create_map_output_writer(&path)?;
-                    match &backend {
-                        CosBackend::Syng(config) => genotype::run_syng_cosigt(&mut out, config)?,
-                        CosBackend::Graph(config) => genotype::run_graph_cosigt(&mut out, config)?,
-                    }
-                    out.flush()?;
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::close(saved_stdout);
-                    }
-                } else {
-                    let mut out = Vec::new();
-                    match &backend {
-                        CosBackend::Syng(config) => genotype::run_syng_cosigt(&mut out, config)?,
-                        CosBackend::Graph(config) => genotype::run_graph_cosigt(&mut out, config)?,
-                    }
-                    #[cfg(unix)]
-                    {
-                        write_all_to_fd(saved_stdout, &out)?;
-                        unsafe {
-                            libc::close(saved_stdout);
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let mut stdout = io::stdout();
-                        stdout.write_all(&out)?;
-                        stdout.flush()?;
-                    }
-                }
-            }
-        },
+                syng_padding: syng.syng_padding,
+                syng_extension: syng.syng_extension,
+                min_anchors: syng.min_anchors,
+                min_span_fraction: syng.min_span_fraction,
+                min_anchor_ratio: syng.min_anchor_ratio,
+                keep_shared_nodes: syng.keep_shared_nodes,
+                node_weight,
+                gaf_path: gaf.as_deref(),
+                edge_features: !no_edge_features,
+                stitch: syng.stitch,
+                phase_block_size: syng.phase_block_size,
+                stitch_beam: syng.stitch_beam,
+                switch_penalty: syng.switch_penalty,
+                stitch_gap: syng.stitch_gap,
+                read_link_weight: syng.read_link_weight,
+                min_read_link_anchors: syng.min_read_link_anchors,
+                read_resync_bp: syng.read_resync_bp,
+                strict_stitch: syng.strict_stitch,
+                emit_report: emit_report.as_deref(),
+                emit_mosaic: syng.emit_mosaic.as_deref(),
+                emit_fasta: syng.emit_fasta.as_deref(),
+                emit_gfa: syng.emit_gfa.as_deref(),
+                sequence_index: sequence_index.as_ref(),
+            };
+            write_with_silenced_stdout(output.as_deref(), |mut out| {
+                infer::run_syng_pack_infer(&mut out, &config)
+            })?;
+        }
         Args::Recruit {
             alignment,
             reference,
@@ -9154,285 +9118,6 @@ fn run() -> io::Result<()> {
                 summary.feature_id_mode,
                 summary.contribution_model
             );
-        }
-        Args::Infer {
-            index,
-            render_bundle,
-            pack,
-            proj,
-            gaf,
-            target_range,
-            target_bed,
-            partitions,
-            window_size,
-            merge_distance,
-            starting_sequences_file,
-            selection_mode,
-            min_missing_size,
-            min_boundary_distance,
-            partition_syng_padding,
-            partition_syng_min_chain_anchors,
-            partition_syng_min_chain_fraction,
-            no_rehome_singletons,
-            score,
-            candidate_mode,
-            ploidy,
-            top_n,
-            candidate_top_k,
-            max_combinations,
-            syng_padding,
-            syng_extension,
-            min_anchors,
-            min_span_fraction,
-            min_anchor_ratio,
-            keep_shared_nodes,
-            node_weight,
-            no_edge_features,
-            output,
-            stitch,
-            phase_block_size,
-            stitch_beam,
-            switch_penalty,
-            stitch_gap,
-            read_link_weight,
-            min_read_link_anchors,
-            read_resync_bp,
-            strict_stitch,
-            emit_mosaic,
-            emit_fasta,
-            emit_gfa,
-            sequence,
-            common,
-        } => {
-            initialize_threads_and_log(&common);
-            let loaded_render_bundle = render_bundle
-                .as_deref()
-                .map(impg::render_bundle::load_bundle)
-                .transpose()?;
-            if score != "cos" {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "unsupported infer --score '{}'; currently only 'cos' is supported",
-                        score
-                    ),
-                ));
-            }
-            if window_size == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--window-size must be greater than 0",
-                ));
-            }
-
-            let targets = if let Some(bundle) = &loaded_render_bundle {
-                if bundle.manifest.feature_space != "syng-syncmer-node" {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "impg infer can consume syng-native render bundles; bundle feature_space is '{}'",
-                            bundle.manifest.feature_space
-                        ),
-                    ));
-                }
-                if target_bed.is_some() || partitions.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "impg infer --render-bundle currently supports one source target range; omit -r to use the bundle target or provide -r",
-                    ));
-                }
-                if emit_fasta.is_some() || emit_gfa.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "impg infer --render-bundle does not yet support --emit-fasta/--emit-gfa",
-                    ));
-                }
-                let local_range = bundle.rendered_target_range(target_range.as_deref())?;
-                vec![infer::parse_target_range(&local_range)?]
-            } else if let Some(range) = target_range {
-                vec![infer::parse_target_range(&range)?]
-            } else if let Some(path) = target_bed {
-                infer::parse_target_bed(&path)?
-            } else if let Some(path) = partitions {
-                infer::parse_partitions(&path, merge_distance.unwrap_or(0).max(0) as u64)?
-            } else {
-                Vec::new()
-            };
-
-            let discovery = if targets.is_empty() {
-                let merge_distance = merge_distance.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "impg infer discovery mode requires -d/--merge-distance; provide --target-range, --target-bed, or --partitions to type explicit ranges",
-                    )
-                })?;
-                if merge_distance < 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--merge-distance must be >= 0",
-                    ));
-                }
-                validate_selection_mode(&selection_mode)?;
-                Some(infer::PartitionDiscoveryConfig {
-                    window_size,
-                    merge_distance,
-                    starting_sequences_file: starting_sequences_file.as_deref(),
-                    selection_mode: &selection_mode,
-                    min_missing_size,
-                    min_boundary_distance,
-                    syng_padding: partition_syng_padding,
-                    syng_min_chain_anchors: partition_syng_min_chain_anchors,
-                    syng_min_chain_fraction: partition_syng_min_chain_fraction,
-                    rehome_singletons: !no_rehome_singletons,
-                })
-            } else {
-                None
-            };
-
-            let syng_prefix = if let Some(bundle) = &loaded_render_bundle {
-                bundle.syng_prefix_path()?.to_string_lossy().to_string()
-            } else {
-                let index = index.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "impg infer requires --index or --render-bundle",
-                    )
-                })?;
-                detect_syng_prefix(&index).unwrap_or(index)
-            };
-            let projection = if let Some(path) = proj.as_deref() {
-                Some(impg::projection::load(path)?)
-            } else {
-                None
-            };
-            if let Some(projection) = &projection {
-                if projection.syng_prefix != syng_prefix {
-                    warn!(
-                        "Projection was built against syng prefix '{}', current index is '{}'",
-                        projection.syng_prefix, syng_prefix
-                    );
-                }
-            }
-            let pack_path = if let Some(pack) = pack.as_deref() {
-                pack.to_string()
-            } else if let Some(projection) = &projection {
-                projection.pack_path.to_string_lossy().to_string()
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "impg infer requires --pack or --proj",
-                ));
-            };
-            let gaf_path = gaf.or_else(|| {
-                projection
-                    .as_ref()
-                    .and_then(|projection| projection.gaf_path.as_ref())
-                    .map(|path| path.to_string_lossy().to_string())
-            });
-            if stitch_beam == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--stitch-beam must be greater than 0",
-                ));
-            }
-            if phase_block_size > i32::MAX as usize {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--phase-block-size must fit in signed 32-bit coordinates",
-                ));
-            }
-            if switch_penalty < 0.0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--switch-penalty must be >= 0",
-                ));
-            }
-            if read_link_weight < 0.0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--read-link-weight must be >= 0",
-                ));
-            }
-            if min_read_link_anchors == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--min-read-link-anchors must be greater than 0",
-                ));
-            }
-            let sequence_index = if emit_fasta.is_some() || emit_gfa.is_some() {
-                Some(sequence.build_sequence_index()?.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--emit-fasta/--emit-gfa require --sequence-files or --sequence-list",
-                    )
-                })?)
-            } else {
-                None
-            };
-            let config = infer::InferConfig {
-                syng_prefix: &syng_prefix,
-                pack_path: &pack_path,
-                targets,
-                discovery,
-                candidate_mode,
-                ploidy,
-                top_n,
-                candidate_top_k,
-                max_combinations,
-                syng_padding,
-                syng_extension,
-                min_anchors,
-                min_span_fraction,
-                min_anchor_ratio,
-                keep_shared_nodes,
-                node_weight,
-                gaf_path: gaf_path.as_deref(),
-                edge_features: !no_edge_features,
-                stitch,
-                phase_block_size,
-                stitch_beam,
-                switch_penalty,
-                stitch_gap,
-                read_link_weight,
-                min_read_link_anchors,
-                read_resync_bp,
-                strict_stitch,
-                emit_mosaic: emit_mosaic.as_deref(),
-                emit_fasta: emit_fasta.as_deref(),
-                emit_gfa: emit_gfa.as_deref(),
-                sequence_index: sequence_index.as_ref(),
-            };
-
-            #[cfg(unix)]
-            let saved_stdout = silence_stdout_for_process()?;
-            #[cfg(not(unix))]
-            silence_stdout_for_process()?;
-
-            if let Some(path) = output {
-                let mut out = create_map_output_writer(&path)?;
-                infer::run_syng_pack_infer(&mut out, &config)?;
-                out.flush()?;
-                #[cfg(unix)]
-                unsafe {
-                    libc::close(saved_stdout);
-                }
-            } else {
-                let mut out = Vec::new();
-                infer::run_syng_pack_infer(&mut out, &config)?;
-                #[cfg(unix)]
-                {
-                    write_all_to_fd(saved_stdout, &out)?;
-                    unsafe {
-                        libc::close(saved_stdout);
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let mut stdout = io::stdout();
-                    stdout.write_all(&out)?;
-                    stdout.flush()?;
-                }
-            }
         }
         Args::Untangle {
             alignment,
@@ -16837,16 +16522,13 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_cli_merge_distance_accepts_metric_suffix() {
-        // (The graph-evidence path is `genotype-infer` since `infer` became the
-        // syncmer-panel pipeline's umbrella; the flag surface is unchanged.)
+    fn test_genotype_cli_merge_distance_accepts_metric_suffix() {
         let args =
-            Args::try_parse_from(["impg", "genotype-infer", "-a", "idx", "-d", "1m"]).unwrap();
+            Args::try_parse_from(["impg", "genotype", "-a", "idx", "-p", "s.pack", "-d", "1m"])
+                .unwrap();
         match args {
-            Args::Infer { merge_distance, .. } => {
-                assert_eq!(merge_distance, Some(1_000_000));
-            }
-            _ => panic!("expected infer command"),
+            Args::Genotype { syng, .. } => assert_eq!(syng.merge_distance, Some(1_000_000)),
+            _ => panic!("expected genotype command"),
         }
     }
 

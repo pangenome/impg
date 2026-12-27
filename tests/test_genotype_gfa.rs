@@ -26,7 +26,7 @@ fn report_section_lines<'a>(report: &'a str, section: &str) -> Vec<&'a str> {
 }
 
 #[test]
-fn genotype_cos_prebuilt_gfa_pack_calls_expected_heterozygote() {
+fn genotype_prebuilt_gfa_pack_calls_expected_heterozygote() {
     let Some(bin) = impg_binary() else {
         eprintln!("SKIP: impg binary not built");
         return;
@@ -61,33 +61,41 @@ P\th2\t1+,3+,4+\t*
     )
     .unwrap();
 
-    let output = Command::new(bin)
-        .args([
-            "genotype",
-            "cos",
-            "--graph",
-            graph.to_str().unwrap(),
-            "--pack",
-            pack.to_str().unwrap(),
-            "--graph-feature-id-mode",
-            "segment-name",
-            "--ploidy",
-            "2",
-            "--top-n",
-            "1",
-            // COSIGT's mask needs a path over 100 bp
-            "--node-mask",
-            "none",
-        ])
-        .output()
-        .expect("failed to run impg genotype cos --graph");
+    let genotype = |extra: &[&str]| {
+        let output = Command::new(&bin)
+            .args([
+                "genotype",
+                "-a",
+                graph.to_str().unwrap(),
+                "--pack",
+                pack.to_str().unwrap(),
+                "--graph-feature-id-mode",
+                "segment-name",
+                "--ploidy",
+                "2",
+                "--top-n",
+                "1",
+                // COSIGT's mask needs a path over 100 bp
+                "--node-mask",
+                "none",
+            ])
+            .args(extra)
+            .output()
+            .expect("failed to run impg genotype -a GFA");
+        assert!(
+            output.status.success(),
+            "impg genotype -a GFA failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let stdout = genotype(&["--max-combinations", "2"]);
     assert!(
-        output.status.success(),
-        "impg genotype cos --graph failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        stdout.contains("\tNO_CALL:genotype combination search exceeded --max-combinations (2), "),
+        "{stdout}"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("#impg genotype cos"), "{stdout}");
+    let stdout = genotype(&[]);
+    assert!(stdout.starts_with("#impg genotype\n"), "{stdout}");
     assert!(stdout.contains("#feature_space\tgfa-segment"), "{stdout}");
     assert!(
         stdout.contains("#graph_feature_id_mode\tsegment-name"),
@@ -96,13 +104,13 @@ P\th2\t1+,3+,4+\t*
     assert!(
         stdout
             .lines()
-            .any(|line| line.starts_with("1\tcos\t2\t") && line.contains("\th1,h2\t")),
+            .any(|line| line.starts_with("1\t0\t.\t.\t.\tcos\t2\t") && line.contains("\th1,h2\t")),
         "{stdout}"
     );
 }
 
 #[test]
-fn genotype_cos_gfa_debug_report_exposes_lengths_repeats_and_scores() {
+fn genotype_gfa_debug_report_exposes_lengths_repeats_and_scores() {
     let Some(bin) = impg_binary() else {
         eprintln!("SKIP: impg binary not built");
         return;
@@ -141,8 +149,7 @@ P\tlong\t1+,3+,4+\t*
     let output = Command::new(bin)
         .args([
             "genotype",
-            "cos",
-            "--graph",
+            "-a",
             graph.to_str().unwrap(),
             "--pack",
             pack.to_str().unwrap(),
@@ -160,10 +167,10 @@ P\tlong\t1+,3+,4+\t*
             report.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg genotype cos --graph --debug-report");
+        .expect("failed to run impg genotype -a GFA --debug-report");
     assert!(
         output.status.success(),
-        "impg genotype cos --graph --debug-report failed: {}",
+        "impg genotype -a GFA --debug-report failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -171,12 +178,12 @@ P\tlong\t1+,3+,4+\t*
     assert!(
         stdout
             .lines()
-            .any(|line| line.starts_with("1\tcos\t1\t") && line.contains("\trepeat\t")),
+            .any(|line| line.starts_with("1\t0\t.\t.\t.\tcos\t1\t") && line.contains("\trepeat\t")),
         "{stdout}"
     );
 
     let report = std::fs::read_to_string(&report).unwrap();
-    assert!(report.contains("#impg genotype cos report"), "{report}");
+    assert!(report.contains("#impg genotype report"), "{report}");
     assert!(
         report.contains("contribution_model\traw"),
         "report should record the graph contribution model:\n{report}"
@@ -218,4 +225,29 @@ P\tlong\t1+,3+,4+\t*
         result_rows.iter().any(|line| line.contains("\trepeat\t")),
         "result scores should include the final assignment:\n{report}"
     );
+}
+
+#[test]
+fn genotype_rejects_the_options_of_the_other_input() {
+    let bin = impg_binary().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("region.gfa");
+    std::fs::write(&graph, "H\tVN:Z:1.0\nS\t1\tA\nP\th1\t1+\t*\n").unwrap();
+    let syng = dir.path().join("panel.1khash");
+    for (index, option, value, input) in [
+        (&graph, "--target-bed", "x.bed", "a GFA"),
+        (&graph, "--gfa-engine", "poa", "a GFA"),
+        (&syng, "--node-mask", "none", "a SYNG index"),
+    ] {
+        let output = Command::new(&bin)
+            .args(["genotype", "-a", index.to_str().unwrap(), "-p", "s.pack", option, value])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(&format!("not used when the input is {input}: {option}")),
+            "{stderr}"
+        );
+    }
 }

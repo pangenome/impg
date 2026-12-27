@@ -294,7 +294,6 @@ fn run_genotype(
 ) -> Vec<String> {
     let mut args = vec![
         "genotype",
-        "cos",
         "-a",
         prefix.to_str().unwrap(),
         "-p",
@@ -314,10 +313,10 @@ fn run_genotype(
     let output = Command::new(bin)
         .args(args)
         .output()
-        .expect("failed to run impg genotype cos");
+        .expect("failed to run impg genotype");
     assert!(
         output.status.success(),
-        "impg genotype cos failed: {}",
+        "impg genotype failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     top_result_fields(&output.stdout)
@@ -449,14 +448,14 @@ fn test_genotype_truth_known_homozygote_heterozygote_and_decoy() {
     );
     let hom_top = run_genotype(&bin, &prefix, &hom_pack, &target, &[]);
     assert_eq!(hom_top[0], "1");
-    assert_eq!(hom_top[2], "2");
+    assert_eq!(hom_top[6], "2");
     assert!(
-        hom_top[8] == "sampleA#0#chr1,sampleA#0#chr1",
+        hom_top[9] == "sampleA#0#chr1,sampleA#0#chr1",
         "easy homozygote should rank A/A first, got {:?}",
         hom_top
     );
     assert!(
-        !hom_top[8].contains("sampleDecoy"),
+        !hom_top[9].contains("sampleDecoy"),
         "decoy haplotype must not appear in the homozygote top call"
     );
 
@@ -469,14 +468,14 @@ fn test_genotype_truth_known_homozygote_heterozygote_and_decoy() {
     );
     let het_top = run_genotype(&bin, &prefix, &het_pack, &target, &[]);
     assert_eq!(het_top[0], "1");
-    assert_eq!(het_top[2], "2");
+    assert_eq!(het_top[6], "2");
     assert!(
-        het_top[8].contains("sampleA#0#chr1") && het_top[8].contains("sampleB#0#chr1"),
+        het_top[9].contains("sampleA#0#chr1") && het_top[9].contains("sampleB#0#chr1"),
         "heterozygote should rank A/B first, got {:?}",
         het_top
     );
     assert!(
-        !het_top[8].contains("sampleDecoy"),
+        !het_top[9].contains("sampleDecoy"),
         "decoy haplotype must not appear in the heterozygote top call"
     );
 
@@ -697,7 +696,7 @@ fn test_projection_bundle_gaf_read_walk_evidence_rewards_recombinant_stitching()
     let mosaic_path = dir.join("mosaic.tsv");
     let infer = Command::new(&bin)
         .args([
-            "genotype-infer",
+            "genotype",
             "-a",
             prefix.to_str().unwrap(),
             "--proj",
@@ -720,10 +719,10 @@ fn test_projection_bundle_gaf_read_walk_evidence_rewards_recombinant_stitching()
             mosaic_path.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run impg infer with read-link stitching");
+        .expect("failed to run impg genotype with read-link stitching");
     assert!(
         infer.status.success(),
-        "impg infer with projection GAF evidence failed: {}",
+        "impg genotype with projection GAF evidence failed: {}",
         String::from_utf8_lossy(&infer.stderr)
     );
     let mosaic = std::fs::read_to_string(&mosaic_path).unwrap();

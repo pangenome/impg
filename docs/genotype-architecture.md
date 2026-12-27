@@ -11,9 +11,8 @@ The shared model is:
 4. Represent the sample as a coverage/support vector over the same feature IDs.
 5. Score ploidy-sized candidate combinations.
 
-For `impg genotype cos`, the scoring step is COSIGT/LikeGT-style cosine
-similarity over graph-feature coverage. `cosigt` is accepted as an alias for
-`cos` to make that lineage explicit:
+For `impg genotype`, the scoring step is COSIGT/LikeGT-style cosine
+similarity over graph-feature coverage:
 
 ```text
 sample vector S
@@ -22,7 +21,8 @@ genotype vector G = H_i + H_j + ...
 score = cosine(S, G)
 ```
 
-The command now has two concrete `cos` backends:
+The one command `impg genotype` takes two inputs, with the same defaults and output
+table:
 
 1. **Syng syncmer-node backend**:
    - graph features are syng syncmer node IDs;
@@ -34,16 +34,18 @@ The command now has two concrete `cos` backends:
 
 2. **GFA segment backend**:
    - graph features are imported GFA `S` segments;
-   - graph sources are `--graph <local.gfa>`, local graph render bundles with
+   - graph sources are `-a <local.gfa>`, local graph render bundles with
      `feature_space = gfa-segment`, or a dynamic query graph built from
      `-a/--index`, `-r/--target-range`, `--sequence-files`, and
      `--gfa-engine`;
    - GFA `P` paths and `W` walks become genotype haplotype candidates;
    - candidate vectors count segment traversals, with
      `--graph-contribution-model raw` or `length-normalized`;
-   - `--node-mask repeat` (default) leaves out of the cosine the segments that
-     some candidate path visits more than once, unless that leaves no segment
-     separating the candidates or no sample coverage (`--node-mask none` keeps all);
+   - `--node-mask cosigt` (default) leaves out of the cosine the low-complexity
+     segments (panplexity) and the path-coverage outliers, as COSIGT; `repeat`
+     leaves out the segments that some candidate path visits more than once,
+     unless that leaves no segment separating the candidates or no sample coverage;
+     `none` keeps all;
    - `--node-weight sqrt-idf` (default) weights each segment by w = ln(H/n), n of
      the H candidate paths carrying it, as SIFT does per base (`none`: weight 1);
   - sample evidence comes from a typed graph pack or a projection bundle
@@ -66,7 +68,7 @@ genotyping, a pack must declare `feature_space = gfa-segment` or
 `variation-graph-node` in TSV header metadata, a `.meta.tsv` / `.metadata.tsv`
 sidecar, or the CLI override `--pack-feature-space`. Typed GFA packs produced
 by `impg project` also declare `graph_id`, `feature_id_mode`, and
-`graph_contribution_model`; `genotype cos --graph ... --proj ...` resolves the
+`graph_contribution_model`; `genotype -a graph.gfa --proj ...` resolves the
 bundle pack and checks the same metadata. If a graph ID is declared, it must
 match the loaded graph. This prevents a syng-node pack from being silently
 treated as graph-node evidence.
@@ -88,7 +90,7 @@ aggregate pack can be audited back to individual read-walk steps.
 
 ## Evidence Debug Reports
 
-`impg genotype cos` accepts `--emit-report <path>` (alias:
+`impg genotype` accepts `--emit-report <path>` (alias:
 `--debug-report <path>`) to write an optional sectioned TSV text report without
 changing the normal genotype TSV on stdout or `-O`. The report is intended for
 human audits and focused regression tests of one locus.
@@ -102,9 +104,9 @@ occurrences within a single read do not increase that node's sample count.
 
 Report sections expose the selected locus sample vector, candidate vectors,
 candidate overlap summaries, top genotype score rows, and feature-level score
-decomposition. The `result_scores` section uses the same similarity, QV, dot,
-sample norm, genotype norm, haplotypes, regions, anchor counts, and span
-fraction formatting as the primary genotype TSV. The `result_features` section
+decomposition. The `result_scores` section has the similarity, QV, haplotypes,
+regions, anchor counts, and span fractions of the primary genotype TSV, plus the
+dot product and the two norms. The `result_features` section
 shows `node_id`, `sample_count`, per-haplotype candidate counts,
 `genotype_count`, and each node's dot contribution, making repeated-node and
 ploidy dosage effects visible.
@@ -113,9 +115,7 @@ For GFA graphs, the same report flag records graph source, graph source path,
 dynamic graph build command when present, graph ID, feature space,
 feature-ID mode, contribution model, node lengths, sample raw counts and
 weights, candidate counts, and feature-level dot/norm contributions by segment.
-The normal TSV result shape is preserved: rank, method, ploidy, similarity, QV,
-dot, sample norm, genotype norm, haplotypes, regions, candidate support counts,
-and span fractions.
+The report needs a single region.
 
 Common GFA examples:
 
@@ -125,29 +125,28 @@ impg project \
   --gaf reads.gaf \
   -O sample.gfa.proj
 
-impg genotype cos \
-  --graph local.gfa \
+impg genotype \
+  -a local.gfa \
   --proj sample.gfa.proj \
-  --target-path REF_PATH:0-10000
+  -r REF_PATH:0-10000
 
-impg genotype cos \
-  --graph local.gfa \
+impg genotype \
+  -a local.gfa \
   --pack sample.graph.pack.tsv \
   --pack-feature-space gfa-segment \
-  --target-path REF_PATH:0-10000
+  -r REF_PATH:0-10000
 
-impg genotype cos \
+impg genotype \
   --render-bundle locus.impg-gbz \
   --pack sample.graph.pack.tsv \
   --pack-feature-space gfa-segment
 
-impg genotype cos \
+impg genotype \
   -a panel.syng \
   -r REF:1000-2000 \
   --sequence-files panel.agc \
   --gfa-engine syng:crush \
-  --pack sample.graph.pack.tsv \
-  --pack-feature-space gfa-segment
+  --proj sample.gfa.proj
 ```
 
 See [`pangenome-genotyping-roadmap.md`](pangenome-genotyping-roadmap.md) for

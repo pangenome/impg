@@ -238,25 +238,6 @@ fn uses_two_copies_of_one_path(candidates: &[HaplotypeCandidate], combination: &
 
 pub type CosigtResult = genotyping::CombinationScore;
 
-pub struct SyngCosigtConfig<'a> {
-    pub syng_prefix: &'a str,
-    pub pack_path: &'a str,
-    pub target_range: &'a str,
-    pub emit_report_path: Option<&'a str>,
-    pub candidate_mode: CandidateMode,
-    pub ploidy: usize,
-    pub top_n: usize,
-    pub candidate_top_k: usize,
-    pub max_combinations: u64,
-    pub syng_padding: u64,
-    pub syng_extension: u64,
-    pub min_anchors: usize,
-    pub min_span_fraction: f64,
-    pub min_anchor_ratio: f64,
-    pub keep_shared_nodes: bool,
-    pub node_weight: GraphNodeWeight,
-}
-
 pub struct SyngCosigtQuery<'a> {
     pub target_range: &'a str,
     pub candidate_mode: CandidateMode,
@@ -286,16 +267,15 @@ pub struct SyngCosigtQuery<'a> {
 #[derive(Debug)]
 pub struct SyngCosigtOutput {
     pub region_name: String,
-    pub candidate_mode: CandidateMode,
     pub ploidy: usize,
     pub candidates: Vec<HaplotypeCandidate>,
     pub selected_features: Vec<u32>,
     /// Candidate nodes left out because the panel also carries them elsewhere.
     pub shared_nodes_masked: usize,
-    pub pack_nonzero_nodes: u64,
-    pub pack_universe_nodes: Option<u64>,
-    pub pack_retained_records: Option<u64>,
-    pub pack_syncmer_anchors: Option<u64>,
+    /// Node pair of each edge feature, by id from EDGE_ID_BASE
+    pub edges: Vec<(i64, i64)>,
+    /// Sample counts of the nodes and edges, with edge features
+    pub sample_counts: Option<FxHashMap<u32, u64>>,
     pub results: Vec<CosigtResult>,
 }
 
@@ -385,20 +365,31 @@ fn walk_edges(walk: &[i64], skip: &FxHashSet<u32>) -> BTreeMap<(i64, i64), u64> 
     edges
 }
 
+/// Name of a feature in the reports: a node, or the two nodes of an edge as in a GAF walk.
+fn feature_name(id: u32, edges: &[(i64, i64)], node: impl Fn(u32) -> String) -> String {
+    let step = |s: i64| format!("{}{}", if s < 0 { '<' } else { '>' }, node(s.unsigned_abs() as u32));
+    match id.checked_sub(EDGE_ID_BASE).and_then(|i| edges.get(i as usize)) {
+        // From the side that reads a forward edge as `>a>b`
+        Some(&(a, b)) => step(-b) + &step(-a),
+        None => node(id),
+    }
+}
+
 /// Edge counts of the reads in a GAF: each pair of adjacent path steps of a record, counted 1, or 1 / the records of
 /// the same query name, start and end with `weight_queries` (as `impg project --weight-queries`).
 pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, weight_queries: bool) -> io::Result<FxHashMap<(i64, i64), f64>> {
-    let open = || -> io::Result<BufReader<Box<dyn Read>>> {
-        let (r, _) = niffler::get_reader(Box::new(File::open(path)?)).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
-        Ok(BufReader::new(r))
+    let open = || {
+        crate::fasta::open_reader(Path::new(path)).map_err(|e| io::Error::new(e.kind(), format!("GAF '{path}': {e}")))
     };
+    // Header lines of vg giraffe GAFs start with '@'
+    let skip = |line: &str| line.trim().is_empty() || line.starts_with(['#', '@']);
     let key = |f: &[&str]| format!("{}\t{}\t{}", f[0], f[2], f[3]);
     let mut per_query: FxHashMap<String, u32> = FxHashMap::default();
     if weight_queries {
         for line in open()?.lines() {
             let line = line?;
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() >= 6 {
+            if f.len() >= 6 && !skip(&line) {
                 *per_query.entry(key(&f)).or_insert(0) += 1;
             }
         }
@@ -406,6 +397,9 @@ pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, wei
     let (mut edges, mut records, mut steps) = (FxHashMap::default(), 0u64, Vec::new());
     for (no, line) in open()?.lines().enumerate() {
         let line = line?;
+        if skip(&line) {
+            continue;
+        }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 6 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path} line {}: fewer than 6 GAF columns", no + 1)));
@@ -414,12 +408,16 @@ pub fn read_gaf_edges(path: &str, resolve: &dyn Fn(&str) -> io::Result<i64>, wei
         steps.clear();
         let p = f[5];
         let mut i = 0;
+        if !p.starts_with(['>', '<']) {
+            // Comma-separated walk
+            let walk = crate::projection::converter::parse_gaf_walk(p, no + 1);
+            for s in walk.map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))? {
+                steps.push(if s.orientation == '-' { -1 } else { 1 } * resolve(&s.segment_name)?);
+            }
+            i = p.len();
+        }
         while i < p.len() {
-            let sign = match p.as_bytes()[i] {
-                b'>' => 1,
-                b'<' => -1,
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path} line {}: GAF path '{p}' is not an oriented walk", no + 1))),
-            };
+            let sign = if p.as_bytes()[i] == b'>' { 1 } else { -1 };
             let j = p[i + 1..].find(['>', '<']).map_or(p.len(), |k| i + 1 + k);
             steps.push(sign * resolve(&p[i + 1..j])?);
             i = j;
@@ -494,6 +492,8 @@ pub struct GraphPathStep {
 pub struct GraphPath {
     pub name: String,
     pub source_record: char,
+    /// Start of a W-line walk on its sequence, 0 for a P-line
+    pub start: u64,
     pub steps: Vec<GraphPathStep>,
     pub length: u64,
 }
@@ -554,7 +554,11 @@ pub struct GraphCosigtOutput {
     pub pack_universe_nodes: Option<u64>,
     pub pack_retained_records: Option<u64>,
     pub pack_syncmer_anchors: Option<u64>,
+    /// Node pair of each edge feature, by id from EDGE_ID_BASE
+    pub edges: Vec<(i64, i64)>,
     pub results: Vec<CosigtResult>,
+    /// Reason of the NO_CALL row when `results` is empty
+    pub no_call_reason: String,
 }
 
 fn anchor_span_fraction(
@@ -791,7 +795,7 @@ fn collect_syng_candidates(
     Ok(candidates)
 }
 
-trait CosigtCandidate {
+pub(crate) trait CosigtCandidate {
     type Weight: Copy;
     fn path_name(&self) -> &str;
     fn start(&self) -> u64;
@@ -881,7 +885,6 @@ fn rank_candidates_with<C: CosigtCandidate>(
     sample_norm_sq_fn: impl Fn(&[u32]) -> f64,
     single_cosine_fn: impl Fn(&[(u32, C::Weight)], f64) -> io::Result<f64>,
     combo_search_fn: impl Fn(&[&[(u32, C::Weight)]], f64) -> io::Result<Vec<CosigtResult>>,
-    score_zero_coverage: bool,
 ) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
     let all_locus_features = feature_universe_fn(candidates);
     let all_sample_norm_sq = sample_norm_sq_fn(&all_locus_features);
@@ -906,8 +909,8 @@ fn rank_candidates_with<C: CosigtCandidate>(
 
     let selected_features = feature_universe_fn(candidates);
     let sample_norm_sq = sample_norm_sq_fn(&selected_features);
-    // Zero sample coverage: no results (a no-call) unless asked to score it
-    if sample_norm_sq == 0.0 && !score_zero_coverage {
+    // Zero sample coverage: no results (a no-call)
+    if sample_norm_sq == 0.0 {
         return Ok((Vec::new(), selected_features));
     }
 
@@ -945,7 +948,6 @@ fn rank_cosigt(
                 max_combinations,
             )
         },
-        false,
     )?;
     if one_copy_per_path {
         results.retain(|result| !uses_two_copies_of_one_path(candidates, &result.combination));
@@ -963,14 +965,7 @@ pub(crate) fn format_candidate_region_parts(
     format!("{path_name}:{start}-{end}({strand})")
 }
 
-pub(crate) fn format_combination_columns(
-    candidates: &[HaplotypeCandidate],
-    combination: &[usize],
-) -> (String, String, String, String) {
-    format_combination_columns_impl(candidates, combination)
-}
-
-fn format_combination_columns_impl<C: CosigtCandidate>(
+pub(crate) fn format_combination_columns<C: CosigtCandidate>(
     candidates: &[C],
     combination: &[usize],
 ) -> (String, String, String, String) {
@@ -1001,63 +996,105 @@ fn format_combination_columns_impl<C: CosigtCandidate>(
     )
 }
 
-fn write_cosigt_result_rows<W: Write, C: CosigtCandidate>(
+/// Columns of the call table of `impg genotype`, the same for a SYNG index and a GFA.
+const CALL_COLUMNS: &str = "#rank\tpartition\tchrom\tstart\tend\tmethod\tploidy\tsimilarity\tqv\thaplotypes\tregions\tcandidate_anchors\tcandidate_span_fractions\tstatus";
+
+/// First lines of the call table, then the `input` lines that only a SYNG index or a GFA has.
+pub(crate) fn write_call_header<W: Write>(
+    out: &mut W,
+    feature_space: &str,
+    targets: usize,
+    ploidy: usize,
+    input: &[(&str, String)],
+) -> io::Result<()> {
+    writeln!(out, "#impg genotype")?;
+    writeln!(out, "#evidence_backend\t{}", genotyping::EvidenceBackend::Pack.as_str())?;
+    writeln!(out, "#score\t{}", ScoringMethod::Cos.as_str())?;
+    writeln!(out, "#feature_space\t{feature_space}")?;
+    writeln!(out, "#targets\t{targets}")?;
+    writeln!(out, "#ploidy\t{ploidy}")?;
+    for (key, value) in input {
+        writeln!(out, "#{key}\t{value}")?;
+    }
+    writeln!(out, "{CALL_COLUMNS}")
+}
+
+/// Rows of one region, whose partition, chrom, start and end are in `region`.
+pub(crate) fn write_call_rows<W: Write, C: CosigtCandidate>(
+    out: &mut W,
+    region: &str,
+    ploidy: usize,
+    candidates: &[C],
+    results: &[CosigtResult],
+) -> io::Result<()> {
+    let method = ScoringMethod::Cos.as_str();
+    for (rank, result) in results.iter().enumerate() {
+        let (haplotypes, regions, anchors, spans) =
+            format_combination_columns(candidates, &result.combination);
+        writeln!(
+            out,
+            "{}\t{region}\t{method}\t{ploidy}\t{:.9}\t{:.3}\t{haplotypes}\t{regions}\t{anchors}\t{spans}\tPASS",
+            rank + 1,
+            result.similarity,
+            result.qv,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) const ZERO_COVERAGE: &str = "sample pack has zero coverage over candidate graph features";
+
+pub(crate) fn write_no_call_row<W: Write>(
+    out: &mut W,
+    region: &str,
+    ploidy: usize,
+    reason: &str,
+) -> io::Result<()> {
+    let method = ScoringMethod::Cos.as_str();
+    writeln!(
+        out,
+        "1\t{region}\t{method}\t{ploidy}\t0.000000000\t0.000\t.\t.\t.\t.\tNO_CALL:{reason}"
+    )
+}
+
+/// `result_scores` rows of the evidence reports.
+fn write_report_result_rows<W: Write, C: CosigtCandidate>(
     out: &mut W,
     ploidy: usize,
     candidates: &[C],
     results: &[CosigtResult],
-    include_indices: bool,
+    no_call_reason: &str,
 ) -> io::Result<()> {
     if results.is_empty() {
-        let indices = if include_indices { ".\t" } else { "" };
-        writeln!(out, "#no_call\tzero coverage")?;
+        writeln!(out, "#no_call\t{no_call_reason}")?;
         let method = ScoringMethod::Cos.as_str();
-        writeln!(out, "1\t{method}\t{ploidy}\tNA\tNA\tNA\t0.000000\tNA\t{indices}.\t.\t.\t.")?;
+        writeln!(out, "1\t{method}\t{ploidy}\tNA\tNA\tNA\t0.000000\tNA\t.\t.\t.\t.\t.")?;
     }
     for (rank, genotype_result) in results.iter().enumerate() {
         let (haplotypes, regions, anchors, spans) =
-            format_combination_columns_impl(candidates, &genotype_result.combination);
-        if include_indices {
-            let candidate_indices: Vec<String> = genotype_result
-                .combination
-                .iter()
-                .map(|idx| idx.to_string())
-                .collect();
-            writeln!(
-                out,
-                "{}\t{}\t{}\t{:.9}\t{:.3}\t{:.3}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}",
-                rank + 1,
-                ScoringMethod::Cos.as_str(),
-                ploidy,
-                genotype_result.similarity,
-                genotype_result.qv,
-                genotype_result.dot,
-                genotype_result.sample_norm,
-                genotype_result.genotype_norm,
-                candidate_indices.join(","),
-                haplotypes,
-                regions,
-                anchors,
-                spans,
-            )?;
-        } else {
-            writeln!(
-                out,
-                "{}\t{}\t{}\t{:.9}\t{:.3}\t{:.3}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}",
-                rank + 1,
-                ScoringMethod::Cos.as_str(),
-                ploidy,
-                genotype_result.similarity,
-                genotype_result.qv,
-                genotype_result.dot,
-                genotype_result.sample_norm,
-                genotype_result.genotype_norm,
-                haplotypes,
-                regions,
-                anchors,
-                spans,
-            )?;
-        }
+            format_combination_columns(candidates, &genotype_result.combination);
+        let candidate_indices: Vec<String> = genotype_result
+            .combination
+            .iter()
+            .map(|idx| idx.to_string())
+            .collect();
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{:.9}\t{:.3}\t{:.3}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}",
+            rank + 1,
+            ScoringMethod::Cos.as_str(),
+            ploidy,
+            genotype_result.similarity,
+            genotype_result.qv,
+            genotype_result.dot,
+            genotype_result.sample_norm,
+            genotype_result.genotype_norm,
+            candidate_indices.join(","),
+            haplotypes,
+            regions,
+            anchors,
+            spans,
+        )?;
     }
     Ok(())
 }
@@ -1125,17 +1162,21 @@ fn write_report_kv<W: Write>(
 
 pub fn write_syng_cosigt_report<W: Write>(
     out: &mut W,
-    config: &SyngCosigtConfig<'_>,
+    syng_prefix: &str,
+    pack_path: &str,
+    config: &SyngCosigtQuery<'_>,
     coverage: &pack::Coverage,
     result: &SyngCosigtOutput,
 ) -> io::Result<()> {
-    writeln!(out, "#impg genotype cos report")?;
+    let counts = result.sample_counts.as_ref().unwrap_or(&coverage.counts);
+    let name = |id: u32| feature_name(id, &result.edges, |node| node.to_string());
+    writeln!(out, "#impg genotype report")?;
     writeln!(out, "#format\tsectioned-tsv-v1")?;
 
     writeln!(out, "#section\tinput_metadata")?;
     writeln!(out, "key\tvalue")?;
-    write_report_kv(out, "syng_prefix", config.syng_prefix)?;
-    write_report_kv(out, "pack_path", config.pack_path)?;
+    write_report_kv(out, "syng_prefix", syng_prefix)?;
+    write_report_kv(out, "pack_path", pack_path)?;
     write_report_kv(out, "target_range", config.target_range)?;
     write_report_kv(out, "resolved_region", &result.region_name)?;
     write_report_kv(out, "feature_space", FeatureSpace::SyngSyncmerNode.as_str())?;
@@ -1163,6 +1204,7 @@ pub fn write_syng_cosigt_report<W: Write>(
         "min_anchor_ratio",
         format!("{:.6}", config.min_anchor_ratio),
     )?;
+    write_report_kv(out, "shared_nodes_masked", result.shared_nodes_masked)?;
     write_report_kv(out, "pack_nonzero_nodes", coverage.nonzero_nodes)?;
     write_report_kv(
         out,
@@ -1193,15 +1235,15 @@ pub fn write_syng_cosigt_report<W: Write>(
     let sample_locus_count_mass: u64 = result
         .selected_features
         .iter()
-        .map(|node_id| coverage.counts.get(node_id).copied().unwrap_or(0))
+        .map(|node_id| counts.get(node_id).copied().unwrap_or(0))
         .sum();
     let sample_locus_overlap_features = result
         .selected_features
         .iter()
-        .filter(|node_id| coverage.counts.get(node_id).copied().unwrap_or(0) > 0)
+        .filter(|node_id| counts.get(node_id).copied().unwrap_or(0) > 0)
         .count();
     let sample_norm_sq =
-        genotyping::sample_norm_sq_for_features(&coverage.counts, &result.selected_features);
+        genotyping::sample_norm_sq_for_features(counts, &result.selected_features);
     writeln!(out, "#section\tpack_evidence_summary")?;
     writeln!(out, "metric\tvalue")?;
     write_report_kv(out, "pack_nonzero_nodes", coverage.nonzero_nodes)?;
@@ -1247,8 +1289,8 @@ pub fn write_syng_cosigt_report<W: Write>(
         writeln!(
             out,
             "{}\t{}",
-            node_id,
-            coverage.counts.get(&node_id).copied().unwrap_or(0)
+            name(node_id),
+            counts.get(&node_id).copied().unwrap_or(0)
         )?;
     }
 
@@ -1261,7 +1303,7 @@ pub fn write_syng_cosigt_report<W: Write>(
         let (total_mass, repeated_nodes, repeated_extra_count, max_node_count) =
             feature_count_stats(&candidate.features);
         let (overlap_unique_nodes, overlap_sample_count_mass, overlap_dot) =
-            candidate_sample_overlap(candidate, &coverage.counts);
+            candidate_sample_overlap(candidate, counts);
         writeln!(
             out,
             "{}\t{}\t{}:{}-{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{}\t{}\t{:.3}",
@@ -1295,12 +1337,12 @@ pub fn write_syng_cosigt_report<W: Write>(
     )?;
     for (idx, candidate) in result.candidates.iter().enumerate() {
         for &(node_id, candidate_count) in &candidate.features {
-            let sample_count = coverage.counts.get(&node_id).copied().unwrap_or(0);
+            let sample_count = counts.get(&node_id).copied().unwrap_or(0);
             let dot_contribution = sample_count as f64 * candidate_count as f64;
             writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{:.3}",
-                idx, candidate.path_name, node_id, sample_count, candidate_count, dot_contribution,
+                idx, candidate.path_name, name(node_id), sample_count, candidate_count, dot_contribution,
             )?;
         }
     }
@@ -1310,13 +1352,7 @@ pub fn write_syng_cosigt_report<W: Write>(
         out,
         "rank\tmethod\tploidy\tsimilarity\tqv\tdot\tsample_norm\tgenotype_norm\tcandidate_indices\thaplotypes\tregions\tcandidate_anchors\tcandidate_span_fractions"
     )?;
-    write_cosigt_result_rows(
-        out,
-        result.ploidy,
-        &result.candidates,
-        &result.results,
-        true,
-    )?;
+    write_report_result_rows(out, result.ploidy, &result.candidates, &result.results, ZERO_COVERAGE)?;
 
     writeln!(out, "#section\tresult_features")?;
     writeln!(
@@ -1331,7 +1367,7 @@ pub fn write_syng_cosigt_report<W: Write>(
             }
         }
         for (node_id, genotype_count) in genotype_counts {
-            let sample_count = coverage.counts.get(&node_id).copied().unwrap_or(0);
+            let sample_count = counts.get(&node_id).copied().unwrap_or(0);
             let candidate_counts: Vec<String> = genotype_result
                 .combination
                 .iter()
@@ -1345,7 +1381,7 @@ pub fn write_syng_cosigt_report<W: Write>(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{:.3}",
                 rank + 1,
-                node_id,
+                name(node_id),
                 sample_count,
                 candidate_counts.join(","),
                 genotype_count,
@@ -1357,37 +1393,25 @@ pub fn write_syng_cosigt_report<W: Write>(
     Ok(())
 }
 
-pub fn run_syng_cosigt<W: Write>(out: &mut W, config: &SyngCosigtConfig<'_>) -> io::Result<()> {
-    info!("Loading syng index from prefix: {}", config.syng_prefix);
-    let syng_index = syng::SyngIndex::load(config.syng_prefix, syng::SyncmerParams::default())?;
-    info!("Loading sample pack coverage from {}", config.pack_path);
-    let coverage = pack::read(config.pack_path)?;
-    let query = SyngCosigtQuery {
-        target_range: config.target_range,
-        candidate_mode: config.candidate_mode,
-        ploidy: config.ploidy,
-        top_n: config.top_n,
-        candidate_top_k: config.candidate_top_k,
-        max_combinations: config.max_combinations,
-        syng_padding: config.syng_padding,
-        syng_extension: config.syng_extension,
-        min_anchors: config.min_anchors,
-        min_span_fraction: config.min_span_fraction,
-        min_anchor_ratio: config.min_anchor_ratio,
-        max_copy_gap: 0,
-        keep_shared_nodes: config.keep_shared_nodes,
-        node_weight: config.node_weight,
-        sample_edges: None,
-    };
-    let result = compute_syng_cosigt(&syng_index, &coverage, &query)?;
-    if result.results.is_empty() {
-        warn!("{}: sample {} has zero coverage over the candidate features, NO_CALL", result.region_name, config.pack_path);
+/// Errors for option values that no region can use.
+pub(crate) fn check_scoring_options(
+    ploidy: usize,
+    top_n: usize,
+    min_span_fraction: f64,
+    min_anchor_ratio: f64,
+) -> io::Result<()> {
+    let invalid = |message: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    if ploidy == 0 {
+        return invalid("--ploidy must be greater than 0");
     }
-    write_syng_cosigt_output(out, &result)?;
-    if let Some(path) = config.emit_report_path {
-        let mut report = BufWriter::new(File::create(path)?);
-        write_syng_cosigt_report(&mut report, config, &coverage, &result)?;
-        report.flush()?;
+    if top_n == 0 {
+        return invalid("--top-n must be greater than 0");
+    }
+    if !(0.0..=1.0).contains(&min_span_fraction) {
+        return invalid("--min-span-fraction must be between 0 and 1");
+    }
+    if !(0.0..=1.0).contains(&min_anchor_ratio) {
+        return invalid("--min-anchor-ratio must be between 0 and 1");
     }
     Ok(())
 }
@@ -1397,31 +1421,6 @@ pub fn compute_syng_cosigt(
     coverage: &pack::Coverage,
     query: &SyngCosigtQuery<'_>,
 ) -> io::Result<SyngCosigtOutput> {
-    if query.ploidy == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--ploidy must be greater than 0",
-        ));
-    }
-    if query.top_n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--top-n must be greater than 0",
-        ));
-    }
-    if !(0.0..=1.0).contains(&query.min_span_fraction) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--min-span-fraction must be between 0 and 1",
-        ));
-    }
-    if !(0.0..=1.0).contains(&query.min_anchor_ratio) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--min-anchor-ratio must be between 0 and 1",
-        ));
-    }
-
     let (target_name, (range_start, range_end), region_name) =
         partition::parse_target_range(query.target_range)?;
     if range_start < 0 || range_end <= range_start {
@@ -1476,6 +1475,7 @@ pub fn compute_syng_cosigt(
 
     // Edge features: adjacent syncmer pairs of each candidate walk, sample side from the read walks
     let mut local_counts: Option<FxHashMap<u32, u64>> = None;
+    let mut edges = Vec::new();
     if let Some(sample_edges) = query.sample_edges {
         if let Some(n) = candidates.iter().flat_map(|c| c.features.iter().map(|f| f.0)).find(|&n| n >= EDGE_ID_BASE) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("syncmer id {n} collides with edge feature ids")));
@@ -1506,6 +1506,7 @@ pub fn compute_syng_cosigt(
         }
         info!("{region_name}: edge features: {} candidate edges, {with_reads} crossed by reads", ids.len());
         local_counts = Some(local);
+        edges.extend(ids.into_keys());
     }
     let sample_counts = local_counts.as_ref().unwrap_or(&coverage.counts);
     let (results, selected_features) = match query.node_weight {
@@ -1523,15 +1524,12 @@ pub fn compute_syng_cosigt(
 
     Ok(SyngCosigtOutput {
         region_name,
-        candidate_mode: query.candidate_mode,
         ploidy: query.ploidy,
         candidates,
         selected_features,
         shared_nodes_masked: shared.len(),
-        pack_nonzero_nodes: coverage.nonzero_nodes,
-        pack_universe_nodes: coverage.universe_nodes,
-        pack_retained_records: coverage.retained_records,
-        pack_syncmer_anchors: coverage.syncmer_anchors,
+        edges,
+        sample_counts: local_counts,
         results,
     })
 }
@@ -1615,7 +1613,6 @@ fn rank_syng_sqrt_idf(
         |cand_features, norm_sq| {
             genotyping::run_cosine_combination_search_f64(cand_features, &sample, norm_sq, query.ploidy, query.max_combinations)
         },
-        false,
     )?;
     candidates.extend(wc.into_iter().map(|x| x.c));
     if query.candidate_mode == CandidateMode::Spanning {
@@ -1623,50 +1620,6 @@ fn rank_syng_sqrt_idf(
     }
     results.truncate(query.top_n);
     Ok((results, selected))
-}
-
-pub fn write_syng_cosigt_output<W: Write>(
-    out: &mut W,
-    result: &SyngCosigtOutput,
-) -> io::Result<()> {
-    writeln!(out, "#impg genotype cos")?;
-    writeln!(out, "#region\t{}", result.region_name)?;
-    writeln!(out, "#method\t{}", ScoringMethod::Cos.as_str())?;
-    writeln!(out, "#metric\t{}", ScoringMethod::Cos.metric_str())?;
-    writeln!(out, "#alias\tcosigt")?;
-    writeln!(
-        out,
-        "#feature_space\t{}",
-        FeatureSpace::SyngSyncmerNode.as_str()
-    )?;
-    writeln!(out, "#candidate_mode\t{:?}", result.candidate_mode)?;
-    writeln!(out, "#ploidy\t{}", result.ploidy)?;
-    writeln!(out, "#candidates\t{}", result.candidates.len())?;
-    writeln!(out, "#locus_features\t{}", result.selected_features.len())?;
-    writeln!(out, "#shared_nodes_masked\t{}", result.shared_nodes_masked)?;
-    writeln!(out, "#pack_nonzero_nodes\t{}", result.pack_nonzero_nodes)?;
-    if let Some(universe_nodes) = result.pack_universe_nodes {
-        writeln!(out, "#pack_universe_nodes\t{}", universe_nodes)?;
-    }
-    if let Some(retained_records) = result.pack_retained_records {
-        writeln!(out, "#pack_retained_records\t{}", retained_records)?;
-    }
-    if let Some(syncmer_anchors) = result.pack_syncmer_anchors {
-        writeln!(out, "#pack_syncmer_anchors\t{}", syncmer_anchors)?;
-    }
-    writeln!(
-        out,
-        "#rank\tmethod\tploidy\tsimilarity\tqv\tdot\tsample_norm\tgenotype_norm\thaplotypes\tregions\tcandidate_anchors\tcandidate_span_fractions"
-    )?;
-    write_cosigt_result_rows(
-        out,
-        result.ploidy,
-        &result.candidates,
-        &result.results,
-        false,
-    )?;
-
-    Ok(())
 }
 
 struct LoadedGraphSource {
@@ -1678,6 +1631,15 @@ struct LoadedGraphSource {
     gfa_text: String,
 }
 
+/// Text of a plain or compressed file.
+fn read_text(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    crate::fasta::open_reader(path)
+        .and_then(|mut reader| reader.read_to_string(&mut text))
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    Ok(text)
+}
+
 fn load_graph_source(source: &GraphSource<'_>) -> io::Result<LoadedGraphSource> {
     match source {
         GraphSource::Gfa { path } => Ok(LoadedGraphSource {
@@ -1686,7 +1648,7 @@ fn load_graph_source(source: &GraphSource<'_>) -> io::Result<LoadedGraphSource> 
             build_command: None,
             default_target_path: None,
             feature_space: FeatureSpace::GfaSegment.as_str().to_string(),
-            gfa_text: std::fs::read_to_string(path)?,
+            gfa_text: read_text(Path::new(path))?,
         }),
         GraphSource::RenderBundle { path } => {
             let bundle = crate::render_bundle::load_bundle(path)?;
@@ -1717,7 +1679,7 @@ fn load_graph_source(source: &GraphSource<'_>) -> io::Result<LoadedGraphSource> 
                 build_command: None,
                 default_target_path,
                 feature_space,
-                gfa_text: std::fs::read_to_string(graph_path)?,
+                gfa_text: read_text(&graph_path)?,
             })
         }
         GraphSource::Query {
@@ -1884,6 +1846,7 @@ fn build_graph_path(
     Ok(GraphPath {
         name,
         source_record,
+        start: 0,
         steps,
         length: pos,
     })
@@ -2133,7 +2096,7 @@ pub fn parse_normalized_gfa(
                     format!("{sample}#{hap}#{seqid}")
                 };
                 let parsed_steps = parse_w_walk(fields[6], line_no)?;
-                let path = build_graph_path(
+                let mut path = build_graph_path(
                     name,
                     'W',
                     parsed_steps,
@@ -2142,6 +2105,11 @@ pub fn parse_normalized_gfa(
                     &segment_name_to_index,
                     &segments,
                 )?;
+                if fields[4] != "*" {
+                    path.start = fields[4].parse().map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("GFA W-line {line_no} start '{}': {e}", fields[4]))
+                    })?;
+                }
                 if path_name_to_index
                     .insert(path.name.clone(), paths.len())
                     .is_some()
@@ -2264,21 +2232,27 @@ pub fn collect_graph_candidates(
         } else {
             parse_graph_path_spec(target_path)?
         };
-        let target_idx = graph.path_name_to_index.get(&name).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("target path '{}' is not present in graph", name),
-            )
-        })?;
-        let target_len = graph.paths[*target_idx].length;
-        if let Some((start, end)) = interval {
-            if end > target_len {
+        // impg names the paths of its GFAs `sequence:start-end`, with the strand in a render bundle
+        let own_interval = |p: &GraphPath| {
+            let (path, own) = parse_graph_path_spec(p.name.trim_end_matches(&['(', ')', '+', '-'])).ok()?;
+            own.filter(|&(start, end)| path == name && interval.is_some_and(|(a, b)| a < end && b > start))
+        };
+        let (target_start, target_end) = match graph.path_name_to_index.get(&name) {
+            Some(&idx) => (graph.paths[idx].start, graph.paths[idx].start + graph.paths[idx].length),
+            // the region is only the label, so it has to overlap the path and not to lie inside it
+            None if graph.paths.iter().any(|p| own_interval(p).is_some()) => (0, u64::MAX),
+            None => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "target path interval '{}:{}-{}' exceeds path length {}",
-                        name, start, end, target_len
-                    ),
+                    format!("target path '{target_path}' is not present in graph"),
+                ))
+            }
+        };
+        if let Some((start, end)) = interval {
+            if start < target_start || end > target_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("target interval '{name}:{start}-{end}' is not inside the path, {target_start}-{target_end}"),
                 ));
             }
             (Some(name), Some((start, end)))
@@ -2377,7 +2351,6 @@ fn rank_graph_cosigt(
     candidate_top_k: usize,
     max_combinations: u64,
     norm_features: Option<&[u32]>,
-    score_zero_coverage: bool,
 ) -> io::Result<(Vec<CosigtResult>, Vec<u32>)> {
     rank_candidates_with(
         candidates,
@@ -2399,7 +2372,6 @@ fn rank_graph_cosigt(
                 max_combinations,
             )
         },
-        score_zero_coverage,
     )
 }
 
@@ -2449,13 +2421,12 @@ fn read_pack_metadata_sidecar(path: &Path, metadata: &mut GraphPackMetadata) -> 
 }
 
 fn read_pack_metadata_inline(path: &Path, metadata: &mut GraphPackMetadata) -> io::Result<()> {
-    let mut file = File::open(path)?;
-    let mut buf = [0u8; 8192];
-    let n = file.read(&mut buf)?;
-    if n >= pack::BINARY_MAGIC.len() && &buf[..pack::BINARY_MAGIC.len()] == pack::BINARY_MAGIC {
+    let mut buf = Vec::new();
+    crate::fasta::open_reader(path)?.take(8192).read_to_end(&mut buf)?;
+    if buf.starts_with(pack::BINARY_MAGIC) {
         return Ok(());
     }
-    let Ok(prefix) = std::str::from_utf8(&buf[..n]) else {
+    let Ok(prefix) = std::str::from_utf8(&buf) else {
         return Ok(());
     };
     for line in prefix.lines() {
@@ -2474,7 +2445,7 @@ fn read_pack_metadata_inline(path: &Path, metadata: &mut GraphPackMetadata) -> i
     Ok(())
 }
 
-fn read_graph_pack_metadata(path: &str) -> io::Result<GraphPackMetadata> {
+pub(crate) fn read_graph_pack_metadata(path: &str) -> io::Result<GraphPackMetadata> {
     let path = Path::new(path);
     let mut metadata = GraphPackMetadata::default();
     read_pack_metadata_inline(path, &mut metadata)?;
@@ -2525,6 +2496,15 @@ fn validate_graph_pack_compatibility(
                 ),
             ));
         }
+    } else if graph.build_command.is_some() {
+        // the node ids of an engine can change from one build to the next
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the pack does not name its graph, and the graph was built now (graph_id '{}'): give a pack of `impg project` or --pack-graph-id",
+                graph.graph_id
+            ),
+        ));
     }
     if let Some(mode) = metadata.feature_id_mode.as_deref() {
         if mode != graph.effective_feature_id_mode.as_str() {
@@ -2567,7 +2547,7 @@ fn validate_graph_pack_compatibility(
 pub fn run_graph_cosigt<W: Write>(out: &mut W, config: &GraphCosigtConfig<'_>) -> io::Result<()> {
     let output = compute_graph_cosigt(config)?;
     if output.results.is_empty() {
-        warn!("{}: sample {} has zero coverage over the candidate features, NO_CALL", output.region_name, config.pack_path);
+        warn!("{}: NO_CALL for sample {}: {}", output.region_name, config.pack_path, output.no_call_reason);
     }
     write_graph_cosigt_output(out, &output)?;
     if let Some(path) = config.emit_report_path {
@@ -2629,18 +2609,20 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
             "no graph genotype candidates were found",
         ));
     }
-    let masked = match config.node_mask {
-        GraphNodeMask::None => FxHashSet::default(),
-        GraphNodeMask::Repeat => mask_repeat_nodes(&candidates, &sample_weights, &region_name),
-        GraphNodeMask::Cosigt => cosigt_node_mask(&graph, &region_name)?,
+    let mask = match config.node_mask {
+        GraphNodeMask::None => Ok(FxHashSet::default()),
+        GraphNodeMask::Repeat => Ok(mask_repeat_nodes(&candidates, &sample_weights, &region_name)),
+        GraphNodeMask::Cosigt => cosigt_node_mask(&graph, &region_name),
     };
+    let (masked, mask_error) = mask.map_or_else(|e| (FxHashSet::default(), Some(e)), |m| (m, None));
     for c in candidates.iter_mut() {
         c.scoring_features.retain(|(node, _)| !masked.contains(node));
     }
-    // As COSIGT: norm over every unmasked node, zero coverage scored, ties by name
+    // As COSIGT: norm over every unmasked node, ties by name
     let mut norm_features: Vec<u32> = graph.feature_ids.iter().copied().filter(|n| !masked.contains(n)).collect();
     // Edge features: adjacent node pairs of each candidate path, sample side from the read paths of the GAF
     let mut sample_weights = sample_weights;
+    let mut edges = Vec::new();
     if let Some(gaf) = config.edge_gaf {
         if let Some(&n) = graph.feature_ids.iter().next_back().filter(|&&n| n >= EDGE_ID_BASE) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("graph feature id {n} collides with edge feature ids")));
@@ -2649,7 +2631,8 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         let resolve = |name: &str| -> io::Result<i64> {
             by_name.get(name).map(|&f| f as i64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("GAF segment '{name}' is not in the graph")))
         };
-        let sample_edges = read_gaf_edges(gaf, &resolve, true)?;
+        // Records of one query share a count in the edges only if they do in the nodes
+        let sample_edges = read_gaf_edges(gaf, &resolve, coverage.weighted_bp.is_some())?;
         let cand_edges: Vec<_> = candidates
             .iter()
             .map(|c| {
@@ -2674,6 +2657,7 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         }
         norm_features.extend(ids.values());
         info!("{region_name}: edge features: {} candidate edges, {with_reads} crossed by reads", ids.len());
+        edges.extend(ids.into_keys());
     } else {
         info!("{region_name}: node features only (no --gaf, or --no-edge-features)");
     }
@@ -2684,18 +2668,27 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         config.candidate_top_k,
         norm_features.len()
     );
-    let (mut results, selected_features) = rank_graph_cosigt(
-        &mut candidates,
-        rank_weights.as_ref().unwrap_or(&sample_weights),
-        config.ploidy,
-        usize::MAX,
-        config.candidate_top_k,
-        config.max_combinations,
-        Some(&norm_features),
-        true,
-    )?;
+    let ranked = mask_error.map_or(Ok(()), Err).and_then(|()| {
+        rank_graph_cosigt(
+            &mut candidates,
+            rank_weights.as_ref().unwrap_or(&sample_weights),
+            config.ploidy,
+            usize::MAX,
+            config.candidate_top_k,
+            config.max_combinations,
+            Some(&norm_features),
+        )
+    });
+    // As with a SYNG index, a region that cannot be scored is a NO_CALL row
+    let no_call_reason = ranked.as_ref().err().map_or(ZERO_COVERAGE.to_string(), |e| e.to_string());
+    let (mut results, selected_features) = ranked.unwrap_or_else(|_| {
+        (Vec::new(), genotyping::feature_universe_f64(candidates.iter().map(CosigtCandidate::scoring_features)))
+    });
     cosigt_tie_order(&mut results, &candidates, &graph, &region_name);
     results.truncate(config.top_n);
+    if results.first().is_some_and(|r| r.similarity == 0.0) {
+        results.clear();
+    }
     Ok(GraphCosigtOutput {
         region_name,
         target_path: resolved_target_path,
@@ -2713,7 +2706,9 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         pack_universe_nodes: coverage.universe_nodes,
         pack_retained_records: coverage.retained_records,
         pack_syncmer_anchors: coverage.syncmer_anchors,
+        edges,
         results,
+        no_call_reason,
     })
 }
 
@@ -2952,54 +2947,39 @@ pub fn write_graph_cosigt_output<W: Write>(
     out: &mut W,
     result: &GraphCosigtOutput,
 ) -> io::Result<()> {
-    writeln!(out, "#impg genotype cos")?;
-    writeln!(out, "#region\t{}", result.region_name)?;
-    writeln!(out, "#method\t{}", ScoringMethod::Cos.as_str())?;
-    writeln!(out, "#metric\t{}", ScoringMethod::Cos.metric_str())?;
-    writeln!(out, "#alias\tcosigt")?;
-    writeln!(out, "#feature_space\t{}", result.graph.feature_space)?;
-    writeln!(out, "#graph_source\t{}", result.graph.source_label)?;
-    writeln!(out, "#graph_id\t{}", result.graph.graph_id)?;
-    writeln!(
-        out,
-        "#graph_feature_id_mode\t{}",
-        result.graph.effective_feature_id_mode.as_str()
-    )?;
-    writeln!(
-        out,
-        "#graph_contribution_model\t{}",
-        result.contribution_model.as_str()
-    )?;
-    writeln!(out, "#node_mask\t{}", result.node_mask.as_str())?;
-    writeln!(out, "#masked_nodes\t{}", result.masked_nodes)?;
-    if let Some(path) = &result.target_path {
-        writeln!(out, "#target_path\t{}", path)?;
+    let graph = &result.graph;
+    let mut input = vec![
+        ("graph_source", graph.source_label.clone()),
+        ("graph_id", graph.graph_id.clone()),
+        ("graph_feature_id_mode", graph.effective_feature_id_mode.as_str().to_string()),
+        ("graph_contribution_model", result.contribution_model.as_str().to_string()),
+        ("node_mask", result.node_mask.as_str().to_string()),
+        ("masked_nodes", result.masked_nodes.to_string()),
+        ("candidates", result.candidates.len().to_string()),
+        ("locus_features", result.selected_features.len().to_string()),
+        ("pack_nonzero_nodes", result.pack_nonzero_nodes.to_string()),
+    ];
+    for (key, value) in [
+        ("pack_universe_nodes", result.pack_universe_nodes),
+        ("pack_retained_records", result.pack_retained_records),
+        ("pack_syncmer_anchors", result.pack_syncmer_anchors),
+    ] {
+        input.extend(value.map(|v| (key, v.to_string())));
     }
-    writeln!(out, "#ploidy\t{}", result.ploidy)?;
-    writeln!(out, "#candidates\t{}", result.candidates.len())?;
-    writeln!(out, "#locus_features\t{}", result.selected_features.len())?;
-    writeln!(out, "#pack_nonzero_nodes\t{}", result.pack_nonzero_nodes)?;
-    if let Some(universe_nodes) = result.pack_universe_nodes {
-        writeln!(out, "#pack_universe_nodes\t{}", universe_nodes)?;
+    write_call_header(out, &graph.feature_space, 1, result.ploidy, &input)?;
+    // The target path names the region: PATH:start-end, or the whole path
+    let region = match (&result.target_path, partition::parse_target_range(&result.region_name)) {
+        (None, _) => "0\t.\t.\t.".to_string(),
+        (Some(_), Ok((chrom, (start, end), _))) => format!("0\t{chrom}\t{start}\t{end}"),
+        (Some(path), Err(_)) => {
+            let p = &graph.paths[graph.path_name_to_index[path]];
+            format!("0\t{path}\t{}\t{}", p.start, p.start + p.length)
+        }
+    };
+    if result.results.is_empty() {
+        return write_no_call_row(out, &region, result.ploidy, &result.no_call_reason);
     }
-    if let Some(retained_records) = result.pack_retained_records {
-        writeln!(out, "#pack_retained_records\t{}", retained_records)?;
-    }
-    if let Some(syncmer_anchors) = result.pack_syncmer_anchors {
-        writeln!(out, "#pack_syncmer_anchors\t{}", syncmer_anchors)?;
-    }
-    writeln!(
-        out,
-        "#rank\tmethod\tploidy\tsimilarity\tqv\tdot\tsample_norm\tgenotype_norm\thaplotypes\tregions\tcandidate_anchors\tcandidate_span_fractions"
-    )?;
-    write_cosigt_result_rows(
-        out,
-        result.ploidy,
-        &result.candidates,
-        &result.results,
-        false,
-    )?;
-    Ok(())
+    write_call_rows(out, &region, result.ploidy, &result.candidates, &result.results)
 }
 
 pub fn write_graph_cosigt_report<W: Write>(
@@ -3007,7 +2987,13 @@ pub fn write_graph_cosigt_report<W: Write>(
     config: &GraphCosigtConfig<'_>,
     result: &GraphCosigtOutput,
 ) -> io::Result<()> {
-    writeln!(out, "#impg genotype cos report")?;
+    // Name and length of a feature, an edge has no length
+    let feature = |id: u32| -> io::Result<(String, u64)> {
+        let segment = |id: u32| graph_segment_by_feature(&result.graph, id);
+        let length = if id < EDGE_ID_BASE || result.edges.is_empty() { segment(id)?.length } else { 0 };
+        Ok((feature_name(id, &result.edges, |node| segment(node).map_or_else(|e| e.to_string(), |s| s.name.clone())), length))
+    };
+    writeln!(out, "#impg genotype report")?;
     writeln!(out, "#format\tsectioned-tsv-v1")?;
 
     writeln!(out, "#section\tinput_metadata")?;
@@ -3172,13 +3158,13 @@ pub fn write_graph_cosigt_report<W: Write>(
         "feature_id\tsegment_name\tsegment_length\tsample_weight"
     )?;
     for &feature_id in &result.selected_features {
-        let segment = graph_segment_by_feature(&result.graph, feature_id)?;
+        let (name, length) = feature(feature_id)?;
         writeln!(
             out,
             "{}\t{}\t{}\t{:.9}",
             feature_id,
-            segment.name,
-            segment.length,
+            name,
+            length,
             result
                 .sample_weights
                 .get(&feature_id)
@@ -3243,7 +3229,7 @@ pub fn write_graph_cosigt_report<W: Write>(
     )?;
     for (idx, candidate) in result.candidates.iter().enumerate() {
         for &(feature_id, candidate_weight) in &candidate.scoring_features {
-            let segment = graph_segment_by_feature(&result.graph, feature_id)?;
+            let (name, length) = feature(feature_id)?;
             let sample_weight = result
                 .sample_weights
                 .get(&feature_id)
@@ -3256,8 +3242,8 @@ pub fn write_graph_cosigt_report<W: Write>(
                 idx,
                 candidate.path_name,
                 feature_id,
-                segment.name,
-                segment.length,
+                name,
+                length,
                 sample_weight,
                 candidate_count,
                 candidate_weight,
@@ -3271,13 +3257,7 @@ pub fn write_graph_cosigt_report<W: Write>(
         out,
         "rank\tmethod\tploidy\tsimilarity\tqv\tdot\tsample_norm\tgenotype_norm\tcandidate_indices\thaplotypes\tregions\tcandidate_anchors\tcandidate_span_fractions"
     )?;
-    write_cosigt_result_rows(
-        out,
-        result.ploidy,
-        &result.candidates,
-        &result.results,
-        true,
-    )?;
+    write_report_result_rows(out, result.ploidy, &result.candidates, &result.results, &result.no_call_reason)?;
 
     writeln!(out, "#section\tresult_features")?;
     writeln!(
@@ -3292,7 +3272,7 @@ pub fn write_graph_cosigt_report<W: Write>(
             }
         }
         for (feature_id, genotype_weight) in genotype_weights {
-            let segment = graph_segment_by_feature(&result.graph, feature_id)?;
+            let (name, length) = feature(feature_id)?;
             let sample_weight = result
                 .sample_weights
                 .get(&feature_id)
@@ -3316,8 +3296,8 @@ pub fn write_graph_cosigt_report<W: Write>(
                 "{}\t{}\t{}\t{}\t{:.9}\t{}\t{:.9}\t{:.9}",
                 rank + 1,
                 feature_id,
-                segment.name,
-                segment.length,
+                name,
+                length,
                 sample_weight,
                 candidate_weights.join(","),
                 genotype_weight,
@@ -3616,7 +3596,7 @@ P\th2\t1+,3+,4+\t*
             graph_source: GraphSource::Query {
                 gfa,
                 description: "unit-test",
-                build_command: Some("impg query -o gfa ..."),
+                build_command: None,
                 default_target_path: None,
             },
             pack_path,
@@ -3669,6 +3649,16 @@ P\talt\t1+,3+\t*
         assert_eq!(ref_candidate.features, vec![(1, 1), (2, 1), (3, 1)]);
         assert_eq!(ref_candidate.anchors, 3);
         assert!((ref_candidate.query_span_fraction - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn region_outside_the_graph_is_an_error() {
+        let gfa = "S\t1\tAAAA\nP\tref#1#chr:1000-1004\t1+\t*\n";
+        let mode = GraphFeatureIdMode::SegmentName;
+        let graph = parse_normalized_gfa(gfa, "test", None, None, FeatureSpace::GfaSegment.as_str(), mode).unwrap();
+        let region = |r| collect_graph_candidates(&graph, Some(r), GraphContributionModel::Raw);
+        assert!(region("ref#1#chr:990-1010").is_ok());
+        assert!(region("ref#1#chr:1004-1010").is_err());
     }
 
     #[test]
@@ -3755,7 +3745,7 @@ S\t1\tAC
 S\t2\tGGG
 S\t3\tTA
 W\tsample\t0\tref\t0\t4\t>1>3
-W\tsample\t0\tins\t0\t7\t>1>2>3
+W\tsample\t0\tins\t10\t17\t>1>2>3
 ";
         let graph = parse_normalized_gfa(
             gfa,
@@ -3771,11 +3761,11 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
 
         let (candidates, region, _) = collect_graph_candidates(
             &graph,
-            Some("sample#0#ins:2-5"),
+            Some("sample#0#ins:12-15"),
             GraphContributionModel::Raw,
         )
         .unwrap();
-        assert_eq!(region, "sample#0#ins:2-5");
+        assert_eq!(region, "sample#0#ins:12-15");
         let ins = candidates
             .iter()
             .find(|candidate| candidate.path_name == "sample#0#ins")
@@ -3804,6 +3794,10 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
         assert_eq!(region, "ref:10-16:0-4");
         let alt = candidates.iter().find(|c| c.path_name == "alt:5-17").unwrap();
         assert_eq!((alt.start, alt.end, alt.features.len()), (0, 12, 3));
+        // a region of the sequence, and a sequence without paths
+        let target = |spec| collect_graph_candidates(&graph, Some(spec), GraphContributionModel::Raw);
+        assert_eq!(target("ref:8-20").unwrap().1, "ref:8-20");
+        assert!(target("re:8-20").is_err());
     }
 
     #[test]
@@ -3865,14 +3859,11 @@ W\tsample\t0\tins\t0\t7\t>1>2>3
     }
 
     #[test]
-    fn zero_coverage_sample_scores_zero_and_ties_by_name() {
+    fn zero_coverage_sample_is_a_no_call() {
         let dir = tempfile::tempdir().unwrap();
         let pack = write_pack(dir.path(), &[(1, 0), (2, 0), (3, 0), (4, 0)], true);
         let config = graph_config(TWO_HAP_GFA, pack.to_str().unwrap(), GraphContributionModel::Raw);
-        let result = compute_graph_cosigt(&config).unwrap();
-        let best = &result.results[0];
-        let haps: Vec<&str> = best.combination.iter().map(|&i| result.candidates[i].path_name.as_str()).collect();
-        assert_eq!((haps, best.similarity), (vec!["h1", "h1"], 0.0));
+        assert!(compute_graph_cosigt(&config).unwrap().results.is_empty());
     }
 
     #[test]

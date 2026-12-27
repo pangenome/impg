@@ -11,7 +11,7 @@ Primary implementation references:
 - `src/syng_parallel.rs`: packed-syncmer dictionary extraction and deterministic
   sorted/deduplicated dictionary construction for `--parallel-dictionary`.
 - `src/main.rs`: CLI parsing and dispatch for `syng`, `syng-repair`, `syng2gfa`,
-  `query`, `partition`, `map`, `read-index`, `genotype`, and `genotype-infer`.
+  `query`, `partition`, `map`, `read-index`, and `genotype`.
 - `src/syng_transitive.rs`: chain filtering, SweepGA scaffold chaining, ends-only
   boundary refinement, transitive query hops, and chain thresholds.
 - `src/lib.rs`: `SyngImpgWrapper`, GFA engine dispatch, `syng` and `syng-local`
@@ -66,7 +66,7 @@ In IMPG, SYNG participates in several larger workflows:
 - `query -o gfa:syng...` converts query-selected SYNG walks into local GFA.
   `gfa:syng-local...` extracts query-selected sequence, builds a fresh local
   SYNG index, and then materializes GFA.
-- `genotype cos` and `genotype-infer` use SYNG query/map evidence as graph-feature
+- `genotype` uses SYNG query/map evidence as graph-feature
   vectors. The implemented scorer is cosine over syncmer-node or graph-node
   features; it is not a probabilistic imputation engine.
 
@@ -552,17 +552,17 @@ prefix, and points to the pack and optional GAF read-walk file. `proj` requires
 `impg read-index` is adjacent but separate: it builds a sampled node-major
 read-to-syncmer inverted index (`.r2s.meta`, `.r2s.sample`, `.r2s.post`) from
 reads and a SYNG dictionary. It is not required by `query`, `map`, or
-`genotype cos`.
+`genotype`.
 
 ## Genotype And Infer Interaction
 
-Implemented SYNG genotype is the `genotype cos` / `cosigt` path in
+The scoring of `impg genotype` on a SYNG index is in
 `src/commands/genotype.rs`.
 
 For a SYNG backend:
 
 1. Load the SYNG index and sample pack.
-2. Parse `--target-range`.
+2. Take each region (`-r`, `--target-bed`, `--partitions`, or discovered partitions).
 3. Discover haplotype candidates with `query_region_with_anchors_ext`.
 4. In `spanning` mode, group all hits by `(path, strand)`, merge to the
    candidate hull, deduplicate anchors, then require `--min-anchors` and
@@ -583,23 +583,19 @@ not use mapping quality, read likelihoods, node length normalization in the
 SYNG-node backend, orientation-aware cosine components, or a haplotype-copy
 HMM.
 
-`genotype cos` also has a graph backend that can consume a GFA, render bundle,
-or dynamically built query graph plus graph-projected pack evidence. That is a
+`genotype -a` also takes a GFA (or a render bundle, or a dynamically built query
+graph) plus graph-projected pack evidence. That is a
 different feature space (`gfa-segment` or `variation-graph-node`) and is
 documented in the genotype architecture notes.
 
-`impg genotype-infer` reuses the SYNG local cosine scorer. It can type one range,
-target BED rows, partition BED rows, or internally discovered SYNG partitions.
-It then optionally stitches local calls into a mosaic with a beam search.
+`src/commands/infer.rs` runs the local cosine scorer on each region and optionally stitches local calls into a mosaic with a beam search.
 
-Implemented infer relationships:
+Implemented relationships:
 
-- Local call rows use the same pack coverage, candidate discovery, candidate
-  top-k, cosine combination search, and QV behavior as `genotype cos`.
 - If `--proj` or `--gaf` provides GAF read walks, infer can build read-walk
   evidence for stitching and optional mosaic/FASTA/GFA emission.
-- GAF read-walk evidence does not change the local cosine rows unless stitching
-  or mosaic emission is active.
+- The adjacent node pairs of the GAF read walks also enter the local cosine
+  (`--no-edge-features` leaves them out).
 - With `qp:B:I` query positions, infer can compute SYNG GBWT MEMs over signed
   read walks and candidate walks; without positions, it falls back to
   whole-walk orientation/LIS-style support.
@@ -907,13 +903,13 @@ impg map \
   --pack-compression-level 12 \
   -t 32
 
-impg genotype cos \
+impg genotype \
   -a /home/erikg/hprcv2/HPRC_r2_assemblies_0.6.1.syng \
   --proj sample.proj \
   -r GRCh38#0#chr6:31891045-32123783 \
   --ploidy 2 --top-n 20
 
-impg genotype-infer \
+impg genotype \
   -a /home/erikg/hprcv2/HPRC_r2_assemblies_0.6.1.syng \
   --proj sample.proj \
   --partitions partitions.bed \
@@ -965,9 +961,10 @@ Be explicit about validation scope:
   not assign reads to genomic intervals.
 - Pack evidence is distinct-node-per-read support. It is not base depth, not
   mapping-quality weighted, and not occurrence-count depth within a read.
-- `genotype cos` and `genotype-infer` are implemented scoring/inference tools over
-  graph-feature vectors, but they are not full pangenome imputation. Read-walk
-  GAF evidence currently affects stitching/mosaic paths, not local cosine rows.
+- `genotype` is an implemented scoring/inference tool over
+  graph-feature vectors, but it is not full pangenome imputation. Read-walk
+  GAF evidence enters the local cosine only as adjacent node pairs. The order of
+  a whole walk affects only stitching/mosaic paths.
 - Ambiguous bases are mapped to `A` during syncmer extraction. Graph GFA gap
   materialization can preserve or cut `N` in fetched gap DNA, but syncmer
   selection itself follows the SYNG numeric-base convention.

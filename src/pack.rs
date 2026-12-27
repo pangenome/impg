@@ -186,7 +186,7 @@ pub fn write_binary<W: Write>(
 }
 
 pub fn read(path: &str) -> io::Result<Coverage> {
-    let mut file = File::open(path)?;
+    let mut file = File::open(path).map_err(|e| io::Error::new(e.kind(), format!("pack '{path}': {e}")))?;
     let mut magic = [0u8; 8];
     let n = file.read(&mut magic)?;
     if n == BINARY_MAGIC.len() && &magic == BINARY_MAGIC {

@@ -118,9 +118,9 @@ struct SegmentInfo {
 }
 
 #[derive(Debug, Clone)]
-struct GafWalkStep {
-    segment_name: String,
-    orientation: char,
+pub(crate) struct GafWalkStep {
+    pub(crate) segment_name: String,
+    pub(crate) orientation: char,
 }
 
 #[derive(Debug, Default)]
@@ -171,7 +171,7 @@ fn parse_p_token(token: &str, line_no: usize) -> io::Result<GafWalkStep> {
     })
 }
 
-fn parse_gaf_walk(path_field: &str, line_no: usize) -> io::Result<Vec<GafWalkStep>> {
+pub(crate) fn parse_gaf_walk(path_field: &str, line_no: usize) -> io::Result<Vec<GafWalkStep>> {
     if path_field.is_empty() || path_field == "*" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

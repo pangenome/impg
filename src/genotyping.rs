@@ -395,7 +395,7 @@ fn run_dense_cosine_search<W: FeatureWeight>(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "genotype combination search exceeded --max-combinations ({})",
+                            "genotype combination search exceeded --max-combinations ({}), keep fewer candidates with --candidate-top-k",
                             self.max_combinations
                         ),
                     ));
