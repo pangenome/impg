@@ -222,7 +222,7 @@ impl impg_index::ImpgIndex for SeqIndexWrapper {
     fn get_or_load_tree(
         &self,
         _: u32,
-    ) -> Option<std::sync::Arc<coitrees::BasicCOITree<impg::QueryMetadata, u32>>> {
+    ) -> Option<std::sync::Arc<impg::AlignmentTree>> {
         None
     }
 
@@ -626,7 +626,7 @@ impl impg_index::ImpgIndex for SyngImpgWrapper {
     fn get_or_load_tree(
         &self,
         _: u32,
-    ) -> Option<std::sync::Arc<coitrees::BasicCOITree<impg::QueryMetadata, u32>>> {
+    ) -> Option<std::sync::Arc<impg::AlignmentTree>> {
         // Syng has no alignment interval tree. Returning None is correct —
         // callers that need this (partition / similarity / stats on PAF)
         // should dispatch via `query()` instead.

@@ -29,8 +29,8 @@ smoothing.
 
 `impg` uses [coitrees](https://github.com/dcjones/coitrees) (cache-oblivious
 interval trees) for fast range lookup and stores, per alignment, the file it
-came from and where the record sits in it: a byte offset for PAF, a record index
-for `.1aln` and `.tpa`. No CIGAR and no sequence is copied into the index. A
+came from and where the record sits in it: a byte offset for PAF and `.tpa`, a
+record index for `.1aln`. No CIGAR and no sequence is copied into the index. A
 projection reads the CIGARs it needs from PAF on demand; for `.1aln` and `.tpa` it
 rebuilds the CIGAR by realigning the sequences between tracepoints, so those
 formats need `--sequence-files` (except in `--approximate` mode). The result is
@@ -348,7 +348,7 @@ The index records the alignment file list it was built from, in order, with each
 file's size, and refuses to load with a different list or order: a reordered
 list would read CIGAR offsets from the wrong file. Indexes written by impg
 before this check carry no list and load with a warning. The format is
-`IMPGIDX4`.
+`IMPGIDX6`.
 
 Bgzipped PAFs work natively (`impg` reads `.paf.gz`); optionally
 `bgzip -r alignments.paf.gz` creates a `.gzi` sidecar to speed up the

@@ -1,9 +1,8 @@
 //! Deterministic work-count fixtures for the real partition scheduler.
 use super::*;
-use crate::impg::{AdjustedInterval, QueryMetadata};
+use crate::impg::{AdjustedInterval, AlignmentTree};
 use crate::seqidx::SequenceIndex as NameIndex;
 use crate::subset_filter::SubsetFilter;
-use coitrees::BasicCOITree;
 use std::sync::{Arc, Mutex};
 
 type Window = (u32, i32, i32);
@@ -142,7 +141,7 @@ impl ImpgIndex for CountingIndex {
     ) -> io::Result<Vec<AdjustedInterval>> {
         self.dispatch(target_id, range_start, range_end, masked_regions)
     }
-    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<AlignmentTree>> {
         None
     }
     fn target_ids(&self) -> Vec<u32> {

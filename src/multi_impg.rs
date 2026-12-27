@@ -7,13 +7,13 @@
 use crate::forest_map::ForestMap;
 use crate::impg::{
     compact_sorted_ranges, compose_orientation, edge_key, make_self_interval, read_index_header,
-    AdjustedInterval, CigarOp, EdgeKey, Impg, QueryMetadata, QueueRangeItem, SortedRanges,
+    AdjustedInterval, AlignmentTree, CigarOp, EdgeKey, Impg, QueryMetadata, QueueRangeItem, SortedRanges,
 };
 use crate::impg_index::{push_raw_alignments, ImpgIndex, RawAlignmentInterval};
 use crate::seqidx::SequenceIndex;
 use crate::sequence_index::UnifiedSequenceIndex;
 use crate::subset_filter::SubsetFilter;
-use coitrees::{BasicCOITree, Interval};
+use coitrees::Interval;
 use log::{debug, info, warn};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -747,7 +747,7 @@ impl ImpgIndex for MultiImpg {
         ))
     }
 
-    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<BasicCOITree<QueryMetadata, u32>>> {
+    fn get_or_load_tree(&self, target_id: u32) -> Option<Arc<AlignmentTree>> {
         // For MultiImpg, we can't return a single tree since multiple indices
         // may have data for the same target. Return None and let callers use query().
         // This is only used by stats and similarity commands which may need adaptation.
