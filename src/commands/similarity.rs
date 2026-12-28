@@ -873,8 +873,8 @@ fn calculate_pairwise_intersection(seq_a: &[u8], seq_b: &[u8]) -> AlignmentCount
 
 // General case for comparing groups of sequences. Classifies each MSA column into one of
 // four states based on which groups have at least one non-gap base:
-//   * Both groups present → scale matches/mismatches by min(g_a_count, g_b_count) so the
-//     per-column contribution equals the effective coverage of the smaller group.
+//   * Both groups present → each base pairs with at most one equal base of the other group, and
+//     matches plus mismatches equal the number of bases of the smaller group.
 //   * Exactly one group present → part of an indel run at the group level.
 //   * Both fully gapped → ignored (no alignment signal for this pair).
 // Gap events are counted at transitions *into* a group-level indel state.
@@ -902,115 +902,30 @@ fn calculate_group_intersection(
     let mut gap_events = 0usize;
     let mut prev_state: Option<ColState> = None;
 
+    let mut unpaired: Vec<u8> = Vec::with_capacity(group_b_indices.len());
+
     for pos in 0..msa_len {
-        let mut a_counts = [0usize; 5]; // A, C, G, T, N
-        let mut b_counts = [0usize; 5];
+        unpaired.clear();
+        unpaired.extend(group_b_indices.iter().map(|&i| msa_bytes[i][pos]).filter(|&b| b != b'-'));
+        let group_b_count = unpaired.len();
         let mut group_a_count = 0usize;
-        let mut group_b_count = 0usize;
-        let mut non_acgtn = false;
-
-        for &idx_a in group_a_indices {
-            match msa_bytes[idx_a][pos] {
-                b'-' => {}
-                b'A' => {
-                    a_counts[0] += 1;
-                    group_a_count += 1;
-                }
-                b'C' => {
-                    a_counts[1] += 1;
-                    group_a_count += 1;
-                }
-                b'G' => {
-                    a_counts[2] += 1;
-                    group_a_count += 1;
-                }
-                b'T' => {
-                    a_counts[3] += 1;
-                    group_a_count += 1;
-                }
-                b'N' => {
-                    a_counts[4] += 1;
-                    group_a_count += 1;
-                }
-                _ => {
-                    non_acgtn = true;
-                    break;
-                }
+        let mut matches = 0usize;
+        // A base of A pairs with at most one equal base of B
+        for base in group_a_indices.iter().map(|&i| msa_bytes[i][pos]).filter(|&b| b != b'-') {
+            group_a_count += 1;
+            if let Some(k) = unpaired.iter().position(|&b| b == base) {
+                unpaired.swap_remove(k);
+                matches += 1;
             }
         }
-        if !non_acgtn {
-            for &idx_b in group_b_indices {
-                match msa_bytes[idx_b][pos] {
-                    b'-' => {}
-                    b'A' => {
-                        b_counts[0] += 1;
-                        group_b_count += 1;
-                    }
-                    b'C' => {
-                        b_counts[1] += 1;
-                        group_b_count += 1;
-                    }
-                    b'G' => {
-                        b_counts[2] += 1;
-                        group_b_count += 1;
-                    }
-                    b'T' => {
-                        b_counts[3] += 1;
-                        group_b_count += 1;
-                    }
-                    b'N' => {
-                        b_counts[4] += 1;
-                        group_b_count += 1;
-                    }
-                    _ => {
-                        non_acgtn = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        let position_matches = if !non_acgtn {
-            a_counts[0] * b_counts[0]
-                + a_counts[1] * b_counts[1]
-                + a_counts[2] * b_counts[2]
-                + a_counts[3] * b_counts[3]
-                + a_counts[4] * b_counts[4]
-        } else {
-            let mut matches = 0usize;
-            group_a_count = 0;
-            group_b_count = 0;
-            for &idx_a in group_a_indices {
-                let byte_a = msa_bytes[idx_a][pos];
-                if byte_a == b'-' {
-                    continue;
-                }
-                group_a_count += 1;
-                for &idx_b in group_b_indices {
-                    let byte_b = msa_bytes[idx_b][pos];
-                    if byte_b != b'-' && byte_a == byte_b {
-                        matches += 1;
-                    }
-                }
-            }
-            for &idx_b in group_b_indices {
-                if msa_bytes[idx_b][pos] != b'-' {
-                    group_b_count += 1;
-                }
-            }
-            matches
-        };
 
         let state = match (group_a_count, group_b_count) {
             (0, 0) => ColState::BothGap,
             (0, _) => ColState::GapInA,
             (_, 0) => ColState::GapInB,
             (ga, gb) => {
-                let coverage = ga.min(gb);
-                let scaled_matches = position_matches.min(coverage);
-                let scaled_mismatches = coverage - scaled_matches;
-                total_matches += scaled_matches;
-                total_mismatches += scaled_mismatches;
+                total_matches += matches;
+                total_mismatches += ga.min(gb) - matches;
                 ColState::Aligned
             }
         };
@@ -1079,7 +994,7 @@ impl PcaResult {
 
 #[derive(Clone)]
 pub struct PolarizationData {
-    pub polarizer_indices: Vec<usize>, // One per PC component
+    pub polarizer_labels: Vec<String>, // One per PC component
     pub polarizer_signs: Vec<bool>,    // One per PC component
 }
 
@@ -1111,7 +1026,7 @@ fn polarize_pca_result(
     polarization_window: &[PolarizationData],
 ) -> io::Result<PolarizationData> {
     check_pca_finite(pca_result)?;
-    let mut polarizer_indices = Vec::new();
+    let mut polarizer_labels = Vec::new();
     let mut polarizer_signs = Vec::new();
 
     for pc_idx in 0..pca_result.n_components {
@@ -1145,82 +1060,41 @@ fn polarize_pca_result(
             pc_values[current_polarizer_idx]
         );
 
-        if polarization_window.is_empty()
-            || pc_idx >= polarization_window[0].polarizer_indices.len()
-        {
-            polarizer_indices.push(current_polarizer_idx);
-            polarizer_signs.push(pc_values[current_polarizer_idx] > 0.0);
-        } else {
-            // Find most frequent polarizer from previous windows
-            let mut polarizer_counts: std::collections::HashMap<usize, usize> =
-                std::collections::HashMap::new();
-            for prev_data in polarization_window {
-                if let Some(&prev_idx) = prev_data.polarizer_indices.get(pc_idx) {
-                    *polarizer_counts.entry(prev_idx).or_insert(0) += 1;
+        // Polarizers of the previous windows that this window has too, found by name
+        let labels = &pca_result.sample_labels;
+        let previous: Vec<(usize, bool)> = polarization_window
+            .iter()
+            .filter_map(|w| {
+                let label = w.polarizer_labels.get(pc_idx)?;
+                let idx = labels.iter().position(|l| l == label)?;
+                Some((idx, *w.polarizer_signs.get(pc_idx)?))
+            })
+            .collect();
+        let votes = |idx| previous.iter().filter(|p| p.0 == idx).count();
+
+        // The most frequent one decides, with equal counts the one of the nearest window
+        let should_flip = previous
+            .iter()
+            .max_by_key(|p| votes(p.0))
+            .is_some_and(|&(idx, _)| {
+                let sign = pc_values[idx] > 0.0;
+                let flips = previous.iter().filter(|p| p.0 == idx && p.1 != sign).count();
+                flips > votes(idx) / 2
+            });
+        polarizer_labels.push(labels[current_polarizer_idx].clone());
+        polarizer_signs.push((pc_values[current_polarizer_idx] > 0.0) != should_flip);
+        if should_flip {
+            debug!("Flipping all PC{} values", pc_idx + 1);
+            for coords in pca_result.coordinates.iter_mut() {
+                if let Some(val) = coords.get_mut(pc_idx) {
+                    *val *= -1.0;
                 }
-            }
-
-            let most_frequent_polarizer = polarizer_counts
-                .iter()
-                .max_by_key(|(_, &count)| count)
-                .map(|(&idx, _)| idx)
-                .unwrap();
-
-            // Determine flipping
-            let mut flip_votes = 0;
-            let mut total_votes = 0;
-
-            if current_polarizer_idx == most_frequent_polarizer {
-                let current_sign = pc_values[current_polarizer_idx] > 0.0;
-
-                for prev_data in polarization_window.iter() {
-                    if let Some(&prev_idx) = prev_data.polarizer_indices.get(pc_idx) {
-                        if prev_idx == current_polarizer_idx {
-                            if let Some(&prev_sign) = prev_data.polarizer_signs.get(pc_idx) {
-                                if current_sign != prev_sign {
-                                    flip_votes += 1;
-                                }
-                                total_votes += 1;
-                            }
-                        }
-                    }
-                }
-            } else if let Some(&value) = pc_values.get(most_frequent_polarizer) {
-                let current_sign_at_prev = value > 0.0;
-
-                for prev_data in polarization_window.iter() {
-                    if let Some(&prev_idx) = prev_data.polarizer_indices.get(pc_idx) {
-                        if prev_idx == most_frequent_polarizer {
-                            if let Some(&prev_sign) = prev_data.polarizer_signs.get(pc_idx) {
-                                if current_sign_at_prev != prev_sign {
-                                    flip_votes += 1;
-                                }
-                                total_votes += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let should_flip = total_votes > 0 && flip_votes > total_votes / 2;
-            if should_flip {
-                debug!("Flipping all PC{} values", pc_idx + 1);
-                for coords in pca_result.coordinates.iter_mut() {
-                    if let Some(val) = coords.get_mut(pc_idx) {
-                        *val *= -1.0;
-                    }
-                }
-                polarizer_indices.push(current_polarizer_idx);
-                polarizer_signs.push(pc_values[current_polarizer_idx] <= 0.0);
-            } else {
-                polarizer_indices.push(current_polarizer_idx);
-                polarizer_signs.push(pc_values[current_polarizer_idx] > 0.0);
             }
         }
     }
 
     Ok(PolarizationData {
-        polarizer_indices,
+        polarizer_labels,
         polarizer_signs,
     })
 }
@@ -1542,6 +1416,28 @@ mod tests {
         assert_eq!(group_res.matches, 2); // col 0 ('A') and col 3 ('T')
         assert_eq!(group_res.mismatches, 1); // col 1 ('C' vs 'G')
         assert_eq!(group_res.gap_events, 1); // col 2 ('-' vs 'N')
+
+        // Copies A and A against A and C: one pair of equal bases, one mismatch
+        let copies = vec![b"A".to_vec(), b"A".to_vec(), b"A".to_vec(), b"C".to_vec()];
+        let res = calculate_group_intersection(&copies, &[0, 1], &[2, 3]);
+        assert_eq!((res.matches, res.mismatches), (1, 1));
+    }
+
+    #[test]
+    fn the_sign_follows_the_nearest_window_by_name() {
+        let window = |labels: &[&str], values: &[f32]| PcaResult {
+            coordinates: values.iter().map(|&v| vec![v]).collect(),
+            eigenvalues: vec![1.0],
+            explained_variance_ratio: vec![1.0],
+            sample_labels: labels.iter().map(|l| l.to_string()).collect(),
+            n_components: 1,
+        };
+        let first = polarize_pca_result(&mut window(&["a", "b", "c"], &[2.0, 1.0, -1.0]), &[]).unwrap();
+        let second = polarize_pca_result(&mut window(&["a", "b", "c"], &[0.5, 1.0, -2.0]), &[]).unwrap();
+        // One vote for a and one for c, and c has another position here
+        let mut third = window(&["b", "c"], &[-1.0, 0.5]);
+        polarize_pca_result(&mut third, &[first, second]).unwrap();
+        assert_eq!(third.coordinates, [[1.0], [-0.5]]);
     }
 
     #[test]
@@ -1571,7 +1467,7 @@ mod tests {
         empty.n_components = 0;
         assert!(polarize_pca_result(&mut empty, &[])
             .unwrap()
-            .polarizer_indices
+            .polarizer_labels
             .is_empty());
         polarize_pca_result_with_guides(&mut [], &[]).unwrap();
 
