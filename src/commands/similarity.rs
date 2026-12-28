@@ -858,7 +858,10 @@ fn calculate_pairwise_intersection(seq_a: &[u8], seq_b: &[u8]) -> AlignmentCount
         if is_new_indel_run {
             gap_events += 1;
         }
-        prev_state = Some(state);
+        // A column where both have a gap does not end the indel run
+        if state != ColState::BothGap {
+            prev_state = Some(state);
+        }
     }
 
     AlignmentCounts {
@@ -1017,7 +1020,10 @@ fn calculate_group_intersection(
         if is_new_indel_run {
             gap_events += 1;
         }
-        prev_state = Some(state);
+        // A column where both have a gap does not end the indel run
+        if state != ColState::BothGap {
+            prev_state = Some(state);
+        }
     }
 
     AlignmentCounts {
@@ -1536,6 +1542,13 @@ mod tests {
         assert_eq!(group_res.matches, 2); // col 0 ('A') and col 3 ('T')
         assert_eq!(group_res.mismatches, 1); // col 1 ('C' vs 'G')
         assert_eq!(group_res.gap_events, 1); // col 2 ('-' vs 'N')
+    }
+
+    #[test]
+    fn a_gap_counts_once_when_another_sequence_has_bases_inside_it() {
+        let msa = vec![b"ACG-TAC".to_vec(), b"A-----C".to_vec(), b"ACGTTAC".to_vec()];
+        assert_eq!(calculate_pairwise_intersection(&msa[0], &msa[1]).gap_events, 1);
+        assert_eq!(calculate_group_intersection(&msa, &[0], &[1]).gap_events, 1);
     }
 
     #[test]
