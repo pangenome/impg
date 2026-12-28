@@ -50,6 +50,11 @@ impl HaplotypeCandidate {
         pieces
     }
 
+    /// One value per piece, with ';' between the pieces
+    fn joined(&self, value: impl Fn(&Self) -> String) -> String {
+        self.pieces().into_iter().map(value).collect::<Vec<_>>().join(";")
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_test(path_name: &str, start: u64, end: u64, strand: char) -> Self {
         Self {
@@ -943,9 +948,10 @@ pub(crate) trait CosigtCandidate {
     fn strand(&self) -> char;
     fn anchors(&self) -> usize;
     fn query_span_fraction(&self) -> f64;
-    /// Called sequence, with ';' between the contigs of a broken allele
-    fn region(&self) -> String {
-        format_candidate_region_parts(self.path_name(), self.start(), self.end(), self.strand())
+    /// Path, called sequence, anchors and span fraction, with ';' between the contigs of a broken allele
+    fn columns(&self) -> [String; 4] {
+        let region = format_candidate_region_parts(self.path_name(), self.start(), self.end(), self.strand());
+        [self.path_name().to_string(), region, self.anchors().to_string(), format!("{:.6}", self.query_span_fraction())]
     }
     fn raw_features(&self) -> &[(u32, u64)];
     fn scoring_features(&self) -> &[(u32, Self::Weight)];
@@ -955,9 +961,13 @@ pub(crate) trait CosigtCandidate {
 
 impl CosigtCandidate for HaplotypeCandidate {
     type Weight = u64;
-    fn region(&self) -> String {
-        let pieces = self.pieces().into_iter();
-        pieces.map(|c| format_candidate_region_parts(&c.path_name, c.start, c.end, c.strand)).collect::<Vec<_>>().join(";")
+    fn columns(&self) -> [String; 4] {
+        [
+            self.joined(|c| c.path_name.clone()),
+            self.joined(|c| format_candidate_region_parts(&c.path_name, c.start, c.end, c.strand)),
+            self.joined(|c| c.anchors.to_string()),
+            self.joined(|c| format!("{:.6}", c.query_span_fraction)),
+        ]
     }
     fn path_name(&self) -> &str {
         &self.path_name
@@ -1108,28 +1118,10 @@ pub(crate) fn format_combination_columns<C: CosigtCandidate>(
     candidates: &[C],
     combination: &[usize],
 ) -> (String, String, String, String) {
-    let haplotypes: Vec<&str> = combination
-        .iter()
-        .map(|&idx| candidates[idx].path_name())
-        .collect();
-    let regions: Vec<String> = combination
-        .iter()
-        .map(|&idx| candidates[idx].region())
-        .collect();
-    let anchors: Vec<String> = combination
-        .iter()
-        .map(|&idx| candidates[idx].anchors().to_string())
-        .collect();
-    let spans: Vec<String> = combination
-        .iter()
-        .map(|&idx| format!("{:.6}", candidates[idx].query_span_fraction()))
-        .collect();
-    (
-        haplotypes.join(","),
-        regions.join(","),
-        anchors.join(","),
-        spans.join(","),
-    )
+    let columns: Vec<_> = combination.iter().map(|&idx| candidates[idx].columns()).collect();
+    let [haplotypes, regions, anchors, spans] =
+        [0, 1, 2, 3].map(|k| columns.iter().map(|c| c[k].as_str()).collect::<Vec<_>>().join(","));
+    (haplotypes, regions, anchors, spans)
 }
 
 /// Columns of the call table of `impg genotype`, the same for a SYNG index and a GFA.
@@ -1456,17 +1448,15 @@ pub fn write_syng_cosigt_report<W: Write>(
             candidate_sample_overlap(candidate, counts, weight);
         writeln!(
             out,
-            "{}\t{}\t{}:{}-{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{}\t{}\t{:.3}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{}\t{}\t{:.3}",
             idx,
-            candidate.path_name,
-            candidate.path_name,
-            candidate.start,
-            candidate.end,
-            candidate.start,
-            candidate.end,
-            candidate.strand,
-            candidate.anchors,
-            candidate.query_span_fraction,
+            candidate.joined(|c| c.path_name.clone()),
+            candidate.joined(|c| format!("{}:{}-{}", c.path_name, c.start, c.end)),
+            candidate.joined(|c| c.start.to_string()),
+            candidate.joined(|c| c.end.to_string()),
+            candidate.joined(|c| c.strand.to_string()),
+            candidate.joined(|c| c.anchors.to_string()),
+            candidate.joined(|c| format!("{:.6}", c.query_span_fraction)),
             candidate.features.len(),
             total_mass,
             candidate.features.len(),
@@ -1486,13 +1476,14 @@ pub fn write_syng_cosigt_report<W: Write>(
         "candidate_index\tpath\tnode_id\tsample_count\tcandidate_count\tdot_contribution"
     )?;
     for (idx, candidate) in result.candidates.iter().enumerate() {
+        let path = candidate.joined(|c| c.path_name.clone());
         for &(node_id, candidate_count) in &candidate.features {
             let sample_count = counts.get(&node_id).copied().unwrap_or(0);
             let dot_contribution = sample_count as f64 * candidate_count as f64 * weight(node_id);
             writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{:.9}",
-                idx, candidate.path_name, name(node_id), sample_count, candidate_count, dot_contribution,
+                idx, path, name(node_id), sample_count, candidate_count, dot_contribution,
             )?;
         }
     }
@@ -3748,6 +3739,7 @@ mod tests {
         assert_eq!(names(&candidates), ["A#1#chr1", "B#1#chr1", "B#1#chr2", "C#1#ctg1", "D#1#ctg1", "E#1#ctg2"]);
         assert_eq!(names(&candidates[3].rest), ["C#1#ctg2", "C#1#ctg3"]);
         assert_eq!(names(&candidates[5].rest), ["E#1#ctg1"]);
+        assert_eq!(candidates[5].columns()[0].split(';').count(), 2);
         assert!(uses_two_copies_of_one_haplotype(&candidates, &[1, 2]));
         assert!(!uses_two_copies_of_one_haplotype(&candidates, &[0, 1]));
     }

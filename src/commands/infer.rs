@@ -119,6 +119,8 @@ struct CandidateKey {
 #[derive(Debug, Clone, Copy)]
 struct WalkOccurrence {
     key: CandidateKey,
+    /// Contig of the candidate
+    piece: u32,
     position: u32,
 }
 
@@ -947,10 +949,10 @@ struct ReadMatch {
 fn add_consistent_hits(
     counts: &mut FxHashMap<CandidateKey, ReadMatch>,
     walk_index: &FxHashMap<i32, Vec<WalkOccurrence>>,
-    candidate_walks: &[Vec<&[syng::SyngWalkStep]>],
+    candidate_walks: &[Vec<Vec<&[syng::SyngWalkStep]>>],
     read_walk: &[syng::SyngWalkStep],
     resync_bp: u64,
-    seen: &mut FxHashSet<(CandidateKey, u32, u32)>,
+    seen: &mut FxHashSet<(CandidateKey, u32, u32, u32)>,
     matched: &mut Vec<(u32, u32)>,
 ) {
     seen.clear();
@@ -960,10 +962,11 @@ fn add_consistent_hits(
         };
         for occurrence in occurrences {
             let key = occurrence.key;
-            if seen.contains(&(key, i as u32, occurrence.position)) {
+            let piece = occurrence.piece;
+            if seen.contains(&(key, piece, i as u32, occurrence.position)) {
                 continue;
             }
-            let cand = candidate_walks[key.call_idx][key.candidate_idx];
+            let cand = candidate_walks[key.call_idx][key.candidate_idx][piece as usize];
             let shared = consistent_overlap(
                 read_walk,
                 cand,
@@ -972,7 +975,7 @@ fn add_consistent_hits(
                 resync_bp,
                 matched,
             );
-            seen.extend(matched.iter().map(|&(r, c)| (key, r, c)));
+            seen.extend(matched.iter().map(|&(r, c)| (key, piece, r, c)));
             if let Some(shared) = shared {
                 let (lo, hi) = matched
                     .iter()
@@ -1003,14 +1006,14 @@ fn build_read_walk_evidence(
     read_resync_bp: u64,
 ) -> io::Result<ReadWalkEvidence> {
     let mut walk_index: FxHashMap<i32, Vec<WalkOccurrence>> = FxHashMap::default();
-    let candidate_walks: Vec<Vec<&[syng::SyngWalkStep]>> = call_sets
+    let candidate_walks: Vec<Vec<Vec<&[syng::SyngWalkStep]>>> = call_sets
         .iter()
         .map(|call_set| {
             call_set.output.as_ref().map_or_else(Vec::new, |output| {
                 output
                     .candidates
                     .iter()
-                    .map(|c| c.oriented_walk.as_slice())
+                    .map(|c| c.pieces().into_iter().map(|p| p.oriented_walk.as_slice()).collect())
                     .collect()
             })
         })
@@ -1019,19 +1022,22 @@ fn build_read_walk_evidence(
         let Some(output) = &call_set.output else {
             continue;
         };
-        for (candidate_idx, candidate) in output.candidates.iter().enumerate() {
+        for candidate_idx in 0..output.candidates.len() {
             let key = CandidateKey {
                 call_idx,
                 candidate_idx,
             };
-            for (position, &node) in candidate.oriented_walk.iter().enumerate() {
-                walk_index
-                    .entry(node.signed_node)
-                    .or_default()
-                    .push(WalkOccurrence {
-                        key,
-                        position: position as u32,
-                    });
+            for (piece, walk) in candidate_walks[call_idx][candidate_idx].iter().enumerate() {
+                for (position, node) in walk.iter().enumerate() {
+                    walk_index
+                        .entry(node.signed_node)
+                        .or_default()
+                        .push(WalkOccurrence {
+                            key,
+                            piece: piece as u32,
+                            position: position as u32,
+                        });
+                }
             }
         }
     }
@@ -1041,6 +1047,7 @@ fn build_read_walk_evidence(
                 .call_idx
                 .cmp(&b.key.call_idx)
                 .then(a.key.candidate_idx.cmp(&b.key.candidate_idx))
+                .then(a.piece.cmp(&b.piece))
                 .then(b.position.cmp(&a.position))
         });
     }
@@ -1059,7 +1066,7 @@ fn build_read_walk_evidence(
     let mut reverse_steps = Vec::new();
     let mut read_steps = Vec::new();
     let mut walk_counts: FxHashMap<CandidateKey, ReadMatch> = FxHashMap::default();
-    let mut seen: FxHashSet<(CandidateKey, u32, u32)> = FxHashSet::default();
+    let mut seen: FxHashSet<(CandidateKey, u32, u32, u32)> = FxHashSet::default();
     let mut matched: Vec<(u32, u32)> = Vec::new();
 
     loop {

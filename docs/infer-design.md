@@ -205,6 +205,9 @@ The first output is a TSV of allele calls over ranges:
 #rank  partition  chrom  start  end  method  ploidy  similarity  qv  haplotypes  regions  candidate_anchors  candidate_span_fractions  status
 ```
 
+A haplotype that several contigs divide is scored with all of them, and its path,
+region, anchors and span fraction hold one value per contig, separated by ';'.
+
 Each row is a local genotype state. Adjacent rows with compatible inferred
 haplotypes can later be merged into longer genome segments.
 
