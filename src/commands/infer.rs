@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::commands::{genotype, graph, partition, with_path};
-use crate::genotyping::FeatureSpace;
+use crate::genotyping::{FeatureSpace, ScoringMethod};
 use crate::graph::reverse_complement;
 use crate::pack;
 use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
@@ -546,6 +546,7 @@ fn write_local_infer_output<W: Write>(
     }
     genotype::write_call_header(
         out,
+        ScoringMethod::Cos,
         FeatureSpace::SyngSyncmerNode.as_str(),
         call_sets.len(),
         config.ploidy,
@@ -555,9 +556,10 @@ fn write_local_infer_output<W: Write>(
         let t = &call_set.target;
         let region = format!("{}\t{}\t{}\t{}", t.partition, t.chrom, t.start, t.end);
         match &call_set.output {
-            Some(r) => genotype::write_call_rows(out, &region, r.ploidy, &r.candidates, &r.results[..r.results.len().min(config.top_n)])?,
+            Some(r) => genotype::write_call_rows(out, ScoringMethod::Cos, &region, r.ploidy, &r.candidates, &r.results[..r.results.len().min(config.top_n)])?,
             None => genotype::write_no_call_row(
                 out,
+                ScoringMethod::Cos,
                 &region,
                 config.ploidy,
                 call_set.error.as_deref().unwrap_or("unknown error"),

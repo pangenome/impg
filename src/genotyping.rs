@@ -57,6 +57,7 @@ impl EvidenceBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScoringMethod {
     Cos,
+    ReadPairs,
     CountLikelihood,
     AlignmentLikelihood,
     LearnedLocalEmission,
@@ -67,6 +68,7 @@ impl ScoringMethod {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cos => "cos",
+            Self::ReadPairs => "read-pairs",
             Self::CountLikelihood => "count-likelihood",
             Self::AlignmentLikelihood => "alignment-likelihood",
             Self::LearnedLocalEmission => "learned-local-emission",
@@ -77,11 +79,23 @@ impl ScoringMethod {
     pub fn metric_str(self) -> &'static str {
         match self {
             Self::Cos => "cosine",
+            Self::ReadPairs => "expected-right-haplotypes",
             Self::CountLikelihood => "count-likelihood",
             Self::AlignmentLikelihood => "alignment-likelihood",
             Self::LearnedLocalEmission => "learned-local-emission",
             Self::GbwtImputation => "gbwt-imputation",
         }
+    }
+}
+
+/// -10 log10(1 - similarity), 999 for 1
+pub fn similarity_qv(similarity: f64) -> f64 {
+    if similarity >= 1.0 {
+        999.0
+    } else if similarity <= 0.0 {
+        0.0
+    } else {
+        -10.0 * (1.0 - similarity).log10()
     }
 }
 
@@ -190,18 +204,10 @@ fn finalize_combination_score(
         sample_norm,
         genotype_norm_sq,
     )?;
-    let qv = if similarity >= 1.0 {
-        999.0
-    } else if similarity <= 0.0 {
-        0.0
-    } else {
-        -10.0 * (1.0 - similarity).log10()
-    };
-
     Ok(CombinationScore {
         combination: combination.to_vec(),
         similarity,
-        qv,
+        qv: similarity_qv(similarity),
         dot,
         sample_norm,
         genotype_norm,
