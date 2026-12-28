@@ -1176,9 +1176,10 @@ fn transition_between(
     let candidate = |key: CandidateKey| {
         &call_sets[key.call_idx].output.as_ref().expect("mosaic step has output").candidates[key.candidate_idx]
     };
+    let (last, first) = (candidate(prev).pieces(), candidate(curr).pieces());
     let (kind, cost) = phase_transition(
-        candidate(prev),
-        candidate(curr),
+        last[last.len() - 1],
+        first[0],
         config.switch_penalty,
         config.stitch_gap,
     );
@@ -1370,30 +1371,32 @@ fn write_mosaic_tsv(
             let transition = transition_for_phase(step, phase);
             let key = CandidateKey { call_idx: step.call_idx, candidate_idx };
             let read_emission = candidate_read_emission(read_evidence, key, config.read_link_weight);
-            writeln!(
-                out,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
-                phase,
-                call_set.target.partition,
-                call_set.target.chrom,
-                call_set.target.start,
-                call_set.target.end,
-                candidate.path_name,
-                candidate.start,
-                candidate.end,
-                candidate.strand,
-                step.state.result_idx + 1,
-                result.similarity,
-                result.qv,
-                transition.kind.as_str(),
-                transition.cost,
-                transition.read_link_reads,
-                transition.read_link_anchors,
-                transition.read_link_reward,
-                read_emission.read_weight,
-                read_emission.anchor_weight,
-                read_emission.reward,
-            )?;
+            for piece in candidate.pieces() {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.9}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
+                    phase,
+                    call_set.target.partition,
+                    call_set.target.chrom,
+                    call_set.target.start,
+                    call_set.target.end,
+                    piece.path_name,
+                    piece.start,
+                    piece.end,
+                    piece.strand,
+                    step.state.result_idx + 1,
+                    result.similarity,
+                    result.qv,
+                    transition.kind.as_str(),
+                    transition.cost,
+                    transition.read_link_reads,
+                    transition.read_link_anchors,
+                    transition.read_link_reward,
+                    read_emission.read_weight,
+                    read_emission.anchor_weight,
+                    read_emission.reward,
+                )?;
+            }
         }
     }
     out.flush()
@@ -1455,16 +1458,20 @@ fn stitched_records(
                 let chrom = if one_chrom { String::new() } else { format!("_{}", target(step).chrom) };
                 records.push((format!("impg_phase_{phase}{chrom}"), Vec::new()));
             }
-            let (start, end) = match (kind, candidate.strand) {
-                (TransitionKind::Continue, '-') => (candidate.start, written.0),
-                (TransitionKind::Continue, _) => (written.1, candidate.end),
-                _ => (candidate.start, candidate.end),
-            };
-            if start < end {
-                written = (start, end);
-                let seq = fetch_candidate_sequence(sequence_index, candidate, start, end)?;
-                let (_, segments) = records.last_mut().expect("a mosaic begins with a start");
-                segments.push((format!("phase{phase}_{step_idx}"), kind, seq));
+            for (i, piece) in candidate.pieces().into_iter().enumerate() {
+                let kind = if i == 0 { kind } else { TransitionKind::Uncertain };
+                let (start, end) = match (kind, piece.strand) {
+                    (TransitionKind::Continue, '-') => (piece.start, written.0),
+                    (TransitionKind::Continue, _) => (written.1, piece.end),
+                    _ => (piece.start, piece.end),
+                };
+                if start < end {
+                    written = (start, end);
+                    let seq = fetch_candidate_sequence(sequence_index, piece, start, end)?;
+                    let (_, segments) = records.last_mut().expect("a mosaic begins with a start");
+                    let name = if i == 0 { format!("phase{phase}_{step_idx}") } else { format!("phase{phase}_{step_idx}.{i}") };
+                    segments.push((name, kind, seq));
+                }
             }
         }
     }

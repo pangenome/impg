@@ -43,6 +43,13 @@ impl HaplotypeCandidate {
         std::iter::once(self).chain(&self.rest)
     }
 
+    /// The pieces in the order of the region
+    pub(crate) fn pieces(&self) -> Vec<&Self> {
+        let mut pieces: Vec<_> = self.parts().collect();
+        pieces.sort_by_key(|c| c.piece);
+        pieces
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_test(path_name: &str, start: u64, end: u64, strand: char) -> Self {
         Self {
@@ -868,7 +875,10 @@ fn collect_syng_candidates(
                     let part = (group.anchors[0].query_pos, group.anchors[group.anchors.len() - 1].query_pos + syncmer_len);
                     let (left, right) = (part.0.saturating_sub(region_start), region_end.saturating_sub(part.1));
                     let (before, after) = if strand == '-' { (right, left) } else { (left, right) };
-                    let piece = (group.start < before || path_length.saturating_sub(group.end) < after).then_some(part);
+                    let room = path_length.saturating_sub(group.end);
+                    // Bases that the contig has inside the region without anchors: a repeat near a contig end leaves many
+                    let lacks = before.min(group.start) + after.min(room);
+                    let piece = ((group.start < before || room < after) && lacks <= group.end - group.start).then_some(part);
                     let few = group.anchors.len() < min_anchors;
                     let short = !few && query_span_fraction < min_span_fraction;
                     few_anchors += usize::from(few);
@@ -933,6 +943,10 @@ pub(crate) trait CosigtCandidate {
     fn strand(&self) -> char;
     fn anchors(&self) -> usize;
     fn query_span_fraction(&self) -> f64;
+    /// Called sequence, with ';' between the contigs of a broken allele
+    fn region(&self) -> String {
+        format_candidate_region_parts(self.path_name(), self.start(), self.end(), self.strand())
+    }
     fn raw_features(&self) -> &[(u32, u64)];
     fn scoring_features(&self) -> &[(u32, Self::Weight)];
     fn single_similarity(&self) -> f64;
@@ -941,6 +955,10 @@ pub(crate) trait CosigtCandidate {
 
 impl CosigtCandidate for HaplotypeCandidate {
     type Weight = u64;
+    fn region(&self) -> String {
+        let pieces = self.pieces().into_iter();
+        pieces.map(|c| format_candidate_region_parts(&c.path_name, c.start, c.end, c.strand)).collect::<Vec<_>>().join(";")
+    }
     fn path_name(&self) -> &str {
         &self.path_name
     }
@@ -1096,10 +1114,7 @@ pub(crate) fn format_combination_columns<C: CosigtCandidate>(
         .collect();
     let regions: Vec<String> = combination
         .iter()
-        .map(|&idx| {
-            let c = &candidates[idx];
-            format_candidate_region_parts(c.path_name(), c.start(), c.end(), c.strand())
-        })
+        .map(|&idx| candidates[idx].region())
         .collect();
     let anchors: Vec<String> = combination
         .iter()
