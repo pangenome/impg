@@ -1,4 +1,4 @@
-use crate::commands::{graph, partition, syng2gfa};
+use crate::commands::{genotype, graph, partition, syng2gfa};
 use crate::graph::reverse_complement;
 use crate::render_bundle::{
     self, RenderBundlePaths, RenderManifest, RenderTranslationTables, RenderedPathRecord,
@@ -8,7 +8,7 @@ use crate::sequence_index::{SequenceIndex, UnifiedSequenceIndex};
 use crate::sequence_namespace::{SequenceNamespace, SourceInterval};
 use crate::syng::{self, SyngIndex};
 use log::{info, warn};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -371,29 +371,27 @@ fn collect_render_intervals(
         padding,
         extension,
     )?;
-    let mut seen = BTreeSet::new();
+    // One interval per copy, as in `impg genotype`. A hit outside the copies stays as it is
     let mut intervals = Vec::new();
-    for hit in hits {
-        if hit.end <= hit.start {
-            continue;
-        }
-        let key = (hit.genome.clone(), hit.start, hit.end, hit.strand);
-        if seen.insert(key.clone()) {
-            intervals.push(RenderInterval {
-                source_name: key.0,
-                start: key.1,
-                end: key.2,
-                strand: key.3,
-            });
-        }
+    for ((source_name, strand), path_hits) in genotype::unique_anchor_hits(&hits) {
+        let mut spans: Vec<(u64, u64)> = path_hits.iter().map(|hit| (hit.0, hit.1)).collect();
+        let copies = genotype::spanning_copies(path_hits, strand, (end - start) as u64, index.syncmer_length_bp() as u64);
+        spans.extend(copies.iter().map(|copy| (copy.start, copy.end)));
+        intervals.extend(spans.into_iter().map(|(start, end)| RenderInterval {
+            source_name: source_name.clone(),
+            start,
+            end,
+            strand,
+        }));
     }
     intervals.sort_by(|a, b| {
         a.source_name
             .cmp(&b.source_name)
             .then(a.start.cmp(&b.start))
-            .then(a.end.cmp(&b.end))
+            .then(b.end.cmp(&a.end))
             .then(a.strand.cmp(&b.strand))
     });
+    intervals.dedup_by(|inner, outer| inner.source_name == outer.source_name && inner.end <= outer.end);
     Ok(intervals)
 }
 

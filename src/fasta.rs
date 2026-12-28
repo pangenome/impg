@@ -5,8 +5,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 fn open_niffler_reader(path: &Path) -> io::Result<Box<dyn Read + Send>> {
-    let file = File::open(path)?;
-    let (reader, _format) = niffler::send::get_reader(Box::new(file)).map_err(|e| {
+    niffler_reader(Box::new(File::open(path)?), path)
+}
+
+fn niffler_reader(file: Box<dyn Read + Send>, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+    let (reader, _format) = niffler::send::get_reader(file).map_err(|e| {
         io::Error::other(format!(
             "Failed to open reader for '{}': {e}",
             path.display()
@@ -29,6 +32,17 @@ pub fn open_reader_with_capacity(
         capacity,
         open_niffler_reader(path)?,
     ))
+}
+
+/// Open reads or their alignments. The file can be empty, which niffler refuses.
+pub fn open_reads(path: &Path) -> io::Result<BufReader<Box<dyn Read + Send>>> {
+    let mut file = File::open(path)?;
+    let mut head = Vec::new();
+    (&mut file).take(5).read_to_end(&mut head)?;
+    let blank = head.len() < 5 && head.iter().all(u8::is_ascii_whitespace);
+    let file: Box<dyn Read + Send> = Box::new(io::Cursor::new(head).chain(file));
+    let reader = if blank { file } else { niffler_reader(file, path)? };
+    Ok(BufReader::with_capacity(8 * 1024 * 1024, reader))
 }
 
 /// Write a single FASTA record wrapped to 80 bases per line.

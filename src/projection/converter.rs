@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::commands::genotype::{parse_normalized_gfa, GraphContributionModel, GraphFeatureIdMode};
+use crate::commands::with_path;
 use crate::genotyping::FeatureSpace;
 
 use super::{PROJECTION_FORMAT, PROJECTION_VERSION};
@@ -60,7 +61,7 @@ pub struct GfaProjectionConfig<'a> {
     pub feature_id_mode: GraphFeatureIdMode,
     pub contribution_model: GraphContributionModel,
     pub read_contributions_path: Option<&'a Path>,
-    /// Also count each record's aligned bases on each segment divided by the number of records
+    /// Divide each record's aligned bases on each segment by the number of records
     /// with the same query name, start and end, as gafpack --weight-queries does
     pub weight_queries: bool,
     /// gafpack outputs: divide each node's bases by its length (gafpack --len-scale)
@@ -135,7 +136,7 @@ struct ProjectionCounts {
 fn create_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(with_path(parent))?;
         }
     }
     Ok(())
@@ -217,7 +218,7 @@ pub(crate) fn parse_gaf_walk(path_field: &str, line_no: usize) -> io::Result<Vec
 /// Number of GAF records per (query name, query start, query end), the key of gafpack --weight-queries.
 fn count_query_keys(gaf_path: &Path) -> io::Result<FxHashMap<(String, String, String), u32>> {
     let mut keys = FxHashMap::default();
-    let reader = crate::fasta::open_reader(gaf_path).map_err(|e| {
+    let reader = crate::fasta::open_reads(gaf_path).map_err(|e| {
         io::Error::new(e.kind(), format!("failed to open GAF '{}': {}", gaf_path.display(), e))
     })?;
     for line in reader.lines() {
@@ -257,7 +258,7 @@ fn project_gaf_records(
     } else {
         None
     };
-    let mut reader = crate::fasta::open_reader(gaf_path).map_err(|e| {
+    let mut reader = crate::fasta::open_reads(gaf_path).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("failed to open GAF '{}': {}", gaf_path.display(), e),
@@ -265,6 +266,7 @@ fn project_gaf_records(
     })?;
     let mut raw_line = String::new();
     let mut line_no = 0usize;
+    let mut unmapped = 0u64;
     let mut projection = ProjectionCounts {
         weighted_bp: (weight_queries || bases).then(FxHashMap::default),
         ..Default::default()
@@ -303,10 +305,14 @@ fn project_gaf_records(
             ));
         }
 
+        let path_field = &line[field_bounds[5].0..field_bounds[5].1];
+        if path_field == "*" {
+            unmapped += 1;
+            continue;
+        }
         projection.total_records += 1;
         let read_ordinal = projection.total_records;
         let read_name = &line[field_bounds[0].0..field_bounds[0].1];
-        let path_field = &line[field_bounds[5].0..field_bounds[5].1];
         let path_start = parse_u64_field(
             &line[field_bounds[7].0..field_bounds[7].1],
             "path_start",
@@ -411,6 +417,7 @@ fn project_gaf_records(
             projection.retained_records += 1;
         }
     }
+    log::info!("GAF '{}': {} records, {unmapped} unmapped records skipped", gaf_path.display(), projection.total_records);
 
     Ok(projection)
 }
@@ -449,7 +456,7 @@ fn write_gafpack(
         Box::new(BufWriter::new(io::stdout().lock()))
     } else {
         create_parent_dir(config.output_path)?;
-        Box::new(BufWriter::new(File::create(config.output_path)?))
+        Box::new(BufWriter::new(File::create(config.output_path).map_err(with_path(config.output_path))?))
     };
     let sample = config.gaf_path.display();
     if config.output_format == GfaProjectionOutputFormat::GafpackColumn {
@@ -483,12 +490,13 @@ fn write_typed_pack_tsv(
     path: &Path,
     counts: &FxHashMap<u32, u64>,
     weighted_bp: Option<&FxHashMap<u32, f64>>,
+    weight_queries: bool,
     graph_id: &str,
     feature_id_mode: &str,
     contribution_model: GraphContributionModel,
 ) -> io::Result<usize> {
     create_parent_dir(path)?;
-    let mut out = BufWriter::new(File::create(path)?);
+    let mut out = BufWriter::new(File::create(path).map_err(with_path(path))?);
     writeln!(out, "#feature_space\t{}", FeatureSpace::GfaSegment.as_str())?;
     writeln!(out, "#graph_id\t{}", graph_id)?;
     writeln!(out, "#feature_id_mode\t{}", feature_id_mode)?;
@@ -507,6 +515,7 @@ fn write_typed_pack_tsv(
             }
         }
         Some(weighted) => {
+            writeln!(out, "#weight_queries\t{weight_queries}")?;
             writeln!(out, "#node_id\tcount\tweighted_bp")?;
             for (feature_id, count) in &sorted {
                 writeln!(out, "{feature_id}\t{count}\t{}", weighted[feature_id])?;
@@ -550,7 +559,7 @@ fn publish_read_contributions(tmp: Option<tempfile::NamedTempFile>, path: Option
 
 fn write_manifest(path: &Path, manifest: &GfaProjectionManifest) -> io::Result<()> {
     create_parent_dir(path)?;
-    let file = File::create(path)?;
+    let file = File::create(path).map_err(with_path(path))?;
     serde_json::to_writer_pretty(file, manifest).map_err(io::Error::other)
 }
 
@@ -631,7 +640,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
 
     let debug_path = match config.output_format {
         GfaProjectionOutputFormat::ProjectionBundle => {
-            fs::create_dir_all(config.output_path)?;
+            fs::create_dir_all(config.output_path).map_err(with_path(config.output_path))?;
             Some(config.output_path.join(DEFAULT_READ_CONTRIBUTIONS_NAME))
         }
         GfaProjectionOutputFormat::PackTsv => config.read_contributions_path.map(Path::to_path_buf),
@@ -666,7 +675,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
         &segment_by_name,
         debug_out.as_mut().map(|out| out as &mut dyn Write),
         config.weight_queries,
-        gafpack,
+        gafpack || config.contribution_model == GraphContributionModel::LengthNormalized,
     )?;
     let debug_tmp = debug_out
         .map(|out| out.into_inner().map_err(io::IntoInnerError::into_error))
@@ -699,6 +708,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
                 &pack_path,
                 &projection.counts,
                 projection.weighted_bp.as_ref(),
+                config.weight_queries,
                 &graph.graph_id,
                 &feature_id_mode,
                 config.contribution_model,
@@ -749,6 +759,7 @@ pub fn project_gaf_to_gfa(config: &GfaProjectionConfig<'_>) -> io::Result<GfaPro
                 config.output_path,
                 &projection.counts,
                 projection.weighted_bp.as_ref(),
+                config.weight_queries,
                 &graph.graph_id,
                 &feature_id_mode,
                 config.contribution_model,

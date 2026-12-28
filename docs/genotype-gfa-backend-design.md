@@ -63,7 +63,8 @@ Implemented graph feature behavior:
 - GFA `S` records define the node universe. Length comes from sequence length
   or `LN:i:` when the sequence is `*`.
 - GFA `P` paths and `W` walks become candidate haplotypes. W-line names are
-  imported as Pan-SN-like `sample#hap#seqid` names.
+  imported as Pan-SN-like `sample#hap#seqid` names, with `:start-end` when a
+  contig has several walks.
 - `-r/--target-range PATH[:start-end]` names the target path. A spec that is a
   path name is that path, also when the name ends in `:start-end` as the
   P-lines of `impg query -o gfa` do. An interval labels the region and sets
@@ -74,9 +75,9 @@ Implemented graph feature behavior:
   IDs. `auto` uses numeric segment names when all segment names are unique
   positive `u32`s, otherwise dense import order.
 - `--graph-contribution-model raw` scores raw node traversal counts.
-  `--graph-contribution-model length-normalized` divides sample counts by node
-  length and scores partial candidate traversals as covered-bp divided by node
-  length.
+  `--graph-contribution-model length-normalized` divides the aligned bases of the
+  sample on each node (the counts, when the pack has no bases) by node length and
+  scores partial candidate traversals as covered-bp divided by node length.
 
 Pack compatibility is explicit. A graph pack must declare `feature_space` in
 one of these ways:

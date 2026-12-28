@@ -28,6 +28,12 @@ pub fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// For `map_err`: names the file in the error.
+pub fn with_path(path: impl AsRef<Path>) -> impl FnOnce(io::Error) -> io::Error {
+    let path = path.as_ref().to_path_buf();
+    move |e| io::Error::new(e.kind(), format!("'{}': {e}", path.display()))
+}
+
 /// Read all UTF-8 text from `input`, or stdin when `input == "-"`.
 pub fn read_text_from_path_or_stdin(input: &str) -> io::Result<String> {
     let mut text = String::new();
