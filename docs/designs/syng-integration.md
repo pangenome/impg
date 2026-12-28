@@ -351,9 +351,9 @@ Default non-raw `impg query` calls
    forward, with windows bounded by `--syng-extend-budget`, neighboring chains,
    and source/target span caps. Singleton chains use linear projection.
 
-The `-d/--merge-distance` value participates in chain gap/drift/span limits and
-the shared output merge. Large `-d` values can absorb larger SVs into a chain;
-small values keep intervals more fragmented.
+The `-d/--merge-distance` value joins the intervals of one target path after
+chaining, at every hop and in the shared output merge. It does not widen the
+chain gap: `--syng-max-chain-gap` and the query length set it.
 
 When `--transitive` is set, `impg query` raises SYNG max depth from one hop to
 the requested transitive depth. The transitive implementation keeps a visited

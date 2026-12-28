@@ -7391,7 +7391,6 @@ fn run() -> io::Result<()> {
                     1
                 };
                 // `-d` reaches `query_transitive_ext_with_seed_filter`, which
-                // widens the chain gap by it (`query_scaled_chain_limits`) and
                 // merges same-path hits within it (`merge_nearby_on_same_path`);
                 // the BED/BEDPE writers then merge rows within it.
                 // Setup output resources for graph/FASTA/GBWT output (need sequence files).

@@ -323,18 +323,16 @@ fn check_max_chain_gap(max_chain_gap: u64) -> io::Result<()> {
 
 /// The chain gap scales with the query, capped at `max_chain_gap`: on a
 /// long query, an uncapped gap joins dispersed repeat copies (Ty
-/// elements, subtelomeres) hundreds of kb apart into one chain.
+/// elements, subtelomeres) hundreds of kb apart into one chain. `-d` stays
+/// out of it: a wider gap joins two copies into one chain and loses both.
 fn query_scaled_chain_limits(
     query_range_len: u64,
     extend_budget: u64,
     syncmer_len: u64,
-    merge_distance: i32,
     max_chain_gap: u64,
 ) -> u64 {
-    let merge_gap = merge_distance.max(0) as u64;
-    let chain_slop = extend_budget.max(merge_gap);
     query_range_len
-        .saturating_add(chain_slop)
+        .saturating_add(extend_budget)
         .max(extend_budget.saturating_mul(3))
         .max(syncmer_len)
         .min(max_chain_gap)
@@ -1189,7 +1187,6 @@ pub fn one_hop_ext_visited(
         min_chain_fraction,
         visited_nodes,
         SyngSeedFilter::default(),
-        -1,
         DEFAULT_MAX_CHAIN_GAP_BP,
         sequence_index,
     )
@@ -1209,7 +1206,6 @@ pub fn one_hop_ext_visited_with_seed_filter(
     min_chain_fraction: f64,
     visited_nodes: Option<&mut FxHashSet<u32>>,
     seed_filter: SyngSeedFilter,
-    merge_distance: i32,
     max_chain_gap: u64,
     sequence_index: &UnifiedSequenceIndex,
 ) -> io::Result<Vec<HomologousInterval>> {
@@ -1225,7 +1221,6 @@ pub fn one_hop_ext_visited_with_seed_filter(
         min_chain_fraction,
         visited_nodes,
         seed_filter,
-        merge_distance,
         max_chain_gap,
         0.0,
         sequence_index,
@@ -1250,7 +1245,6 @@ pub fn one_hop_with_query_spans(
     min_chain_fraction: f64,
     visited_nodes: Option<&mut FxHashSet<u32>>,
     seed_filter: SyngSeedFilter,
-    merge_distance: i32,
     max_chain_gap: u64,
     min_chain_ratio: f64,
     sequence_index: &UnifiedSequenceIndex,
@@ -1267,7 +1261,6 @@ pub fn one_hop_with_query_spans(
         min_chain_fraction,
         visited_nodes,
         seed_filter,
-        merge_distance,
         max_chain_gap,
         min_chain_ratio,
         sequence_index,
@@ -1294,7 +1287,6 @@ pub fn one_hop_with_anchors(
     min_chain_fraction: f64,
     visited_nodes: Option<&mut FxHashSet<u32>>,
     seed_filter: SyngSeedFilter,
-    merge_distance: i32,
     max_chain_gap: u64,
     min_chain_ratio: f64,
     sequence_index: &UnifiedSequenceIndex,
@@ -1309,7 +1301,6 @@ pub fn one_hop_with_anchors(
         query_range_len,
         extend_budget,
         syncmer_len,
-        merge_distance,
         max_chain_gap,
     );
     // Filter chains by a length-scaled anchor-count model. The default
@@ -1831,7 +1822,6 @@ pub fn query_transitive_with_sources(
                 min_chain_fraction,
                 Some(&mut visited_nodes),
                 seed_filter,
-                merge_distance,
                 max_chain_gap,
                 min_chain_ratio,
                 sequence_index,
@@ -2304,22 +2294,10 @@ mod tests {
     }
 
     #[test]
-    fn query_scaled_chain_limits_use_merge_distance_before_refinement() {
-        let query_len = 1_000;
-        let extend_budget = 100;
-        let merge_distance = 10_000;
-        let max_chain_gap = 1_000_000;
-        let gap = query_scaled_chain_limits(
-            query_len,
-            extend_budget,
-            TEST_SYNCMER_LEN,
-            merge_distance,
-            max_chain_gap,
-        );
-        assert!(
-            gap >= query_len + merge_distance as u64,
-            "-d should widen the pre-refinement chain gap"
-        );
+    fn query_scaled_chain_limits_follow_the_query_up_to_the_cap() {
+        let gap = |len, cap| query_scaled_chain_limits(len, 100, TEST_SYNCMER_LEN, cap);
+        assert_eq!(gap(1_000, 1_000_000), 1_100);
+        assert_eq!(gap(1_000_000, 50_000), 50_000);
     }
 
     #[test]

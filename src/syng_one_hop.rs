@@ -100,7 +100,6 @@ impl<'a> SyngOneHopIndex<'a> {
             p.min_chain_fraction,
             None,
             p.seed_filter,
-            self.merge_distance,
             p.max_chain_gap,
             p.min_chain_ratio,
             p.sequence_index,

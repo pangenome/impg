@@ -503,7 +503,6 @@ fn query_overlaps(
             syng.min_chain_fraction,
             None,
             syng.seed_filter,
-            config.merge_distance,
             syng.max_chain_gap,
             syng.min_chain_ratio,
             syng.sequence_index,
