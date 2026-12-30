@@ -5543,7 +5543,7 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, value_parser)]
         proj: Option<String>,
 
-        /// Alignments of the sample's read pairs to the paths of the GFA (SAM, BAM or CRAM, `-` = stdin, the records of a pair together), for `--score read-pairs`: `bwa-mem2 mem -p -h 10000 -c 500 PATHS.fa READS.fa`
+        /// Alignments of the sample's read pairs to the paths of the GFA (SAM, BAM or CRAM, `-` = stdin, the records of a pair together), scored with `--score read-pairs`: `bwa-mem2 mem -p -h 10000 -c 500 PATHS.fa READS.fa`
         #[clap(long, value_parser, conflicts_with_all = ["gaf", "emit_report", "candidate_top_k", "max_combinations", "no_edge_features", "graph_contribution_model", "pack_feature_space", "pack_graph_id"])]
         sam: Option<String>,
 
@@ -5561,9 +5561,9 @@ start and rank, and does not depend on the number of threads.")]
         )]
         target_range: Option<String>,
 
-        /// Scoring method: cos compares the read counts of the nodes, read-pairs the fit of every read pair of --sam to every haplotype (GFA, ploidy 2)
-        #[clap(long, value_parser = ["cos", "read-pairs"], default_value = "cos")]
-        score: String,
+        /// Scoring method: read-pairs (default with --sam) compares the fit of every read pair to every haplotype (GFA, ploidy 2), cos (default with --pack and --proj) the read counts of the nodes
+        #[clap(long, value_parser = ["cos", "read-pairs"])]
+        score: Option<String>,
 
         /// Node weight in the cosine: sqrt-idf favours nodes that few haplotypes carry
         #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
@@ -8852,9 +8852,9 @@ fn run() -> io::Result<()> {
                     .exit();
             }
 
-            let method = if score == "cos" { ScoringMethod::Cos } else { ScoringMethod::ReadPairs };
-            if (method == ScoringMethod::ReadPairs) != sam.is_some() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--score read-pairs and --sam need each other"));
+            let method = if sam.is_some() { ScoringMethod::ReadPairs } else { ScoringMethod::Cos };
+            if score.is_some_and(|s| s != method.as_str()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--score read-pairs needs --sam, --score cos needs --pack or --proj"));
             }
             if sam.is_some() && (ploidy != 2 || syng_prefix.is_some()) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--score read-pairs needs a GFA and --ploidy 2"));
