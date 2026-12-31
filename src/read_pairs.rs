@@ -33,7 +33,7 @@ const LN_STEP: f64 = 0.05;
 const ETA: f64 = 0.01;
 const ALPHA: f64 = 0.15;
 const MAX_COST: f64 = 25.5;
-const KAPPA: f64 = 0.5;
+const KAPPA: f64 = 0.75;
 const PHI: f64 = 0.2;
 /// Least fit of the haplotypes that name the group of a read pair
 const HOLD: f64 = 0.3;
