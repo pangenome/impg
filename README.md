@@ -458,11 +458,17 @@ index and for a GFA whose paths are the haplotypes of one region:
 impg map -a hprc.syng -q reads.fq.gz -o proj -O sample.proj
 impg genotype -a hprc.syng --proj sample.proj --target-bed regions.bed -O sample.tsv
 
-# GFA of one region, with the reads aligned to it
+# GFA of one region, with the read pairs aligned to its paths (diploid samples)
+bwa-mem2 mem -p -h 10000 -c 500 paths.fa reads.fa | impg genotype -a region.gfa --sam - -O sample.tsv
+
+# GFA of one region, with the reads aligned to the graph
 impg project --gfa region.gfa --gaf reads.gaf -O sample.gfa.proj
 impg genotype -a region.gfa --proj sample.gfa.proj -O sample.tsv
 ```
 
+With `--sam`, impg places every read pair on every haplotype and calls the two
+haplotypes that explain all the pairs (`--score read-pairs`). With `--pack` or
+`--proj` it compares read counts (`--score cos`), as follows.
 Each haplotype is a vector of traversal counts over the graph nodes (syncmers or
 GFA segments), and each group of `--ploidy` haplotypes is ranked by the cosine
 between its summed vectors and the read counts of the sample. Nodes that few

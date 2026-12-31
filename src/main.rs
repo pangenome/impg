@@ -17,6 +17,7 @@ use impg::seqidx::SequenceIndex;
 use impg::sequence_index::{SequenceIndex as SeqIndexTrait, UnifiedSequenceIndex};
 use impg::subset_filter::{apply_subset_filter, load_subset_filter, SubsetFilter};
 use impg::tpa_parser::TpaParser;
+use impg::genotyping::ScoringMethod;
 use log::{debug, error, info, warn};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
@@ -5516,7 +5517,7 @@ start and rank, and does not depend on the number of threads.")]
     /// With a SYNG index, --gfa-engine builds the GFA of the region from --sequence-files and genotypes on it. The options of the GFA engines are only for this case.
     #[command(aliases = ["gt", "genotype-infer"])]
     #[command(group(clap::ArgGroup::new("input").required(true).args(["index", "render_bundle"])))]
-    #[command(group(clap::ArgGroup::new("evidence").required(true).args(["pack", "proj"])))]
+    #[command(group(clap::ArgGroup::new("evidence").required(true).args(["pack", "proj", "sam"])))]
     #[command(mut_arg("engine_raw", |a| a.hide_default_value(true).help(
         "With a SYNG index: build the GFA of the region (-r, --sequence-files) with this engine and genotype on it: pggb, seqwish, poa, syng or syng-local"
     )))]
@@ -5542,6 +5543,10 @@ start and rank, and does not depend on the number of threads.")]
         #[clap(long, value_parser)]
         proj: Option<String>,
 
+        /// Alignments of the sample's read pairs to the paths of the GFA (SAM, BAM or CRAM, `-` = stdin, the records of a pair together), scored with `--score read-pairs`: `bwa-mem2 mem -p -h 10000 -c 500 PATHS.fa READS.fa`
+        #[clap(long, value_parser, conflicts_with_all = ["gaf", "emit_report", "candidate_top_k", "max_combinations", "no_edge_features", "graph_contribution_model", "pack_feature_space", "pack_graph_id"])]
+        sam: Option<String>,
+
         /// GAF of the sample reads: adds adjacent node pairs (edges) to the cosine features
         #[clap(long, value_parser)]
         gaf: Option<String>,
@@ -5556,9 +5561,9 @@ start and rank, and does not depend on the number of threads.")]
         )]
         target_range: Option<String>,
 
-        /// Scoring method
-        #[clap(long, value_parser = ["cos"], default_value = "cos")]
-        score: String,
+        /// Scoring method: read-pairs (default with --sam) compares the fit of every read pair to every haplotype (GFA, ploidy 2), cos (default with --pack and --proj) the read counts of the nodes
+        #[clap(long, value_parser = ["cos", "read-pairs"])]
+        score: Option<String>,
 
         /// Node weight in the cosine: sqrt-idf favours nodes that few haplotypes carry
         #[clap(long = "node-weight", value_enum, default_value_t = genotype::GraphNodeWeight::SqrtIdf)]
@@ -8767,9 +8772,10 @@ fn run() -> io::Result<()> {
             render_bundle,
             pack,
             proj,
+            sam,
             gaf,
             target_range,
-            score: _,
+            score,
             node_weight,
             no_edge_features,
             ploidy,
@@ -8846,9 +8852,17 @@ fn run() -> io::Result<()> {
                     .exit();
             }
 
+            let method = if sam.is_some() { ScoringMethod::ReadPairs } else { ScoringMethod::Cos };
+            if score.is_some_and(|s| s != method.as_str()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--score read-pairs needs --sam, --score cos needs --pack or --proj"));
+            }
+            if sam.is_some() && (ploidy != 2 || syng_prefix.is_some()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--score read-pairs needs a GFA and --ploidy 2"));
+            }
+
             // The pack and the GAF, given or from the projection bundle
             let (pack_path, gaf) = match proj {
-                None => (pack.expect("clap requires --pack or --proj"), gaf),
+                None => (pack.or(sam).expect("clap requires --pack, --proj or --sam"), gaf),
                 Some(path) if syng_prefix.is_none() || build_gfa => {
                     let projection = impg::projection::converter::load_gfa_projection_bundle(&path)?;
                     let model = gfa.graph_contribution_model.as_str();
@@ -8915,12 +8929,16 @@ fn run() -> io::Result<()> {
                 };
                 let config = genotype::GraphCosigtConfig {
                     graph_source,
+                    method,
                     pack_path: &pack_path,
                     target_path: target_range.as_deref(),
                     pack_feature_space: gfa.pack_feature_space.as_deref(),
                     pack_graph_id: gfa.pack_graph_id.as_deref(),
                     feature_id_mode: gfa.graph_feature_id_mode,
-                    contribution_model: gfa.graph_contribution_model,
+                    contribution_model: match method {
+                        ScoringMethod::ReadPairs => genotype::GraphContributionModel::LengthNormalized,
+                        _ => gfa.graph_contribution_model,
+                    },
                     node_mask: gfa.node_mask,
                     node_weight,
                     edge_gaf: gaf.as_deref().filter(|_| !no_edge_features),

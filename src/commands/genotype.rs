@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::commands::{partition, with_path};
 use crate::genotyping::{self, FeatureSpace, ScoringMethod};
 use crate::pack;
+use crate::read_pairs;
 use crate::syng;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -507,6 +508,8 @@ pub enum GraphSource<'a> {
 
 pub struct GraphCosigtConfig<'a> {
     pub graph_source: GraphSource<'a>,
+    pub method: ScoringMethod,
+    /// Pack of the sample, or with `ScoringMethod::ReadPairs` its alignments to the paths of the graph
     pub pack_path: &'a str,
     pub target_path: Option<&'a str>,
     pub pack_feature_space: Option<&'a str>,
@@ -593,6 +596,7 @@ pub struct GraphPackMetadata {
 #[derive(Debug)]
 pub struct GraphCosigtOutput {
     pub region_name: String,
+    pub method: ScoringMethod,
     pub target_path: Option<String>,
     pub ploidy: usize,
     pub contribution_model: GraphContributionModel,
@@ -610,6 +614,8 @@ pub struct GraphCosigtOutput {
     pub pack_universe_nodes: Option<u64>,
     pub pack_retained_records: Option<u64>,
     pub pack_syncmer_anchors: Option<u64>,
+    /// With `ScoringMethod::ReadPairs`: read pairs, read length, outer distance of the mates
+    pub read_pairs: Option<(u64, u64, Option<u64>)>,
     /// Node pair of each edge feature, by id from EDGE_ID_BASE
     pub edges: Vec<(i64, i64)>,
     pub results: Vec<CosigtResult>,
@@ -1130,14 +1136,16 @@ const CALL_COLUMNS: &str = "#rank\tpartition\tchrom\tstart\tend\tmethod\tploidy\
 /// First lines of the call table, then the `input` lines that only a SYNG index or a GFA has.
 pub(crate) fn write_call_header<W: Write>(
     out: &mut W,
+    method: ScoringMethod,
     feature_space: &str,
     targets: usize,
     ploidy: usize,
     input: &[(&str, String)],
 ) -> io::Result<()> {
     writeln!(out, "#impg genotype")?;
-    writeln!(out, "#evidence_backend\t{}", genotyping::EvidenceBackend::Pack.as_str())?;
-    writeln!(out, "#score\t{}", ScoringMethod::Cos.as_str())?;
+    let backend = if method == ScoringMethod::ReadPairs { genotyping::EvidenceBackend::HaplotypeAlignment } else { genotyping::EvidenceBackend::Pack };
+    writeln!(out, "#evidence_backend\t{}", backend.as_str())?;
+    writeln!(out, "#score\t{}", method.as_str())?;
     writeln!(out, "#feature_space\t{feature_space}")?;
     writeln!(out, "#targets\t{targets}")?;
     writeln!(out, "#ploidy\t{ploidy}")?;
@@ -1150,12 +1158,13 @@ pub(crate) fn write_call_header<W: Write>(
 /// Rows of one region, whose partition, chrom, start and end are in `region`.
 pub(crate) fn write_call_rows<W: Write, C: CosigtCandidate>(
     out: &mut W,
+    method: ScoringMethod,
     region: &str,
     ploidy: usize,
     candidates: &[C],
     results: &[CosigtResult],
 ) -> io::Result<()> {
-    let method = ScoringMethod::Cos.as_str();
+    let method = method.as_str();
     for (rank, result) in results.iter().enumerate() {
         let (haplotypes, regions, anchors, spans) =
             format_combination_columns(candidates, &result.combination);
@@ -1182,11 +1191,12 @@ fn no_coverage_reason(masked: usize, mask: &str) -> String {
 
 pub(crate) fn write_no_call_row<W: Write>(
     out: &mut W,
+    method: ScoringMethod,
     region: &str,
     ploidy: usize,
     reason: &str,
 ) -> io::Result<()> {
-    let method = ScoringMethod::Cos.as_str();
+    let method = method.as_str();
     writeln!(
         out,
         "1\t{region}\t{method}\t{ploidy}\t0.000000000\t0.000\t.\t.\t.\t.\tNO_CALL:{reason}"
@@ -2766,15 +2776,25 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         graph.paths.len(),
         graph.effective_feature_id_mode.as_str()
     );
-    let coverage = pack::read(config.pack_path)?;
-    let pack_metadata = validate_graph_pack_compatibility(
-        &graph,
-        &coverage,
-        config.pack_path,
-        config.pack_feature_space,
-        config.pack_graph_id,
-        config.contribution_model,
-    )?;
+    let read_pairs = match config.method {
+        ScoringMethod::ReadPairs => Some(ReadPairEvidence::new(&graph, config.pack_path)?),
+        _ => None,
+    };
+    let (coverage, pack_metadata) = match &read_pairs {
+        Some(evidence) => (evidence.coverage(), GraphPackMetadata::default()),
+        None => {
+            let coverage = pack::read(config.pack_path)?;
+            let metadata = validate_graph_pack_compatibility(
+                &graph,
+                &coverage,
+                config.pack_path,
+                config.pack_feature_space,
+                config.pack_graph_id,
+                config.contribution_model,
+            )?;
+            (coverage, metadata)
+        }
+    };
     // Without the line the pack is older than it, and had the bases only with --weight-queries
     let weight_queries = coverage.weighted_bp.is_some() && pack_metadata.weight_queries.as_deref() != Some("false");
     let sample_weights = sample_weights_for_graph(&graph, &coverage, config.contribution_model, weight_queries)?;
@@ -2839,7 +2859,9 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         info!("{region_name}: node features only (no --gaf, or --no-edge-features)");
     }
     let scored_weights = idf_weight_vectors(&mut candidates, &sample_weights, config.node_weight, &region_name);
-    let candidate_top_k = fit_top_k(config.candidate_top_k, candidates.len(), config.ploidy, config.max_combinations, &region_name);
+    // The score on read pairs is of all pairs
+    let max_combinations = if read_pairs.is_some() { u64::MAX } else { config.max_combinations };
+    let candidate_top_k = fit_top_k(config.candidate_top_k, candidates.len(), config.ploidy, max_combinations, &region_name);
     info!(
         "{region_name}: ranking {} candidate paths (--candidate-top-k {candidate_top_k}), sample norm over {} unmasked graph nodes, ties within {COSIGT_TIE_EPSILON:e} ordered by path names",
         candidates.len(),
@@ -2852,26 +2874,32 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
             config.ploidy,
             usize::MAX,
             candidate_top_k,
-            config.max_combinations,
+            max_combinations,
             Some(&norm_features),
         )
     });
     // As with a SYNG index, a region that cannot be scored is a NO_CALL row
     let masked_with_reads = masked.iter().filter(|&n| sample_weights.contains_key(n)).count();
-    let no_call_reason = ranked.as_ref().err().map_or_else(
-        || no_coverage_reason(masked_with_reads, &format!("--node-mask {}", config.node_mask.as_str())),
-        |e| e.to_string(),
-    );
+    let no_call_reason = match (&ranked, &read_pairs) {
+        (Err(e), _) => e.to_string(),
+        (_, Some(_)) => "no reads on the nodes that every haplotype has once".to_string(),
+        _ => no_coverage_reason(masked_with_reads, &format!("--node-mask {}", config.node_mask.as_str())),
+    };
+    let read_pairs_rank = read_pairs.as_ref().filter(|_| ranked.is_ok());
     let (mut results, selected_features) = ranked.unwrap_or_else(|_| {
         (Vec::new(), genotyping::feature_universe_f64(candidates.iter().map(CosigtCandidate::scoring_features)))
     });
     cosigt_tie_order(&mut results, &candidates, &graph, &region_name);
+    if let Some(evidence) = read_pairs_rank {
+        results = evidence.rank(&candidates, &masked, &results);
+    }
     results.truncate(config.top_n);
     if results.first().is_some_and(|r| r.similarity == 0.0) {
         results.clear();
     }
     Ok(GraphCosigtOutput {
         region_name,
+        method: config.method,
         target_path: resolved_target_path,
         ploidy: config.ploidy,
         contribution_model: config.contribution_model,
@@ -2888,10 +2916,62 @@ pub fn compute_graph_cosigt(config: &GraphCosigtConfig<'_>) -> io::Result<GraphC
         pack_universe_nodes: coverage.universe_nodes,
         pack_retained_records: coverage.retained_records,
         pack_syncmer_anchors: coverage.syncmer_anchors,
+        read_pairs: read_pairs.map(|e| (e.sample.pairs as u64, e.sample.read_len as u64, e.sample.distance.map(|d| d as u64))),
         edges,
         results,
         no_call_reason,
     })
+}
+
+/// The alignments of a sample to the paths of a graph, for the score on read pairs.
+struct ReadPairEvidence {
+    haplotypes: read_pairs::Haplotypes,
+    names: Vec<String>,
+    sample: read_pairs::Sample,
+}
+
+impl ReadPairEvidence {
+    fn new(graph: &NormalizedGraph, alignments: &str) -> io::Result<Self> {
+        let mut paths: Vec<&GraphPath> = graph.paths.iter().collect();
+        paths.sort_by(|a, b| a.name.cmp(&b.name));
+        let step = |s: &GraphPathStep| if s.orientation == '-' { -(s.feature_id as i64) } else { s.feature_id as i64 };
+        let walks = paths.iter().map(|p| (p.name.clone(), p.steps.iter().map(step).collect())).collect();
+        let haplotypes = read_pairs::Haplotypes::new(walks, |node| graph.segments[graph.feature_to_segment[&node]].length as i64);
+        let sample = haplotypes.read_alignments(alignments)?;
+        Ok(Self { haplotypes, names: paths.iter().map(|p| p.name.clone()).collect(), sample })
+    }
+
+    fn coverage(&self) -> pack::Coverage {
+        pack::Coverage {
+            counts: self.sample.bases.keys().map(|&node| (node, 1)).collect(),
+            universe_nodes: None,
+            nonzero_nodes: self.sample.bases.len() as u64,
+            retained_records: None,
+            syncmer_anchors: None,
+            weighted_bp: Some(self.sample.bases.clone()),
+        }
+    }
+
+    /// Genotypes by the score on read pairs, equal ones in the order of `by_cosine`.
+    fn rank(&self, candidates: &[GraphHaplotypeCandidate], masked: &FxHashSet<u32>, by_cosine: &[CosigtResult]) -> Vec<CosigtResult> {
+        let index: FxHashMap<&str, usize> = candidates.iter().enumerate().map(|(i, c)| (c.path_name.as_str(), i)).collect();
+        let combination = |haplotypes: [usize; 2]| {
+            let mut c = haplotypes.map(|h| index[self.names[h].as_str()]).to_vec();
+            c.sort_unstable();
+            c
+        };
+        let order: FxHashMap<&[usize], usize> = by_cosine.iter().enumerate().map(|(i, r)| (r.combination.as_slice(), i)).collect();
+        let ranked = self.haplotypes.rank(&self.sample, masked, |h| order.get(combination(h).as_slice()).copied().unwrap_or(usize::MAX));
+        let result = |p: read_pairs::RankedPair| CosigtResult {
+            combination: combination(p.haplotypes),
+            similarity: p.right,
+            qv: genotyping::similarity_qv(p.right),
+            dot: p.score,
+            sample_norm: f64::NAN,
+            genotype_norm: f64::NAN,
+        };
+        ranked.into_iter().flatten().map(result).collect()
+    }
 }
 
 /// Scales candidate and sample values by the node weight; None with `GraphNodeWeight::None` or zero weighted sample. Nodes on all or no paths get 0.
@@ -3145,10 +3225,13 @@ pub fn write_graph_cosigt_output<W: Write>(
         ("pack_universe_nodes", result.pack_universe_nodes),
         ("pack_retained_records", result.pack_retained_records),
         ("pack_syncmer_anchors", result.pack_syncmer_anchors),
+        ("read_pairs", result.read_pairs.map(|r| r.0)),
+        ("read_length", result.read_pairs.map(|r| r.1)),
+        ("mate_outer_distance", result.read_pairs.and_then(|r| r.2)),
     ] {
         input.extend(value.map(|v| (key, v.to_string())));
     }
-    write_call_header(out, &graph.feature_space, 1, result.ploidy, &input)?;
+    write_call_header(out, result.method, &graph.feature_space, 1, result.ploidy, &input)?;
     // The target path names the region: PATH:start-end, or the whole path
     let region = match (&result.target_path, partition::parse_target_range(&result.region_name)) {
         (None, _) => "0\t.\t.\t.".to_string(),
@@ -3159,9 +3242,9 @@ pub fn write_graph_cosigt_output<W: Write>(
         }
     };
     if result.results.is_empty() {
-        return write_no_call_row(out, &region, result.ploidy, &result.no_call_reason);
+        return write_no_call_row(out, result.method, &region, result.ploidy, &result.no_call_reason);
     }
-    write_call_rows(out, &region, result.ploidy, &result.candidates, &result.results)
+    write_call_rows(out, result.method, &region, result.ploidy, &result.candidates, &result.results)
 }
 
 pub fn write_graph_cosigt_report<W: Write>(
@@ -3843,6 +3926,7 @@ P\th2\t1+,3+,4+\t*
                 build_command: None,
                 default_target_path: None,
             },
+            method: ScoringMethod::Cos,
             pack_path,
             target_path: None,
             pack_feature_space: None,
@@ -4141,6 +4225,7 @@ W\tsample\t0\tins\t10\t17\t>1>2>3
             graph_source: GraphSource::Gfa {
                 path: gfa_path.to_str().unwrap(),
             },
+            method: ScoringMethod::Cos,
             pack_path,
             target_path: None,
             pack_feature_space: None,
@@ -4233,6 +4318,7 @@ W\tsample\t0\tins\t10\t17\t>1>2>3
             graph_source: GraphSource::RenderBundle {
                 path: dir.path().to_str().unwrap(),
             },
+            method: ScoringMethod::Cos,
             pack_path: pack.to_str().unwrap(),
             target_path: None,
             pack_feature_space: None,

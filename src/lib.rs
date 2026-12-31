@@ -22,6 +22,7 @@ pub mod pack;
 pub mod paf;
 mod partition_profile;
 pub mod projection;
+pub mod read_pairs;
 pub mod region_filter;
 pub mod render_bundle;
 pub mod resolution;

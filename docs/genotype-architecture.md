@@ -11,7 +11,8 @@ The shared model is:
 4. Represent the sample as a coverage/support vector over the same feature IDs.
 5. Score ploidy-sized candidate combinations.
 
-For `impg genotype`, the scoring step is COSIGT/LikeGT-style cosine
+With `--sam` (GFA, ploidy 2) the scoring step is the fit of every read pair to every
+haplotype, described at the top of `src/read_pairs.rs`. With `--pack` or `--proj` it is COSIGT/LikeGT-style cosine
 similarity over graph-feature coverage:
 
 ```text
